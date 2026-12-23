@@ -226,6 +226,8 @@ class UsageRecord(Base):
     usage_date: Mapped[str] = mapped_column(String(10), index=True, nullable=False)  # YYYY-MM-DD
     tokens_in: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tokens_out: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tokens_thinking: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tokens_cached: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     success: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)

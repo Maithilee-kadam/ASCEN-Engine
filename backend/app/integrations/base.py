@@ -26,6 +26,8 @@ class ProviderChatResponse:
     model_id: str
     tokens_in: Optional[int] = None
     tokens_out: Optional[int] = None
+    tokens_thinking: Optional[int] = None
+    tokens_cached: Optional[int] = None
     total_tokens: Optional[int] = None
     latency_ms: int = 0
     raw_metadata: dict[str, Any] = field(default_factory=dict)

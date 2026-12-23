@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 from sqlalchemy.orm import Session
 from app.core.exceptions import (
     AllProvidersFailedError,
+    BudgetExceededError,
     ConfigurationError,
     ProviderError,
     ProviderRateLimitError,
@@ -21,6 +22,11 @@ from app.router.omni_router import (
     get_active_cooldown,
     mark_cooldown,
     omni_router,
+)
+from app.router.token_budget import (
+    TokenBudgetService,
+    estimate_input_tokens,
+    token_budget_service,
 )
 from app.security.api_keys import mark_dynamic_key_used, use_api_key_user
 from app.tasks.events import task_event_bus
@@ -276,8 +282,13 @@ class TaskFailoverEngine:
     forwards preserved task context + previous failure reason to fallback models.
     """
 
-    def __init__(self, router: Optional[OmniRouter] = None) -> None:
+    def __init__(
+        self,
+        router: Optional[OmniRouter] = None,
+        budget: Optional[TokenBudgetService] = None,
+    ) -> None:
         self.router = router or omni_router
+        self.budget = budget or token_budget_service
 
     def _select_candidates(
         self, db: Session, capability: str, user_id: Optional[str] = None
@@ -331,191 +342,218 @@ class TaskFailoverEngine:
         attempt_num = 0
         attempted_pairs: set[tuple[str, str]] = set()
 
-        for idx, cfg in enumerate(eligible):
-            # Cooperative user cancellation check before every attempt
-            if cancellation_registry.is_cancelled(task_obj.id) or (
-                parent_task and cancellation_registry.is_cancelled(parent_task.id)
-            ):
-                raise TaskCancelledError()
-
-            pair = (cfg.provider, cfg.model_id)
-            if pair in attempted_pairs:
-                continue
-
-            cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
-            if cooldown is not None:
-                rem_sec, reason = cooldown
-                logger.info(
-                    f"TaskFailover skipped {cfg.provider}/{cfg.model_id}: "
-                    f"cooldown active ({int(rem_sec)}s, reason={reason})."
-                )
-                continue
-
-            provider = self.router.registry.get(cfg.provider)
-            if provider is None:
-                continue
-
-            attempt_num += 1
-            attempted_pairs.add(pair)
-            is_recovery = attempt_num > 1
-
-            # 1. Persist complete secret-free checkpoint BEFORE calling the model
-            checkpoint = build_persistent_checkpoint(
-                original_request=original_request,
-                project_id=task_obj.project_id,
-                parent_task_id=parent_task.id if parent_task else None,
-                task_id=task_obj.id,
-                step_key=step_key,
-                plan_steps=plan_steps,
-                completed_subtasks=completed_subtasks,
-                remaining_work=remaining_work,
-                dependencies=list(task_obj.dependencies or []),
-                staged_manifest=staging.manifest(),
-                previous_failure_reason=last_reason,
-                attempt=attempt_num,
-                recovery_active=is_recovery,
-            )
-            task_obj.checkpoint_json = checkpoint
-            db.commit()
-
-            task_manager.add_history(
-                db,
-                task_id=task_obj.id,
-                event_type="task_recovery_attempt" if is_recovery else "task_model_attempt",
-                status="running",
-                message=(
-                    f"Automatic recovery attempt {attempt_num}."
-                    if is_recovery
-                    else f"Executing step (attempt {attempt_num})."
-                ),
-                provider_internal=cfg.provider,
-                model_internal=cfg.model_id,
-                attempt=attempt_num,
-                checkpoint_json=checkpoint,
-            )
-
-            # Notify UI cleanly during automatic recovery (NO provider/model names!)
-            if is_recovery:
-                await task_event_bus.broadcast(
-                    user_id,
-                    "task_recovery",
-                    {
-                        "task_id": task_obj.id,
-                        "parent_task_id": parent_task.id if parent_task else None,
-                        "status": "recovering",
-                        "message": "Automatically recovering this step from the last checkpoint...",
-                    },
-                )
-
-            # 2. Enrich prompt with recovery continuation context when failing over
-            effective_prompt = user_prompt
-            if is_recovery and last_reason:
-                staged_list = ", ".join(m["path"] for m in staging.manifest()[:20]) or "none yet"
-                effective_prompt = (
-                    f"[Recovery context: A previous attempt could not finish ({last_reason}). "
-                    f"Completed subtasks: {', '.join(completed_subtasks) or 'none'}. "
-                    f"Existing saved files (do NOT overwrite unrelated files): {staged_list}. "
-                    "Continue and complete ONLY the current step cleanly.]\n\n"
-                    f"{user_prompt}"
-                )
-
-            try:
-                with use_api_key_user(user_id):
-                    response = await provider.generate_chat(
-                        messages=[
-                            ChatMessage(role="system", content=system_prompt),
-                            ChatMessage(role="user", content=effective_prompt),
-                        ],
-                        model_id=cfg.model_id,
-                        timeout_seconds=cfg.timeout_seconds,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                    )
-
-                # Re-check cancellation after network call returns
+        # Check & reserve conservative input estimate + capped output tokens and 1 logical
+        # turn before any failover attempt (never triggers paid fallback).
+        preflight_messages = [
+            ChatMessage(role="system", content=system_prompt),
+            ChatMessage(role="user", content=user_prompt),
+        ]
+        reservation = self.budget.check_and_reserve(
+            db,
+            user_id=user_id,
+            task_id=task_obj.id,
+            estimated_input_tokens=estimate_input_tokens(preflight_messages),
+            requested_max_output_tokens=max_tokens,
+            reserve_turn=True,
+        )
+        effective_max_tokens = reservation.effective_max_output_tokens or max_tokens
+        try:
+            for idx, cfg in enumerate(eligible):
+                # Cooperative user cancellation check before every attempt
                 if cancellation_registry.is_cancelled(task_obj.id) or (
                     parent_task and cancellation_registry.is_cancelled(parent_task.id)
                 ):
                     raise TaskCancelledError()
 
-                # 3. Validate response completeness/format BEFORE accepting
-                val_err = (
-                    output_validator(response.content)
-                    if output_validator
-                    else default_output_validator(response.content)
-                )
-                if val_err:
-                    err_code = val_err.split(":", 1)[0].strip() if ":" in val_err else "malformed_output"
-                    raise ProviderError(
-                        error_code=err_code,
-                        internal_detail=f"{cfg.provider}/{cfg.model_id} rejected by output validator: {val_err}",
-                        retryable=False,
-                    )
+                pair = (cfg.provider, cfg.model_id)
+                if pair in attempted_pairs:
+                    continue
 
-                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
-                self.router.tracker.record(
-                    db,
-                    provider=cfg.provider,
-                    model_id=cfg.model_id,
-                    capability=capability,
-                    tier=cfg.tier,
-                    user_id=user_id,
-                    conversation_id=task_obj.conversation_id,
+                cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
+                if cooldown is not None:
+                    rem_sec, reason = cooldown
+                    logger.info(
+                        f"TaskFailover skipped {cfg.provider}/{cfg.model_id}: "
+                        f"cooldown active ({int(rem_sec)}s, reason={reason})."
+                    )
+                    continue
+
+                provider = self.router.registry.get(cfg.provider)
+                if provider is None:
+                    continue
+
+                attempt_num += 1
+                attempted_pairs.add(pair)
+                is_recovery = attempt_num > 1
+
+                # 1. Persist complete secret-free checkpoint BEFORE calling the model
+                checkpoint = build_persistent_checkpoint(
+                    original_request=original_request,
+                    project_id=task_obj.project_id,
+                    parent_task_id=parent_task.id if parent_task else None,
                     task_id=task_obj.id,
-                    tokens_in=response.tokens_in,
-                    tokens_out=response.tokens_out,
-                    latency_ms=response.latency_ms,
-                    success=True,
-                    was_fallback=is_recovery,
+                    step_key=step_key,
+                    plan_steps=plan_steps,
+                    completed_subtasks=completed_subtasks,
+                    remaining_work=remaining_work,
+                    dependencies=list(task_obj.dependencies or []),
+                    staged_manifest=staging.manifest(),
+                    previous_failure_reason=last_reason,
+                    attempt=attempt_num,
+                    recovery_active=is_recovery,
                 )
-                done_cp = dict(checkpoint)
-                done_cp["recovery_active"] = False
-                done_cp["output_chars"] = len(response.content)
-                done_cp["tokens_out"] = response.tokens_out
-                done_cp["latency_ms"] = response.latency_ms
-                task_obj.checkpoint_json = done_cp
+                task_obj.checkpoint_json = checkpoint
                 db.commit()
-                return response
 
-            except TaskCancelledError:
-                raise
-            except Exception as exc:
-                fc = classify_failure(exc)
-                last_error = exc
-                last_reason = fc.safe_reason
-                if fc.strategy == "cooldown_and_failover" and fc.cooldown_seconds > 0:
-                    mark_cooldown(
-                        cfg.provider,
-                        cfg.model_id,
-                        fc.cooldown_seconds,
-                        is_daily_quota=fc.is_daily_quota,
-                        scope_provider=fc.scope_provider,
-                    )
-                self.router.tracker.record(
+                task_manager.add_history(
                     db,
-                    provider=cfg.provider,
-                    model_id=cfg.model_id,
-                    capability=capability,
-                    tier=cfg.tier,
-                    user_id=user_id,
-                    conversation_id=task_obj.conversation_id,
                     task_id=task_obj.id,
-                    success=False,
-                    error_code=fc.category,
-                    was_fallback=is_recovery,
+                    event_type="task_recovery_attempt" if is_recovery else "task_model_attempt",
+                    status="running",
+                    message=(
+                        f"Automatic recovery attempt {attempt_num}."
+                        if is_recovery
+                        else f"Executing step (attempt {attempt_num})."
+                    ),
+                    provider_internal=cfg.provider,
+                    model_internal=cfg.model_id,
+                    attempt=attempt_num,
+                    checkpoint_json=checkpoint,
                 )
-                logger.warning(
-                    f"TaskFailover [{step_key}] {cfg.provider}/{cfg.model_id} "
-                    f"category={fc.category} strategy={fc.strategy} attempt={attempt_num}"
-                )
-                if fc.strategy == "abort_cancelled":
-                    raise TaskCancelledError()
 
-        if attempt_num == 0 and had_quota:
-            raise QuotaExhaustedError()
-        raise AllProvidersFailedError(
-            internal_detail=f"All eligible models failed for task step '{step_key}'. Last: {last_error}"
-        )
+                # Notify UI cleanly during automatic recovery (NO provider/model names!)
+                if is_recovery:
+                    await task_event_bus.broadcast(
+                        user_id,
+                        "task_recovery",
+                        {
+                            "task_id": task_obj.id,
+                            "parent_task_id": parent_task.id if parent_task else None,
+                            "status": "recovering",
+                            "message": "Automatically recovering this step from the last checkpoint...",
+                        },
+                    )
+
+                # 2. Enrich prompt with recovery continuation context when failing over
+                effective_prompt = user_prompt
+                if is_recovery and last_reason:
+                    staged_list = ", ".join(m["path"] for m in staging.manifest()[:20]) or "none yet"
+                    effective_prompt = (
+                        f"[Recovery context: A previous attempt could not finish ({last_reason}). "
+                        f"Completed subtasks: {', '.join(completed_subtasks) or 'none'}. "
+                        f"Existing saved files (do NOT overwrite unrelated files): {staged_list}. "
+                        "Continue and complete ONLY the current step cleanly.]\n\n"
+                        f"{user_prompt}"
+                    )
+
+                try:
+                    with use_api_key_user(user_id):
+                        response = await provider.generate_chat(
+                            messages=[
+                                ChatMessage(role="system", content=system_prompt),
+                                ChatMessage(role="user", content=effective_prompt),
+                            ],
+                            model_id=cfg.model_id,
+                            timeout_seconds=cfg.timeout_seconds,
+                            temperature=temperature,
+                            max_tokens=effective_max_tokens,
+                        )
+
+                    # Re-check cancellation after network call returns
+                    if cancellation_registry.is_cancelled(task_obj.id) or (
+                        parent_task and cancellation_registry.is_cancelled(parent_task.id)
+                    ):
+                        raise TaskCancelledError()
+
+                    # 3. Validate response completeness/format BEFORE accepting
+                    val_err = (
+                        output_validator(response.content)
+                        if output_validator
+                        else default_output_validator(response.content)
+                    )
+                    if val_err:
+                        err_code = val_err.split(":", 1)[0].strip() if ":" in val_err else "malformed_output"
+                        raise ProviderError(
+                            error_code=err_code,
+                            internal_detail=f"{cfg.provider}/{cfg.model_id} rejected by output validator: {val_err}",
+                            retryable=False,
+                        )
+
+                    mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
+                    self.budget.reconcile_and_release(
+                        reservation,
+                        lambda: self.router.tracker.record(
+                            db,
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            capability=capability,
+                            tier=cfg.tier,
+                            user_id=user_id,
+                            conversation_id=task_obj.conversation_id,
+                            task_id=task_obj.id,
+                            tokens_in=response.tokens_in,
+                            tokens_out=response.tokens_out,
+                            tokens_thinking=response.tokens_thinking,
+                            tokens_cached=response.tokens_cached,
+                            latency_ms=response.latency_ms,
+                            success=True,
+                            was_fallback=is_recovery,
+                        ),
+                    )
+                    done_cp = dict(checkpoint)
+                    done_cp["recovery_active"] = False
+                    done_cp["output_chars"] = len(response.content)
+                    done_cp["tokens_out"] = response.tokens_out
+                    done_cp["latency_ms"] = response.latency_ms
+                    task_obj.checkpoint_json = done_cp
+                    db.commit()
+                    return response
+
+                except (TaskCancelledError, BudgetExceededError):
+                    raise
+                except Exception as exc:
+                    fc = classify_failure(exc)
+                    last_error = exc
+                    last_reason = fc.safe_reason
+                    if fc.strategy == "cooldown_and_failover" and fc.cooldown_seconds > 0:
+                        mark_cooldown(
+                            cfg.provider,
+                            cfg.model_id,
+                            fc.cooldown_seconds,
+                            is_daily_quota=fc.is_daily_quota,
+                            scope_provider=fc.scope_provider,
+                        )
+                    self.router.tracker.record(
+                        db,
+                        provider=cfg.provider,
+                        model_id=cfg.model_id,
+                        capability=capability,
+                        tier=cfg.tier,
+                        user_id=user_id,
+                        conversation_id=task_obj.conversation_id,
+                        task_id=task_obj.id,
+                        tokens_in=0,
+                        tokens_out=0,
+                        tokens_thinking=0,
+                        tokens_cached=0,
+                        success=False,
+                        error_code=fc.category,
+                        was_fallback=is_recovery,
+                    )
+                    logger.warning(
+                        f"TaskFailover [{step_key}] {cfg.provider}/{cfg.model_id} "
+                        f"category={fc.category} strategy={fc.strategy} attempt={attempt_num}"
+                    )
+                    if fc.strategy == "abort_cancelled":
+                        raise TaskCancelledError()
+
+            if attempt_num == 0 and had_quota:
+                raise QuotaExhaustedError()
+            raise AllProvidersFailedError(
+                internal_detail=f"All eligible models failed for task step '{step_key}'. Last: {last_error}"
+            )
+        finally:
+            self.budget.release_reservation(reservation)
 
 
 task_failover = TaskFailoverEngine()

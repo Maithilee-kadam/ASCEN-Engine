@@ -1,6 +1,7 @@
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from sqlalchemy.orm import Session
 from app.core.exceptions import NotFoundError
 from app.database.models import Task, TaskExecutionHistory
@@ -12,22 +13,92 @@ def _utcnow() -> datetime:
 
 
 class CancellationRegistry:
-    """Tracks cooperative cancellation flags for currently executing tasks."""
+    """Tracks cooperative cancellation flags and live asyncio.Task handles."""
 
     def __init__(self) -> None:
         self._flags: dict[str, asyncio.Event] = {}
+        self._handles: dict[str, set[asyncio.Task]] = {}
+        self._owners: dict[str, str] = {}
 
-    def register(self, task_id: str) -> asyncio.Event:
-        event = asyncio.Event()
-        self._flags[task_id] = event
+    def register(self, task_id: str, user_id: Optional[str] = None) -> asyncio.Event:
+        event = self._flags.get(task_id)
+        if event is None:
+            event = asyncio.Event()
+            self._flags[task_id] = event
+        if user_id is not None:
+            self._owners[task_id] = user_id
         return event
 
-    def cancel(self, task_id: str) -> bool:
+    def bind_asyncio_task(
+        self,
+        task_id: str,
+        aio_task: Optional[asyncio.Task] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[asyncio.Task]:
+        """Associates a running asyncio.Task handle with task_id for hard cancellation."""
+        target = aio_task
+        if target is None:
+            try:
+                target = asyncio.current_task()
+            except RuntimeError:
+                return None
+        if target is None:
+            return None
+        self.register(task_id, user_id=user_id)
+        self._handles.setdefault(task_id, set()).add(target)
+        # If cancel() was already called before binding, trigger immediately
+        if self.is_cancelled(task_id) and not target.done():
+            target.cancel()
+        return target
+
+    def unbind_asyncio_task(
+        self,
+        task_id: str,
+        aio_task: Optional[asyncio.Task],
+    ) -> None:
+        if aio_task is None:
+            return
+        bucket = self._handles.get(task_id)
+        if not bucket:
+            return
+        bucket.discard(aio_task)
+        if not bucket:
+            self._handles.pop(task_id, None)
+
+    @contextmanager
+    def track_asyncio_task(
+        self,
+        task_id: str,
+        user_id: Optional[str] = None,
+    ) -> Iterator[None]:
+        """Context manager that binds the current asyncio.Task and always unbinds in finally."""
+        handle = self.bind_asyncio_task(task_id, user_id=user_id)
+        try:
+            yield
+        finally:
+            self.unbind_asyncio_task(task_id, handle)
+
+    def has_active_handles(self, task_id: Optional[str] = None) -> bool:
+        if task_id is not None:
+            bucket = self._handles.get(task_id)
+            return bool(bucket and any(not h.done() for h in bucket))
+        return any(any(not h.done() for h in bucket) for bucket in self._handles.values())
+
+    def cancel(self, task_id: str, user_id: Optional[str] = None) -> bool:
+        owner = self._owners.get(task_id)
+        if user_id is not None and owner is not None and owner != user_id:
+            return False
         event = self._flags.get(task_id)
-        if event:
+        cancelled_any = False
+        if event is not None:
             event.set()
-            return True
-        return False
+            cancelled_any = True
+        handles = list(self._handles.get(task_id) or ())
+        for handle in handles:
+            if not handle.done():
+                handle.cancel()
+                cancelled_any = True
+        return cancelled_any
 
     def is_cancelled(self, task_id: str) -> bool:
         event = self._flags.get(task_id)
@@ -35,6 +106,8 @@ class CancellationRegistry:
 
     def clear(self, task_id: str) -> None:
         self._flags.pop(task_id, None)
+        self._handles.pop(task_id, None)
+        self._owners.pop(task_id, None)
 
 
 cancellation_registry = CancellationRegistry()
@@ -202,11 +275,16 @@ class TaskManager:
         if task.status in ("completed", "failed", "cancelled"):
             return task
 
-        cancellation_registry.cancel(task.id)
-        subtasks = db.query(Task).filter(Task.parent_task_id == task.id).all()
+        cancellation_registry.cancel(task.id, user_id=user_id)
+        subtasks = (
+            db.query(Task)
+            .filter(Task.parent_task_id == task.id, Task.user_id == user_id)
+            .all()
+        )
         for sub in subtasks:
-            cancellation_registry.cancel(sub.id)
+            cancellation_registry.cancel(sub.id, user_id=user_id)
             if sub.status in ("pending", "running"):
+                # Preserve existing checkpoint_json and result_data untouched
                 await self.update_status(
                     db,
                     sub,
@@ -214,6 +292,7 @@ class TaskManager:
                     event_message="Cancelled by user.",
                 )
 
+        # Preserve existing checkpoint_json and result_data untouched
         return await self.update_status(
             db,
             task,

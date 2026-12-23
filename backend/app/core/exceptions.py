@@ -118,6 +118,30 @@ class QuotaExhaustedError(AscenException):
         )
 
 
+class BudgetExceededError(AscenException):
+    """Raised before a provider call when a configured task or daily token/turn budget is exceeded."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        budget_type: str,
+        limit: int,
+        used: int,
+        internal_detail: Optional[str] = None,
+    ):
+        super().__init__(
+            message=message,
+            status_code=429,
+            error_code="budget_exceeded",
+            internal_detail=internal_detail or message,
+            metadata={"budget_type": budget_type, "limit": int(limit), "used": int(used)},
+        )
+        self.budget_type = budget_type
+        self.limit = int(limit)
+        self.used = int(used)
+
+
 class AllProvidersFailedError(AscenException):
     def __init__(
         self,

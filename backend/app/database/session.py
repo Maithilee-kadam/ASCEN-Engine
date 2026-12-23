@@ -49,7 +49,7 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def _ensure_usage_record_columns() -> None:
-    """Safely adds conversation_id and task_id to existing usage_records tables without losing data."""
+    """Safely adds additive columns to existing usage_records tables without losing data."""
     try:
         inspector = inspect(engine)
         if not inspector.has_table("usage_records"):
@@ -71,6 +71,14 @@ def _ensure_usage_record_columns() -> None:
                         "CREATE INDEX IF NOT EXISTS ix_usage_records_task_id "
                         "ON usage_records (task_id)"
                     )
+                )
+            if "tokens_thinking" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE usage_records ADD COLUMN tokens_thinking INTEGER NOT NULL DEFAULT 0")
+                )
+            if "tokens_cached" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE usage_records ADD COLUMN tokens_cached INTEGER NOT NULL DEFAULT 0")
                 )
     except Exception:
         # Never block startup if schema already matches or dialect rejects SQLite syntax

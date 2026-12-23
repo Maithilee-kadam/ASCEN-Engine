@@ -60,9 +60,9 @@ class TaskExecutor:
         done_count = 0
 
         if parent_task:
-            cancellation_registry.register(parent_task.id)
+            cancellation_registry.register(parent_task.id, user_id=parent_task.user_id)
         for t in tasks:
-            cancellation_registry.register(t.id)
+            cancellation_registry.register(t.id, user_id=t.user_id)
 
         try:
             while pending_ids:
@@ -141,10 +141,23 @@ class TaskExecutor:
                     task_obj: Task, dep_context: dict[str, str]
                 ) -> tuple[Task, str | None, dict[str, Any], Exception | None]:
                     try:
-                        text, data = await runner(task_obj, dep_context)
-                        if cancellation_registry.is_cancelled(task_obj.id):
+                        with cancellation_registry.track_asyncio_task(
+                            task_obj.id, user_id=task_obj.user_id
+                        ):
+                            if parent_task:
+                                with cancellation_registry.track_asyncio_task(
+                                    parent_task.id, user_id=parent_task.user_id
+                                ):
+                                    text, data = await runner(task_obj, dep_context)
+                            else:
+                                text, data = await runner(task_obj, dep_context)
+                        if cancellation_registry.is_cancelled(task_obj.id) or (
+                            parent_task and cancellation_registry.is_cancelled(parent_task.id)
+                        ):
                             return task_obj, None, {}, TaskCancelledError()
                         return task_obj, text, data, None
+                    except asyncio.CancelledError:
+                        return task_obj, None, {}, TaskCancelledError()
                     except Exception as exc:
                         return task_obj, None, {}, exc
 
@@ -172,12 +185,13 @@ class TaskExecutor:
                             event_message="Step completed successfully.",
                         )
                     elif isinstance(err, TaskCancelledError):
-                        await task_manager.update_status(
-                            db,
-                            task_obj,
-                            "cancelled",
-                            event_message="Step cancelled by user.",
-                        )
+                        if task_obj.status != "cancelled":
+                            await task_manager.update_status(
+                                db,
+                                task_obj,
+                                "cancelled",
+                                event_message="Step cancelled by user.",
+                            )
                         raise err
                     else:
                         failed_ids.add(task_obj.id)

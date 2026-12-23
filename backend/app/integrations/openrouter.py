@@ -132,12 +132,17 @@ class OpenRouterProvider(BaseAIProvider):
         prompt_tok = usage.get("prompt_tokens")
         comp_tok = usage.get("completion_tokens")
         tot_tok = usage.get("total_tokens")
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        raw_think = comp_details.get("reasoning_tokens")
+        raw_cached = prompt_details.get("cached_tokens")
         return ProviderChatResponse(
             content=content.strip(),
             provider=self.name,
             model_id=model_id,
-            tokens_in=int(prompt_tok) if isinstance(prompt_tok, (int, float)) else None,
-            tokens_out=int(comp_tok) if isinstance(comp_tok, (int, float)) else None,
-            total_tokens=int(tot_tok) if isinstance(tot_tok, (int, float)) else None,
+            tokens_in=int(prompt_tok) if isinstance(prompt_tok, (int, float)) and not isinstance(prompt_tok, bool) else None,
+            tokens_out=int(comp_tok) if isinstance(comp_tok, (int, float)) and not isinstance(comp_tok, bool) else None,
+            tokens_thinking=int(raw_think) if isinstance(raw_think, (int, float)) and not isinstance(raw_think, bool) else None,
+            tokens_cached=int(raw_cached) if isinstance(raw_cached, (int, float)) and not isinstance(raw_cached, bool) else None,
+            total_tokens=int(tot_tok) if isinstance(tot_tok, (int, float)) and not isinstance(tot_tok, bool) else None,
             latency_ms=latency_ms,
         )

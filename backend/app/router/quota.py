@@ -41,6 +41,79 @@ class QuotaTracker:
         used = self.get_daily_count(db, provider=provider, model_id=model_id)
         return used < daily_limit
 
+    def get_user_daily_tokens(
+        self,
+        db: Session,
+        user_id: str,
+        usage_date: Optional[str] = None,
+    ) -> int:
+        """Returns persisted daily token consumption for a user.
+
+        Sums tokens_in + tokens_out + tokens_thinking across successful calls.
+        `tokens_cached` is intentionally NOT added on top of `tokens_in` to avoid
+        double-counting cached prompt tokens.
+        """
+        day = usage_date or today_utc_str()
+        row = (
+            db.query(
+                func.coalesce(func.sum(UsageRecord.tokens_in), 0),
+                func.coalesce(func.sum(UsageRecord.tokens_out), 0),
+                func.coalesce(func.sum(UsageRecord.tokens_thinking), 0),
+            )
+            .filter(
+                UsageRecord.user_id == user_id,
+                UsageRecord.usage_date == day,
+                UsageRecord.success.is_(True),
+            )
+            .first()
+        )
+        if not row:
+            return 0
+        return int(row[0] or 0) + int(row[1] or 0) + int(row[2] or 0)
+
+    def get_task_token_totals(
+        self,
+        db: Session,
+        *,
+        user_id: Optional[str],
+        task_id: str,
+    ) -> dict[str, int]:
+        """Returns cumulative persisted token counts and successful turn count for a task."""
+        q = db.query(
+            func.coalesce(func.sum(UsageRecord.tokens_in), 0),
+            func.coalesce(func.sum(UsageRecord.tokens_out), 0),
+            func.coalesce(func.sum(UsageRecord.tokens_thinking), 0),
+            func.coalesce(func.sum(UsageRecord.tokens_cached), 0),
+            func.count(UsageRecord.id),
+        ).filter(
+            UsageRecord.task_id == task_id,
+            UsageRecord.success.is_(True),
+        )
+        if user_id is not None:
+            q = q.filter(UsageRecord.user_id == user_id)
+        row = q.first()
+        if not row:
+            return {
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "tokens_thinking": 0,
+                "tokens_cached": 0,
+                "total_tokens": 0,
+                "turn_count": 0,
+            }
+        t_in = int(row[0] or 0)
+        t_out = int(row[1] or 0)
+        t_think = int(row[2] or 0)
+        t_cached = int(row[3] or 0)
+        return {
+            "tokens_in": t_in,
+            "tokens_out": t_out,
+            "tokens_thinking": t_think,
+            "tokens_cached": t_cached,
+            "total_tokens": t_in + t_out + t_think,
+            "turn_count": int(row[4] or 0),
+        }
+
     def record(
         self,
         db: Session,
@@ -52,8 +125,10 @@ class QuotaTracker:
         user_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         task_id: Optional[str] = None,
-        tokens_in: int = 0,
-        tokens_out: int = 0,
+        tokens_in: Optional[int] = 0,
+        tokens_out: Optional[int] = 0,
+        tokens_thinking: Optional[int] = 0,
+        tokens_cached: Optional[int] = 0,
         latency_ms: int = 0,
         success: bool = True,
         error_code: Optional[str] = None,
@@ -70,6 +145,8 @@ class QuotaTracker:
             usage_date=today_utc_str(),
             tokens_in=int(tokens_in) if tokens_in is not None else 0,
             tokens_out=int(tokens_out) if tokens_out is not None else 0,
+            tokens_thinking=int(tokens_thinking) if tokens_thinking is not None else 0,
+            tokens_cached=int(tokens_cached) if tokens_cached is not None else 0,
             latency_ms=int(latency_ms) if latency_ms is not None else 0,
             success=success,
             error_code=error_code,

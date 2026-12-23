@@ -15,6 +15,31 @@ from app.integrations.base import (
 )
 
 
+def _parse_int_field(usage: dict, key: str) -> int | None:
+    val = usage.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    ival = int(val)
+    return ival if ival >= 0 else None
+
+
+def _parse_gemini_usage(usage: dict | None) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Parses Gemini usageMetadata honestly without inventing missing counts.
+
+    Returns (prompt_tokens, candidate_tokens, thinking_tokens, cached_tokens, total_tokens).
+    Note: cachedContentTokenCount is a subset of promptTokenCount in Gemini API responses.
+    """
+    if not isinstance(usage, dict) or not usage:
+        return None, None, None, None, None
+    return (
+        _parse_int_field(usage, "promptTokenCount"),
+        _parse_int_field(usage, "candidatesTokenCount"),
+        _parse_int_field(usage, "thoughtsTokenCount"),
+        _parse_int_field(usage, "cachedContentTokenCount"),
+        _parse_int_field(usage, "totalTokenCount"),
+    )
+
+
 class GeminiProvider(BaseAIProvider):
     """Hosted Google Gemini API integration (free-tier capable via AI Studio)."""
 
@@ -104,16 +129,16 @@ class GeminiProvider(BaseAIProvider):
         parts = candidates[0].get("content", {}).get("parts") or []
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
         usage = data.get("usageMetadata") or {}
-        prompt_tok = usage.get("promptTokenCount")
-        cand_tok = usage.get("candidatesTokenCount")
-        total_tok = usage.get("totalTokenCount")
+        prompt_tok, cand_tok, think_tok, cached_tok, total_tok = _parse_gemini_usage(usage)
         return ProviderChatResponse(
             content=text,
             provider=self.name,
             model_id=model_id,
-            tokens_in=int(prompt_tok) if isinstance(prompt_tok, (int, float)) else None,
-            tokens_out=int(cand_tok) if isinstance(cand_tok, (int, float)) else None,
-            total_tokens=int(total_tok) if isinstance(total_tok, (int, float)) else None,
+            tokens_in=prompt_tok,
+            tokens_out=cand_tok,
+            tokens_thinking=think_tok,
+            tokens_cached=cached_tok,
+            total_tokens=total_tok,
             latency_ms=latency_ms,
         )
 

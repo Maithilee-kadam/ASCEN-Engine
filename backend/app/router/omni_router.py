@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import (
     AllProvidersFailedError,
+    BudgetExceededError,
     ConfigurationError,
     ProviderError,
     ProviderRateLimitError,
@@ -23,6 +24,11 @@ from app.integrations.base import (
 )
 from app.integrations.registry import ProviderRegistry, provider_registry
 from app.router.quota import QuotaTracker, quota_tracker
+from app.router.token_budget import (
+    TokenBudgetService,
+    estimate_input_tokens,
+    token_budget_service,
+)
 from app.security.api_keys import (
     get_effective_key_source,
     is_capability_allowed_for_provider,
@@ -102,9 +108,15 @@ class OmniRouter:
         self,
         registry: Optional[ProviderRegistry] = None,
         tracker: Optional[QuotaTracker] = None,
+        budget: Optional[TokenBudgetService] = None,
     ) -> None:
         self.registry = registry or provider_registry
         self.tracker = tracker or quota_tracker
+        self.budget = budget or (
+            TokenBudgetService(tracker=self.tracker)
+            if tracker is not None
+            else token_budget_service
+        )
 
     def _get_candidates(self, db: Session, capability: str) -> list[ModelConfiguration]:
         settings = get_settings()
@@ -251,135 +263,162 @@ class OmniRouter:
         # Allow a controlled retry per candidate only for transient timeouts (never infinite)
         per_model_retries = min(max(settings.PROVIDER_MAX_RETRIES, 1), 2)
 
-        for idx, cfg in enumerate(eligible):
-            provider = self.registry.get(cfg.provider)
-            if provider is None:
-                continue
-            cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
-            if cooldown is not None:
-                rem_sec, reason = cooldown
-                logger.info(
-                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
-                    f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
-                )
-                if on_attempt:
-                    await on_attempt(
-                        RouteAttemptEvent(
-                            provider=cfg.provider,
-                            model_id=cfg.model_id,
-                            attempt=attempt_num,
-                            status="skipped",
-                            detail=f"Skipped ({reason} cooldown)",
-                        )
-                    )
-                continue
-            was_fallback = idx > 0
-
-            for retry in range(per_model_retries):
-                attempt_num += 1
-                if on_attempt:
-                    await on_attempt(
-                        RouteAttemptEvent(
-                            provider=cfg.provider,
-                            model_id=cfg.model_id,
-                            attempt=attempt_num,
-                            status="trying",
-                            detail=f"Routing attempt {attempt_num} ({'backup' if was_fallback else 'primary'})",
-                        )
-                    )
-                try:
-                    with use_api_key_user(user_id):
-                        response = await provider.generate_chat(
-                            messages=messages,
-                            model_id=cfg.model_id,
-                            timeout_seconds=cfg.timeout_seconds,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                        )
-                    mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
-                    self.tracker.record(
-                        db,
-                        provider=cfg.provider,
-                        model_id=cfg.model_id,
-                        capability=capability,
-                        tier=cfg.tier,
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                        task_id=task_id,
-                        tokens_in=response.tokens_in,
-                        tokens_out=response.tokens_out,
-                        latency_ms=response.latency_ms,
-                        success=True,
-                        was_fallback=was_fallback,
-                    )
-                    if on_attempt:
-                        await on_attempt(
-                            RouteAttemptEvent(
-                                provider=cfg.provider,
-                                model_id=cfg.model_id,
-                                attempt=attempt_num,
-                                status="success",
-                                detail="Response received",
-                                latency_ms=response.latency_ms,
-                            )
-                        )
-                    return response
-                except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
-                    last_error = exc
-                    if isinstance(exc, ProviderRateLimitError):
-                        mark_cooldown(
-                            cfg.provider,
-                            cfg.model_id,
-                            exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
-                            is_daily_quota=exc.is_daily_quota,
-                            scope_provider=exc.scope_provider,
-                        )
-                    self.tracker.record(
-                        db,
-                        provider=cfg.provider,
-                        model_id=cfg.model_id,
-                        capability=capability,
-                        tier=cfg.tier,
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                        task_id=task_id,
-                        success=False,
-                        error_code=exc.error_code,
-                        was_fallback=was_fallback,
-                    )
-                    logger.warning(
-                        f"OmniRouter failover trigger [{cfg.provider}/{cfg.model_id}] "
-                        f"attempt={attempt_num}: {exc.internal_detail}"
-                    )
-                    if on_attempt:
-                        await on_attempt(
-                            RouteAttemptEvent(
-                                provider=cfg.provider,
-                                model_id=cfg.model_id,
-                                attempt=attempt_num,
-                                status="failed",
-                                detail=f"Attempt failed ({exc.error_code}); checking backup",
-                            )
-                        )
-                    # Fail over immediately when another eligible backup candidate exists
-                    # (never stall 90s retrying the same slow/timed-out model before trying backup).
-                    # Only retry the same model once on transient timeout when it is the last candidate.
-                    has_backup_remaining = any(
-                        get_active_cooldown(nxt.provider, nxt.model_id) is None
-                        for nxt in eligible[idx + 1 :]
-                    )
-                    if (
-                        not isinstance(exc, ProviderTimeoutError)
-                        or not exc.retryable
-                        or has_backup_remaining
-                    ):
-                        break
-                    if retry + 1 < per_model_retries:
-                        await asyncio.sleep(0.15 * (retry + 1))
-
-        raise AllProvidersFailedError(
-            internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
+        # Enforce configurable task/turn/daily token budgets BEFORE any provider call.
+        # Reserves conservative input estimate + capped max_output_tokens and exactly
+        # 1 logical turn across failover/retry attempts.
+        est_input = estimate_input_tokens(messages)
+        reservation = self.budget.check_and_reserve(
+            db,
+            user_id=user_id,
+            task_id=task_id,
+            estimated_input_tokens=est_input,
+            requested_max_output_tokens=max_tokens,
+            reserve_turn=True,
         )
+        effective_max_tokens = reservation.effective_max_output_tokens or max_tokens
+        try:
+            for idx, cfg in enumerate(eligible):
+                provider = self.registry.get(cfg.provider)
+                if provider is None:
+                    continue
+                cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
+                if cooldown is not None:
+                    rem_sec, reason = cooldown
+                    logger.info(
+                        f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
+                        f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
+                    )
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="skipped",
+                                detail=f"Skipped ({reason} cooldown)",
+                            )
+                        )
+                    continue
+                was_fallback = idx > 0
+
+                for retry in range(per_model_retries):
+                    attempt_num += 1
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="trying",
+                                detail=f"Routing attempt {attempt_num} ({'backup' if was_fallback else 'primary'})",
+                            )
+                        )
+                    try:
+                        with use_api_key_user(user_id):
+                            response = await provider.generate_chat(
+                                messages=messages,
+                                model_id=cfg.model_id,
+                                timeout_seconds=cfg.timeout_seconds,
+                                temperature=temperature,
+                                max_tokens=effective_max_tokens,
+                            )
+                        mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
+                        self.budget.reconcile_and_release(
+                            reservation,
+                            lambda: self.tracker.record(
+                                db,
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                capability=capability,
+                                tier=cfg.tier,
+                                user_id=user_id,
+                                conversation_id=conversation_id,
+                                task_id=task_id,
+                                tokens_in=response.tokens_in,
+                                tokens_out=response.tokens_out,
+                                tokens_thinking=response.tokens_thinking,
+                                tokens_cached=response.tokens_cached,
+                                latency_ms=response.latency_ms,
+                                success=True,
+                                was_fallback=was_fallback,
+                            ),
+                        )
+                        if on_attempt:
+                            await on_attempt(
+                                RouteAttemptEvent(
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    attempt=attempt_num,
+                                    status="success",
+                                    detail="Response received",
+                                    latency_ms=response.latency_ms,
+                                )
+                            )
+                        return response
+                    except BudgetExceededError:
+                        raise
+                    except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                        last_error = exc
+                        if isinstance(exc, ProviderRateLimitError):
+                            mark_cooldown(
+                                cfg.provider,
+                                cfg.model_id,
+                                exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                                is_daily_quota=exc.is_daily_quota,
+                                scope_provider=exc.scope_provider,
+                            )
+                        self.tracker.record(
+                            db,
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            capability=capability,
+                            tier=cfg.tier,
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            task_id=task_id,
+                            tokens_in=0,
+                            tokens_out=0,
+                            tokens_thinking=0,
+                            tokens_cached=0,
+                            success=False,
+                            error_code=exc.error_code,
+                            was_fallback=was_fallback,
+                        )
+                        logger.warning(
+                            f"OmniRouter failover trigger [{cfg.provider}/{cfg.model_id}] "
+                            f"attempt={attempt_num}: {exc.internal_detail}"
+                        )
+                        if on_attempt:
+                            await on_attempt(
+                                RouteAttemptEvent(
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    attempt=attempt_num,
+                                    status="failed",
+                                    detail=f"Attempt failed ({exc.error_code}); checking backup",
+                                )
+                            )
+                        # Fail over immediately when another eligible backup candidate exists
+                        # (never stall 90s retrying the same slow/timed-out model before trying backup).
+                        # Only retry the same model once on transient timeout when it is the last candidate.
+                        has_backup_remaining = any(
+                            get_active_cooldown(nxt.provider, nxt.model_id) is None
+                            for nxt in eligible[idx + 1 :]
+                        )
+                        if (
+                            not isinstance(exc, ProviderTimeoutError)
+                            or not exc.retryable
+                            or has_backup_remaining
+                        ):
+                            break
+                        if retry + 1 < per_model_retries:
+                            await asyncio.sleep(0.15 * (retry + 1))
+
+            raise AllProvidersFailedError(
+                internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
+            )
+        finally:
+            self.budget.release_reservation(reservation)
 
     async def route_image(
         self,

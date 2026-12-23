@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     PROVIDER_TIMEOUT_SECONDS: float = 45.0
     PROVIDER_MAX_RETRIES: int = 2
 
+    # Agent Token & Turn Budgets
+    AGENT_MAX_TASK_TOKENS: int = 120000
+    AGENT_MAX_TURNS_PER_TASK: int = 12
+    AGENT_MAX_USER_DAILY_TOKENS: int = 500000
+    AGENT_ESTIMATED_CHARS_PER_TOKEN: int = 4
+
     # OpenRouter (free-tier open-weight models)
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
@@ -94,6 +100,18 @@ class Settings(BaseSettings):
     def validate_upload_size(cls, v: int) -> int:
         if v < 1 or v > 100:
             raise ValueError("MAX_UPLOAD_SIZE_MB must be between 1 and 100")
+        return v
+
+    @field_validator(
+        "AGENT_MAX_TASK_TOKENS",
+        "AGENT_MAX_TURNS_PER_TASK",
+        "AGENT_MAX_USER_DAILY_TOKENS",
+        "AGENT_ESTIMATED_CHARS_PER_TOKEN",
+    )
+    @classmethod
+    def validate_positive_budget(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("Agent budget limits must be positive integers")
         return v
 
     @property
