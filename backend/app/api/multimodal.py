@@ -1,7 +1,9 @@
 import re
 from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
+from app.api.workspace import _validate_project_ref
+from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.database.models import FileRecord, User
 from app.database.session import get_db
@@ -13,16 +15,23 @@ from app.schemas.multimodal import (
     RerankRequest,
     SemanticSearchRequest,
     TTSRequest,
+    VideoQuestionRequest,
     VisionAnalysisRequest,
 )
 from app.security.dependencies import get_current_user
-from app.security.file_validation import validate_audio_upload, validate_upload
+from app.security.file_validation import (
+    save_user_file,
+    validate_audio_upload,
+    validate_upload,
+    validate_video_upload,
+)
 from app.services.embedding_service import embedding_service
 from app.services.image_service import image_service
 from app.services.ocr_service import ocr_service
 from app.services.rendering_service import rendering_service
 from app.services.rerank_service import rerank_service
 from app.services.speech_service import speech_service
+from app.services.video_service import detect_video_tools, video_service
 from app.services.vision_service import vision_service
 
 router = APIRouter(prefix="/multimodal", tags=["Multimodal"])
@@ -212,3 +221,115 @@ def render_preview(
 ):
     html_doc = rendering_service.build_preview_document(payload.content, title=payload.title)
     return MultimodalResultResponse(success=True, result_text=html_doc)
+
+
+@router.get("/capabilities")
+def get_multimodal_capabilities(
+    current_user: User = Depends(get_current_user),
+):
+    cfg = get_settings()
+    video_tools = detect_video_tools()
+    return {
+        "image_generation": True,
+        "vision_analysis": True,
+        "speech_to_text": True,
+        "text_to_speech": True,
+        "video_upload": True,
+        "video_understanding": bool(video_tools["available"]),
+        "video_tools": video_tools,
+        "limits": {
+            "max_video_upload_mb": int(cfg.MAX_VIDEO_UPLOAD_SIZE_MB),
+            "max_video_frames": int(cfg.MAX_VIDEO_FRAMES),
+            "max_video_duration_seconds": int(cfg.MAX_VIDEO_DURATION_SECONDS),
+        },
+    }
+
+
+@router.post("/video/upload", response_model=MultimodalResultResponse, status_code=status.HTTP_201_CREATED)
+async def upload_video(
+    file: UploadFile = File(...),
+    project_id: Optional[str] = Form(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    raw_bytes = await file.read()
+    try:
+        _validate_project_ref(db, current_user.id, project_id)
+        safe_name, ext, mime_type = validate_video_upload(
+            file.filename or "video.mp4",
+            file.content_type,
+            raw_bytes,
+        )
+        stored_name = save_user_file(current_user.id, ext, raw_bytes)
+        record = FileRecord(
+            user_id=current_user.id,
+            project_id=project_id,
+            original_name=safe_name,
+            stored_name=stored_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            category="upload",
+            extracted_text="",
+        )
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+        video_tools = detect_video_tools()
+        return MultimodalResultResponse(
+            success=True,
+            file_id=record.id,
+            url=f"/api/v1/files/{record.id}/download",
+            data={
+                "id": record.id,
+                "original_name": record.original_name,
+                "mime_type": record.mime_type,
+                "size_bytes": record.size_bytes,
+                "video_tools": video_tools,
+                "download_url": f"/api/v1/files/{record.id}/download",
+            },
+        )
+    finally:
+        await file.close()
+
+
+@router.post("/video/{file_id}/summarize", response_model=MultimodalResultResponse)
+async def summarize_video(
+    file_id: str,
+    max_frames: Optional[int] = Query(default=None, ge=1, le=12),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = await video_service.summarize_video(
+        db,
+        user_id=current_user.id,
+        file_id=file_id,
+        max_frames=max_frames,
+    )
+    return MultimodalResultResponse(
+        success=bool(res.get("success")),
+        file_id=res.get("file_id"),
+        result_text=res.get("result_text"),
+        data=res,
+    )
+
+
+@router.post("/video/{file_id}/ask", response_model=MultimodalResultResponse)
+async def ask_video(
+    file_id: str,
+    payload: VideoQuestionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = await video_service.ask_video_question(
+        db,
+        user_id=current_user.id,
+        file_id=file_id,
+        question=payload.question,
+        max_frames=payload.max_frames,
+    )
+    return MultimodalResultResponse(
+        success=bool(res.get("success")),
+        file_id=res.get("file_id"),
+        result_text=res.get("result_text"),
+        data=res,
+    )

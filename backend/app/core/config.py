@@ -53,6 +53,18 @@ class Settings(BaseSettings):
     AGENT_MAX_TOOL_OUTPUT_CHARS: int = 10000
     GEMINI_CODING_MODEL: str = ""
 
+    # Phase 3 Docker Sandbox Defaults
+    SANDBOX_DEFAULT_TIMEOUT_SECONDS: int = 90
+    SANDBOX_MAX_TIMEOUT_SECONDS: int = 180
+    SANDBOX_CPU_LIMIT: str = "1.0"
+    SANDBOX_MEMORY_LIMIT: str = "512m"
+    SANDBOX_PIDS_LIMIT: int = 64
+
+    # Phase 5 Video Resource Limits
+    MAX_VIDEO_UPLOAD_SIZE_MB: int = 50
+    MAX_VIDEO_FRAMES: int = 12
+    MAX_VIDEO_DURATION_SECONDS: int = 600
+
     # OpenRouter (free-tier open-weight models)
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
@@ -138,6 +150,10 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @property
+    def max_video_upload_bytes(self) -> int:
+        return self.MAX_VIDEO_UPLOAD_SIZE_MB * 1024 * 1024
 
     @property
     def storage_path(self) -> Path:

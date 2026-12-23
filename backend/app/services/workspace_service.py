@@ -1212,6 +1212,127 @@ class WorkspaceService:
         db.commit()
         db.refresh(ws)
 
+    def apply_single_staged_file(
+        self,
+        db: Session,
+        ws: CodeWorkspace,
+        *,
+        rel_path: str,
+        approved_deletion: bool = False,
+    ) -> str:
+        """Applies one staged file change and keeps remaining staged edits pending."""
+        staged = dict(ws.staged_changes_json or {})
+        if staged.get("status") != "pending":
+            raise ValidationError("No pending staged changes to apply.")
+        clean_target = sanitize_workspace_rel_path(rel_path)
+        edits = list(staged.get("edits") or [])
+        match = next((e for e in edits if e.get("path") == clean_target), None)
+        if match is None:
+            raise NotFoundError(f"No pending staged edit found for '{clean_target}'.")
+
+        action = match.get("action")
+        clean_rel, target = self.resolve_workspace_file(ws.user_id, ws.id, clean_target)
+        previous = target.read_text(encoding="utf-8", errors="replace") if target.exists() else None
+        change_id = f"{staged.get('change_id') or uuid.uuid4().hex[:12]}_{uuid.uuid4().hex[:4]}"
+
+        if action == "delete":
+            if not approved_deletion:
+                raise ValidationError(f"Explicit approval is required to delete '{clean_rel}'.")
+            if target.exists():
+                target.unlink()
+            db.add(
+                WorkspaceFileVersion(
+                    workspace_id=ws.id,
+                    user_id=ws.user_id,
+                    change_id=change_id,
+                    file_path=clean_rel,
+                    action="delete",
+                    previous_content=previous,
+                    new_content=None,
+                    summary=match.get("summary", "Applied AI deletion")[:255],
+                )
+            )
+        elif action in ("create", "update"):
+            new_content = match.get("updated_content", "")
+            reason = check_exclusion_reason(clean_rel, len(new_content.encode("utf-8")))
+            if reason:
+                raise ValidationError(f"Blocked unsafe change to '{clean_rel}': {reason}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new_content, encoding="utf-8")
+            db.add(
+                WorkspaceFileVersion(
+                    workspace_id=ws.id,
+                    user_id=ws.user_id,
+                    change_id=change_id,
+                    file_path=clean_rel,
+                    action="update" if previous is not None else "create",
+                    previous_content=previous,
+                    new_content=new_content,
+                    summary=match.get("summary", "Applied AI edit")[:255],
+                )
+            )
+        else:
+            raise ValidationError(f"Unsupported staged action '{action}'.")
+
+        remaining = [e for e in edits if e.get("path") != clean_target]
+        if remaining:
+            staged["edits"] = remaining
+            ws.staged_changes_json = staged
+        else:
+            ws.staged_changes_json = {
+                **staged,
+                "edits": [],
+                "status": "applied",
+                "applied_at": utcnow_iso(),
+            }
+        hist = list(ws.conversation_history_json or [])
+        hist.append({
+            "role": "assistant",
+            "content": f"Applied staged change for `{clean_rel}`.",
+            "changed_files": [clean_rel],
+            "status": "applied",
+            "ts": utcnow_iso(),
+        })
+        ws.conversation_history_json = hist
+        db.commit()
+        self._reindex(db, ws)
+        return clean_rel
+
+    def reject_single_staged_file(
+        self,
+        db: Session,
+        ws: CodeWorkspace,
+        *,
+        rel_path: str,
+    ) -> str:
+        """Discards one staged file change without touching the original file on disk."""
+        staged = dict(ws.staged_changes_json or {})
+        if staged.get("status") != "pending":
+            raise ValidationError("No pending staged changes to reject.")
+        clean_target = sanitize_workspace_rel_path(rel_path)
+        edits = list(staged.get("edits") or [])
+        if not any(e.get("path") == clean_target for e in edits):
+            raise NotFoundError(f"No pending staged edit found for '{clean_target}'.")
+
+        remaining = [e for e in edits if e.get("path") != clean_target]
+        if remaining:
+            staged["edits"] = remaining
+            ws.staged_changes_json = staged
+        else:
+            ws.staged_changes_json = None
+        hist = list(ws.conversation_history_json or [])
+        hist.append({
+            "role": "assistant",
+            "content": f"Rejected staged change for `{clean_target}`. Original file remains untouched.",
+            "changed_files": [],
+            "status": "rejected",
+            "ts": utcnow_iso(),
+        })
+        ws.conversation_history_json = hist
+        db.commit()
+        db.refresh(ws)
+        return clean_target
+
     def undo_last_change(self, db: Session, ws: CodeWorkspace) -> list[str]:
         latest = (
             db.query(WorkspaceFileVersion)

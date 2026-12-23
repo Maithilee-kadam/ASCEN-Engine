@@ -359,6 +359,23 @@ export const api = {
     request('/multimodal/image/generate', { method: 'POST', body: payload }),
   extractOcr: (fileId) =>
     request('/multimodal/ocr/extract', { method: 'POST', body: { file_id: fileId } }),
+  multimodalCapabilities: () => request('/multimodal/capabilities'),
+  uploadVideo: (file, projectId = null) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (projectId) form.append('project_id', projectId);
+    return request('/multimodal/video/upload', { method: 'POST', body: form });
+  },
+  summarizeVideo: (fileId, maxFrames = null) =>
+    request(
+      `/multimodal/video/${fileId}/summarize${maxFrames ? `?max_frames=${encodeURIComponent(maxFrames)}` : ''}`,
+      { method: 'POST' }
+    ),
+  askVideo: (fileId, question, maxFrames = null) =>
+    request(`/multimodal/video/${fileId}/ask`, {
+      method: 'POST',
+      body: { question, max_frames: maxFrames },
+    }),
 
   // Code Workspace
   listWorkspaces: (conversationId) =>
@@ -427,10 +444,37 @@ export const api = {
       method: 'POST',
       body: { approved_deletions: approvedDeletions, run_verification: runVerification },
     }),
+  applyWorkspaceFileChange: (id, filePath, approvedDeletion = false, runVerification = true) =>
+    request(`/workspaces/${id}/changes/apply-file`, {
+      method: 'POST',
+      body: {
+        path: filePath,
+        approved_deletion: approvedDeletion,
+        run_verification: runVerification,
+      },
+    }),
+  rejectWorkspaceFileChange: (id, filePath) =>
+    request(`/workspaces/${id}/changes/reject-file`, {
+      method: 'POST',
+      body: { path: filePath },
+    }),
   rejectWorkspaceChanges: (id) =>
     request(`/workspaces/${id}/changes/reject`, { method: 'POST' }),
   undoWorkspaceChanges: (id) =>
     request(`/workspaces/${id}/changes/undo`, { method: 'POST' }),
+  getWorkspaceSummary: (id) => request(`/workspaces/${id}/summary`),
+  getWorkspaceApiMap: (id) => request(`/workspaces/${id}/api-map`),
+  getWorkspaceRelated: (id, filePath) =>
+    request(`/workspaces/${id}/related?path=${encodeURIComponent(filePath)}`),
+  runWorkspaceAiAction: (id, payload) =>
+    request(`/workspaces/${id}/ai-action`, { method: 'POST', body: payload }),
+  getTerminalRuntimes: (id) => request(`/workspaces/${id}/terminal/runtimes`),
+  getTerminalHistory: (id, limit = 20) =>
+    request(`/workspaces/${id}/terminal/history?limit=${encodeURIComponent(limit)}`),
+  runTerminalCommand: (id, payload) =>
+    request(`/workspaces/${id}/terminal/run`, { method: 'POST', body: payload }),
+  cancelTerminalCommand: (id, executionId) =>
+    request(`/workspaces/${id}/terminal/${executionId}/cancel`, { method: 'POST' }),
   verifyWorkspace: (id, allowNetwork = false) =>
     request(`/workspaces/${id}/verify`, {
       method: 'POST',

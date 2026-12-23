@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileArchive,
   FileText,
+  Film,
   Folder,
   ImageOff,
   Loader2,
@@ -612,6 +613,46 @@ export default function MessageBubble({ message }) {
             {artifacts.map((art, idx) => {
               if (art.type === 'image') {
                 return <ImageArtifactCard key={art.file_id || `img-${idx}`} art={art} />;
+              }
+
+              if (art.type === 'video_analysis') {
+                const unavailable = art.status === 'media_tools_unavailable';
+                return (
+                  <div
+                    key={art.file_id || `vid-${idx}`}
+                    className={`rounded-2xl border p-3.5 text-xs space-y-2 max-w-xl ${
+                      unavailable
+                        ? 'border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+                        : 'border-sky-200 dark:border-sky-800/60 bg-sky-50/50 dark:bg-slate-900 text-slate-800 dark:text-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-semibold">
+                        <Film className="h-4 w-4 shrink-0" />
+                        <span className="truncate">{art.filename || 'Video'}</span>
+                      </div>
+                      <span className="rounded-md bg-white/80 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase">
+                        {unavailable ? 'ffmpeg unavailable' : `${art.frames_analyzed || 0} frames`}
+                      </span>
+                    </div>
+                    {art.limitation && <div className="text-[11px]">{art.limitation}</div>}
+                    {art.timestamps?.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {art.timestamps.map((ts) => (
+                          <span key={ts} className="rounded bg-white/80 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px]">
+                            {ts}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {art.transcript && (
+                      <details className="text-[11px]">
+                        <summary className="cursor-pointer font-medium">Audio transcript</summary>
+                        <pre className="mt-1 whitespace-pre-wrap text-[10px] opacity-90">{art.transcript}</pre>
+                      </details>
+                    )}
+                  </div>
+                );
               }
 
               if (art.type === 'project_bundle' || art.type === 'file') {

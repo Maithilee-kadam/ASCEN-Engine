@@ -402,3 +402,34 @@ class WorkspaceFileVersion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     workspace: Mapped["CodeWorkspace"] = relationship(back_populates="versions")
+
+
+class TerminalExecution(Base):
+    """Persisted isolated Docker command execution history (never executes on Windows host)."""
+
+    __tablename__ = "terminal_executions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("code_workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    task_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    runtime: Mapped[str] = mapped_column(String(32), default="python", nullable=False)
+    image: Mapped[str] = mapped_column(String(120), default="python:3.12-slim", nullable=False)
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), default="pending", index=True, nullable=False
+    )  # pending | awaiting_approval | running | passed | failed | timeout | cancelled | sandbox_unavailable | error
+    isolated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    network_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stderr: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    limitation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

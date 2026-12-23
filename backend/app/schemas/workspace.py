@@ -86,3 +86,32 @@ class WorkspaceActionResponse(BaseModel):
     verification: Optional[dict[str, Any]] = None
     task_id: Optional[str] = None
     analyzed_files: list[str] = Field(default_factory=list)
+
+
+class WorkspaceApplyFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+    approved_deletion: bool = False
+    run_verification: bool = True
+
+
+class WorkspaceRejectFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+
+
+class WorkspaceTerminalRunRequest(BaseModel):
+    command: str = Field(min_length=1, max_length=2000)
+    runtime: str = Field(default="python", max_length=32)
+    timeout_seconds: Optional[int] = Field(default=None, ge=5, le=180)
+    allow_network: bool = False
+    approved: bool = False
+    approval_execution_id: Optional[str] = Field(default=None, max_length=64)
+    command_hash: Optional[str] = Field(default=None, max_length=64)
+    task_id: Optional[str] = None
+
+
+class WorkspaceAiActionRequest(BaseModel):
+    action: Literal["explain", "generate", "refactor", "fix", "document", "improve", "explain_error"]
+    path: Optional[str] = Field(default=None, max_length=512)
+    selected_code: Optional[str] = Field(default=None, max_length=20000)
+    error_output: Optional[str] = Field(default=None, max_length=20000)
+    extra_instruction: Optional[str] = Field(default=None, max_length=2000)

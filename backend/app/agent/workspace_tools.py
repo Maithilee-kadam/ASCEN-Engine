@@ -207,6 +207,19 @@ WORKSPACE_TOOL_DEFINITIONS: list[ToolDefinition] = [
         description="Run static-only verification on the current staged overlay (never executes generated code on the host).",
         parameters={"type": "object", "properties": {}},
     ),
+    ToolDefinition(
+        name="run_command",
+        description="Request executing a project command inside an isolated Docker container. Always requires explicit user approval and never runs on the Windows host.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to run inside /workspace."},
+                "runtime": {"type": "string", "description": "Runtime: python, node, javascript, java, go, or rust."},
+                "timeout_seconds": {"type": "integer", "description": "Optional timeout in seconds."},
+            },
+            "required": ["command"],
+        },
+    ),
 ]
 
 
@@ -244,9 +257,25 @@ class WorkspaceToolExecutor:
         return clean_rel
 
     def _canonical_call_key(self, name: str, args: dict[str, Any]) -> str:
-        # Read calls are invalidated if the target file's overlay version changed
-        overlay_tag = self.overlay.version if name in ("read_file", "verify_staged", "list_files", "search_code") else 0
-        blob = json.dumps({"tool": name, "args": args, "v": overlay_tag}, sort_keys=True, default=str)
+        # Read calls are invalidated only when the TARGET file's staged state changes
+        if name == "read_file":
+            raw_path = str(args.get("path") or "")
+            try:
+                clean = sanitize_workspace_rel_path(raw_path)
+            except ValidationError:
+                clean = raw_path
+            target_edit = self.overlay.edits.get(clean)
+            if target_edit is not None:
+                body = target_edit.get("updated_content") or ""
+                version_tag = hashlib.sha256(f"{target_edit.get('action')}:{body}".encode("utf-8")).hexdigest()[:12]
+            else:
+                base_body = self.overlay.base_files.get(clean, "")
+                version_tag = hashlib.sha256(base_body.encode("utf-8")).hexdigest()[:12]
+        elif name in ("verify_staged", "list_files", "search_code"):
+            version_tag = str(self.overlay.version)
+        else:
+            version_tag = "0"
+        blob = json.dumps({"tool": name, "args": args, "v": version_tag}, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -276,6 +305,7 @@ class WorkspaceToolExecutor:
                     from app.services.project_intelligence import slice_file_lines
                     redacted, hits = redact_file_secrets(staged_text)
                     sliced = slice_file_lines(redacted, start_line=start_line, end_line=end_line, max_chars=self.max_output_chars)
+                    framed = f'<UNTRUSTED_PROJECT_FILE path="{clean_rel}">\n{sliced["content"]}\n</UNTRUSTED_PROJECT_FILE>'
                     return _truncate_json_payload(
                         {
                             "ok": True,
@@ -283,15 +313,16 @@ class WorkspaceToolExecutor:
                             "source": "staged_overlay",
                             "path": clean_rel,
                             "secrets_redacted": hits,
-                            **sliced,
+                            **{**sliced, "content": framed},
                         },
                         self.max_output_chars,
                     )
                 res = self.ws_service.read_file_range(
                     self.ws, clean_rel, start_line=start_line, end_line=end_line, max_chars=self.max_output_chars
                 )
+                framed = f'<UNTRUSTED_PROJECT_FILE path="{clean_rel}">\n{res["content"]}\n</UNTRUSTED_PROJECT_FILE>'
                 return _truncate_json_payload(
-                    {"ok": True, "untrusted_file_data": True, "source": "workspace", **res},
+                    {"ok": True, "untrusted_file_data": True, "source": "workspace", **{**res, "content": framed}},
                     self.max_output_chars,
                 )
 
@@ -415,6 +446,31 @@ class WorkspaceToolExecutor:
                     "not_executed_reasons": report.get("not_executed_reasons") or [],
                 }
                 return _truncate_json_payload(compact, self.max_output_chars)
+
+            if name == "run_command":
+                from app.sandbox.docker_runner import resolve_runtime_profile, validate_sandbox_command
+                from app.services.terminal_service import compute_command_hash
+
+                clean_cmd = validate_sandbox_command(str(args.get("command") or ""))
+                rt_key, profile = resolve_runtime_profile(str(args.get("runtime") or "python"))
+                avail = self.verifier.runner.detect_availability()
+                cmd_hash = compute_command_hash(self.ws.id, rt_key, clean_cmd, False)
+                return {
+                    "ok": True,
+                    "executed": False,
+                    "requires_approval": True,
+                    "status": "awaiting_approval",
+                    "command": clean_cmd,
+                    "runtime": rt_key,
+                    "image": profile["image"],
+                    "command_hash": cmd_hash,
+                    "sandbox_available": bool(avail.get("available")),
+                    "note": (
+                        "Command requires explicit user approval in the Terminal pane before execution."
+                        if avail.get("available")
+                        else "Command was NOT executed because Docker is unavailable on this host (never runs on Windows)."
+                    ),
+                }
 
             return {"ok": False, "error": f"Unknown tool '{name}'."}
         except (ValidationError, NotFoundError) as exc:

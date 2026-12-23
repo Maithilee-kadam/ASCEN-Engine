@@ -16,6 +16,8 @@ from app.tasks.events import task_event_bus
 from app.tasks.manager import task_manager
 from app.schemas.workspace import (
     WorkspaceActionResponse,
+    WorkspaceAiActionRequest,
+    WorkspaceApplyFileRequest,
     WorkspaceApplyRequest,
     WorkspaceDetailResponse,
     WorkspaceEditRequest,
@@ -23,10 +25,13 @@ from app.schemas.workspace import (
     WorkspaceFileRenameRequest,
     WorkspaceFileResponse,
     WorkspaceFileWriteRequest,
+    WorkspaceRejectFileRequest,
     WorkspaceSummaryResponse,
+    WorkspaceTerminalRunRequest,
     WorkspaceVerifyRequest,
 )
 from app.security.dependencies import get_current_user, get_user_from_token
+from app.services.terminal_service import terminal_service
 from app.services.workspace_service import workspace_service
 
 router = APIRouter(prefix="/workspaces", tags=["Code Workspace"])
@@ -433,10 +438,28 @@ def get_workspace_agent_usage(
         task_totals = quota_tracker.get_task_token_totals(db, user_id=current_user.id, task_id=task_id)
 
     daily_used = quota_tracker.get_user_daily_tokens(db, user_id=current_user.id)
+    last_resumable_task_id: Optional[str] = None
+    candidates = (
+        db.query(Task)
+        .filter(
+            Task.user_id == current_user.id,
+            Task.status.in_(["cancelled", "failed"]),
+        )
+        .order_by(Task.updated_at.desc())
+        .limit(30)
+        .all()
+    )
+    for t in candidates:
+        ctx = t.context_json or {}
+        if ctx.get("workspace_id") == ws.id and ctx.get("mode") == "iterative_coding_loop":
+            last_resumable_task_id = t.id
+            break
+
     return {
         "workspace_id": ws.id,
         "task_id": task_id,
         "active_task_id": _ACTIVE_WORKSPACE_RUNS.get(ws.id),
+        "last_resumable_task_id": last_resumable_task_id,
         "task": task_totals,
         "daily_tokens_used": daily_used,
         "limits": {
@@ -447,6 +470,261 @@ def get_workspace_agent_usage(
             "max_tool_output_chars": int(cfg.AGENT_MAX_TOOL_OUTPUT_CHARS),
         },
     }
+
+
+def _build_ai_action_instruction(payload: WorkspaceAiActionRequest) -> str:
+    target = f" in `{payload.path}`" if payload.path else ""
+    snippet = ""
+    if payload.selected_code and payload.selected_code.strip():
+        snippet = f"\n\nSelected code:\n```\n{payload.selected_code.strip()[:12000]}\n```"
+    err = ""
+    if payload.error_output and payload.error_output.strip():
+        err = f"\n\nError output:\n```\n{payload.error_output.strip()[:12000]}\n```"
+    extra = f"\n\nAdditional details: {payload.extra_instruction.strip()}" if (payload.extra_instruction and payload.extra_instruction.strip()) else ""
+
+    templates = {
+        "explain": (
+            f"Read and explain the code{target} clearly (purpose, flow, key symbols, and any subtle risks). "
+            "Do NOT modify any files unless explicitly requested."
+        ),
+        "generate": (
+            f"Generate clean, idiomatic code{target} matching the existing project style and stage the changes safely."
+        ),
+        "refactor": (
+            f"Refactor the code{target} to improve clarity, modularity, and maintainability without changing external behavior. "
+            "Stage the proposed edits."
+        ),
+        "fix": (
+            f"Diagnose and fix bugs or issues{target}. Stage minimal targeted edits and verify the staged result."
+        ),
+        "document": (
+            f"Add concise, accurate docstrings and clarifying comments to the code{target}. Stage the edits without altering logic."
+        ),
+        "improve": (
+            f"Review the code{target} and apply high-value improvements (edge cases, validation, performance, readability) as staged edits."
+        ),
+        "explain_error": (
+            f"Analyze the execution/verification error below{target}, explain the root cause clearly, and propose a safe staged fix if appropriate."
+        ),
+    }
+    return f"{templates[payload.action]}{snippet}{err}{extra}"
+
+
+@router.get("/{workspace_id}/summary")
+def get_workspace_summary(
+    workspace_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return workspace_service.get_project_summary(ws)
+
+
+@router.get("/{workspace_id}/api-map")
+def get_workspace_api_map(
+    workspace_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return workspace_service.get_project_api_map(ws)
+
+
+@router.get("/{workspace_id}/related")
+def get_workspace_related_files(
+    workspace_id: str,
+    path: str = Query(..., min_length=1, max_length=512),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return workspace_service.get_related_files(ws, path)
+
+
+@router.post("/{workspace_id}/ai-action", status_code=status.HTTP_202_ACCEPTED)
+async def run_workspace_ai_action(
+    workspace_id: str,
+    payload: WorkspaceAiActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    if workspace_id in _ACTIVE_WORKSPACE_RUNS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An AI agent task is already running on this workspace. Wait or stop it first.",
+        )
+
+    instruction = _build_ai_action_instruction(payload)
+    task = task_manager.create_task(
+        db,
+        user_id=current_user.id,
+        title=f"AI {payload.action}: {(payload.path or ws.name)[:45]}",
+        description=instruction[:500],
+        task_type="code",
+        priority=1,
+        project_id=ws.project_id,
+        conversation_id=ws.conversation_id,
+        context_json={
+            "workspace_id": ws.id,
+            "mode": "iterative_coding_loop",
+            "ai_action": payload.action,
+            "target_path": payload.path,
+        },
+    )
+    from app.services.workspace_service import utcnow_iso
+
+    hist = list(ws.conversation_history_json or [])
+    hist.append({
+        "role": "user",
+        "content": f"[{payload.action.replace('_', ' ').title()}] {payload.path or ws.name}",
+        "changed_files": [],
+        "status": "sent",
+        "ts": utcnow_iso(),
+    })
+    ws.conversation_history_json = hist
+    db.commit()
+
+    _ACTIVE_WORKSPACE_RUNS[workspace_id] = task.id
+    bg = asyncio.create_task(
+        _run_workspace_agent_bg(
+            workspace_id=ws.id,
+            user_id=current_user.id,
+            task_id=task.id,
+            instruction=instruction,
+            active_file=payload.path,
+            attached_paths=[payload.path] if payload.path else [],
+            resume=False,
+        )
+    )
+    _BACKGROUND_TASKS.add(bg)
+    bg.add_done_callback(_BACKGROUND_TASKS.discard)
+    return {
+        "workspace_id": ws.id,
+        "task_id": task.id,
+        "action": payload.action,
+        "status": "running",
+    }
+
+
+@router.get("/{workspace_id}/terminal/runtimes")
+def list_terminal_runtimes(
+    workspace_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return terminal_service.list_runtimes()
+
+
+@router.get("/{workspace_id}/terminal/history")
+def list_terminal_history(
+    workspace_id: str,
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return {
+        "workspace_id": ws.id,
+        "executions": terminal_service.list_history(
+            db, user_id=current_user.id, workspace_id=ws.id, limit=limit
+        ),
+    }
+
+
+@router.post("/{workspace_id}/terminal/run")
+async def run_terminal_command(
+    workspace_id: str,
+    payload: WorkspaceTerminalRunRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return await terminal_service.execute_command(
+        db,
+        ws=ws,
+        user_id=current_user.id,
+        command=payload.command,
+        runtime=payload.runtime,
+        timeout_seconds=payload.timeout_seconds,
+        allow_network=payload.allow_network,
+        approved=payload.approved,
+        approval_execution_id=payload.approval_execution_id,
+        command_hash=payload.command_hash,
+        task_id=payload.task_id,
+    )
+
+
+@router.post("/{workspace_id}/terminal/{execution_id}/cancel")
+async def cancel_terminal_command(
+    workspace_id: str,
+    execution_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    return await terminal_service.cancel_execution(
+        db,
+        user_id=current_user.id,
+        workspace_id=ws.id,
+        execution_id=execution_id,
+    )
+
+
+@router.post("/{workspace_id}/changes/apply-file", response_model=WorkspaceActionResponse)
+async def apply_single_workspace_change(
+    workspace_id: str,
+    payload: WorkspaceApplyFileRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    applied_path = workspace_service.apply_single_staged_file(
+        db,
+        ws,
+        rel_path=payload.path,
+        approved_deletion=payload.approved_deletion,
+    )
+    verification = None
+    if payload.run_verification:
+        files = workspace_service.read_all_files(ws)
+        verification = await universal_verifier.verify(
+            user_id=current_user.id,
+            files=files,
+            project_name=ws.name,
+            workspace_dir=None,
+            allow_network=False,
+        )
+        ws.last_verification_json = verification
+        db.commit()
+        db.refresh(ws)
+    return WorkspaceActionResponse(
+        status="applied",
+        message=f"Applied staged change for {applied_path}.",
+        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
+        verification=verification,
+    )
+
+
+@router.post("/{workspace_id}/changes/reject-file", response_model=WorkspaceActionResponse)
+def reject_single_workspace_change(
+    workspace_id: str,
+    payload: WorkspaceRejectFileRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    rejected_path = workspace_service.reject_single_staged_file(
+        db,
+        ws,
+        rel_path=payload.path,
+    )
+    return WorkspaceActionResponse(
+        status="rejected",
+        message=f"Rejected staged change for {rejected_path}. Original file remains intact.",
+        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
+    )
 
 
 @router.post("/{workspace_id}/changes/apply", response_model=WorkspaceActionResponse)

@@ -41,6 +41,11 @@ class RenderPreviewRequest(BaseModel):
     title: str = Field(default="Generated Preview", max_length=120)
 
 
+class VideoQuestionRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+    max_frames: Optional[int] = Field(default=None, ge=1, le=12)
+
+
 class MultimodalResultResponse(BaseModel):
     success: bool
     result_text: Optional[str] = None

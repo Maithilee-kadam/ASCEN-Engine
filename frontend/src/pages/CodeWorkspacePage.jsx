@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   FolderUp,
+  GitBranch,
   History,
   Loader2,
   Paperclip,
@@ -21,12 +22,15 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  Terminal,
   Trash2,
   Undo2,
   Upload,
   X,
 } from 'lucide-react';
 import { api } from '../services/api';
+import MonacoCodeEditor from '../components/MonacoCodeEditor';
+import TerminalPane from '../components/TerminalPane';
 
 function buildFileTree(files) {
   const root = { name: '', path: '', type: 'dir', children: {} };
@@ -208,9 +212,15 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
   const [showExcluded, setShowExcluded] = useState(false);
 
   const [activeFile, setActiveFile] = useState(null);
+  const [openTabs, setOpenTabs] = useState([]); // [{ path, dirty }]
+  const [draftsByPath, setDraftsByPath] = useState({});
   const [editorTab, setEditorTab] = useState('code'); // code | diff | original | edit
   const [draftContent, setDraftContent] = useState('');
   const [savingFile, setSavingFile] = useState(false);
+  const [showTerminal, setShowTerminal] = useState(false);
+  const [showRelated, setShowRelated] = useState(false);
+  const [relatedInfo, setRelatedInfo] = useState(null);
+  const [applyingFile, setApplyingFile] = useState(null);
 
   const [instruction, setInstruction] = useState('');
   const [attachedPaths, setAttachedPaths] = useState([]);
@@ -267,6 +277,13 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
     try {
       const data = await api.getWorkspaceUsage(wsId, taskId);
       setAgentUsage(data);
+      if (data?.last_resumable_task_id && !data?.active_task_id) {
+        setResumableTaskId((prev) => prev || data.last_resumable_task_id);
+      }
+      if (data?.active_task_id) {
+        setActiveAgentTaskId(data.active_task_id);
+        setEditingAi(true);
+      }
     } catch {
       // ignore usage poll errors
     }
@@ -318,7 +335,15 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           max_user_daily_tokens: data.daily_tokens_limit || 500000,
         },
       });
-    } else if (event === 'agent_staged' || event === 'agent_completed') {
+    } else if (event === 'agent_staged') {
+      // Keep editingAi/activeAgentTaskId active until terminal event arrives (completed/cancelled/error)
+      api.getWorkspace(activeWs.id).then((detail) => {
+        setActiveWs(detail);
+        if (detail.staged_changes?.status === 'pending') {
+          setShowReviewPanel(true);
+        }
+      }).catch(() => {});
+    } else if (event === 'agent_completed') {
       setEditingAi(false);
       setActiveAgentTaskId(null);
       setResumableTaskId(null);
@@ -328,7 +353,7 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           setShowReviewPanel(true);
         }
       }).catch(() => {});
-      if (event === 'agent_completed' && data.summary) {
+      if (data.summary) {
         setNotice(data.verification_status ? `Done — ${data.verification_status} (static-only)` : 'Agent completed.');
       }
     } else if (event === 'agent_cancelled') {
@@ -353,6 +378,9 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       const detail = await api.getWorkspace(wsId);
       setActiveWs(detail);
       setActiveFile(null);
+      setOpenTabs([]);
+      setDraftsByPath({});
+      setRelatedInfo(null);
       setExpandedDirs({});
       setApprovedDeletes({});
       setAttachedPaths([]);
@@ -368,8 +396,11 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       if (firstPath) {
         const fData = await api.getWorkspaceFile(wsId, firstPath);
         setActiveFile(fData);
+        setOpenTabs([{ path: fData.path, dirty: false }]);
         setDraftContent(fData.content || '');
+        setDraftsByPath({ [fData.path]: fData.content || '' });
         setEditorTab(fData.staged_action ? 'diff' : 'code');
+        api.getWorkspaceRelated(wsId, fData.path).then(setRelatedInfo).catch(() => setRelatedInfo(null));
       }
     } catch (err) {
       setError(err?.message || 'Could not open workspace.');
@@ -383,14 +414,131 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       try {
         const fData = await api.getWorkspaceFile(activeWs.id, filePath);
         setActiveFile(fData);
-        setDraftContent(fData.content || '');
+        setOpenTabs((prev) =>
+          prev.some((t) => t.path === fData.path) ? prev : [...prev, { path: fData.path, dirty: false }]
+        );
+        const existingDraft = draftsByPath[fData.path];
+        setDraftContent(existingDraft !== undefined ? existingDraft : (fData.content || ''));
         setEditorTab(fData.staged_action ? 'diff' : 'code');
+        api.getWorkspaceRelated(activeWs.id, fData.path).then(setRelatedInfo).catch(() => setRelatedInfo(null));
       } catch (err) {
         setError(err?.message || 'Could not read file.');
       }
     },
-    [activeWs]
+    [activeWs, draftsByPath]
   );
+
+  const handleCloseTab = (tabPath, e) => {
+    e?.stopPropagation();
+    setOpenTabs((prev) => {
+      const remaining = prev.filter((t) => t.path !== tabPath);
+      if (activeFile?.path === tabPath) {
+        if (remaining.length > 0) {
+          selectFile(remaining[remaining.length - 1].path);
+        } else {
+          setActiveFile(null);
+          setRelatedInfo(null);
+        }
+      }
+      return remaining;
+    });
+    setDraftsByPath((prev) => {
+      const next = { ...prev };
+      delete next[tabPath];
+      return next;
+    });
+  };
+
+  const handleDraftChange = (val) => {
+    setDraftContent(val);
+    if (!activeFile) return;
+    setDraftsByPath((prev) => ({ ...prev, [activeFile.path]: val }));
+    const isDirty = val !== (activeFile.content || '');
+    setOpenTabs((prev) =>
+      prev.map((t) => (t.path === activeFile.path ? { ...t, dirty: isDirty } : t))
+    );
+  };
+
+  const handleApplySingleFile = async (relPath, isDelete = false) => {
+    if (!activeWs) return;
+    if (isDelete && !approvedDeletes[relPath]) {
+      setError(`Check the deletion approval box for ${relPath} before applying.`);
+      return;
+    }
+    setApplyingFile(relPath);
+    setError('');
+    try {
+      const res = await api.applyWorkspaceFileChange(activeWs.id, relPath, Boolean(approvedDeletes[relPath]), true);
+      setActiveWs(res.workspace);
+      if (activeFile?.path === relPath) {
+        try {
+          const refreshed = await api.getWorkspaceFile(activeWs.id, relPath);
+          setActiveFile(refreshed);
+          setDraftContent(refreshed.content || '');
+          setEditorTab('code');
+        } catch {
+          setActiveFile(null);
+        }
+      }
+      setNotice(res.message);
+    } catch (err) {
+      setError(err?.message || 'Could not apply file change.');
+    } finally {
+      setApplyingFile(null);
+    }
+  };
+
+  const handleRejectSingleFile = async (relPath) => {
+    if (!activeWs) return;
+    setApplyingFile(relPath);
+    setError('');
+    try {
+      const res = await api.rejectWorkspaceFileChange(activeWs.id, relPath);
+      setActiveWs(res.workspace);
+      if (activeFile?.path === relPath) {
+        try {
+          const refreshed = await api.getWorkspaceFile(activeWs.id, relPath);
+          setActiveFile(refreshed);
+          setDraftContent(refreshed.content || '');
+          setEditorTab('code');
+        } catch {
+          setActiveFile(null);
+        }
+      }
+      setNotice(res.message);
+    } catch (err) {
+      setError(err?.message || 'Could not reject file change.');
+    } finally {
+      setApplyingFile(null);
+    }
+  };
+
+  const handleAiQuickAction = async (action, errorOutput = null) => {
+    if (!activeWs || editingAi) return;
+    setEditingAi(true);
+    setError('');
+    setNotice('');
+    setAgentPlan([]);
+    setAgentEvents([]);
+    try {
+      const started = await api.runWorkspaceAiAction(activeWs.id, {
+        action,
+        path: activeFile?.path || null,
+        selected_code: activeFile ? draftContent.slice(0, 8000) : null,
+        error_output: errorOutput,
+      });
+      setActiveAgentTaskId(started.task_id);
+      refreshUsage(activeWs.id, started.task_id);
+      try {
+        setActiveWs(await api.getWorkspace(activeWs.id));
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      setEditingAi(false);
+      setError(err?.message || `Could not run ${action} action.`);
+    }
+  };
 
   const handleUploadZip = async (e) => {
     const file = e.target.files?.[0];
@@ -471,6 +619,10 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
         summary: `Manual edit to ${activeFile.path}`,
       });
       setActiveFile(updated);
+      setDraftsByPath((prev) => ({ ...prev, [activeFile.path]: updated.content || '' }));
+      setOpenTabs((prev) =>
+        prev.map((t) => (t.path === activeFile.path ? { ...t, dirty: false } : t))
+      );
       const detail = await api.getWorkspace(activeWs.id);
       setActiveWs(detail);
       setEditorTab('code');
@@ -912,6 +1064,18 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           )}
           <button
             type="button"
+            onClick={() => setShowTerminal((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              showTerminal
+                ? 'border-sky-400 bg-sky-50 text-sky-700 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            Terminal
+          </button>
+          <button
+            type="button"
             disabled={verifying}
             onClick={handleVerify}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1043,10 +1207,60 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
                       >
                         {ed.path}
                       </button>
+                      <button
+                        type="button"
+                        disabled={applyingFile === ed.path}
+                        onClick={() => handleApplySingleFile(ed.path, ed.action === 'delete')}
+                        title={`Accept ${ed.path}`}
+                        className="rounded px-1 py-0.5 text-[9px] font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 disabled:opacity-50"
+                      >
+                        Accept
+                      </button>
+                      <button
+                        type="button"
+                        disabled={applyingFile === ed.path}
+                        onClick={() => handleRejectSingleFile(ed.path)}
+                        title={`Reject ${ed.path}`}
+                        className="rounded px-1 py-0.5 text-[9px] font-bold bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-950/60 dark:text-rose-300 disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
                     </div>
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {openTabs.length > 0 && (
+            <div className="flex items-center gap-0.5 overflow-x-auto border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/90 px-2 pt-1">
+              {openTabs.map((t) => {
+                const isAct = activeFile?.path === t.path;
+                const fileName = t.path.split('/').pop();
+                return (
+                  <div
+                    key={t.path}
+                    onClick={() => selectFile(t.path)}
+                    title={t.path}
+                    className={`group flex items-center gap-1.5 rounded-t-lg border border-b-0 px-2.5 py-1 text-[11px] font-mono cursor-pointer shrink-0 ${
+                      isAct
+                        ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white font-semibold'
+                        : 'border-transparent text-slate-500 dark:text-slate-400 hover:bg-white/60 dark:hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <span>{fileName}</span>
+                    {t.dirty && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title="Unsaved changes" />}
+                    <button
+                      type="button"
+                      onClick={(e) => handleCloseTab(t.path, e)}
+                      className="rounded p-0.5 opacity-60 hover:opacity-100 hover:bg-slate-200 dark:hover:bg-slate-700"
+                      aria-label={`Close ${fileName}`}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -1060,16 +1274,43 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
                   <span className="rounded bg-slate-200/70 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300">
                     {activeFile.language}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowRelated((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
+                    title="Show related imports and dependents"
+                  >
+                    <GitBranch className="h-3 w-3" />
+                    Deps ({(relatedInfo?.imports?.length || 0) + (relatedInfo?.imported_by?.length || 0)})
+                  </button>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   {activeFile.staged_action && (
-                    <button
-                      type="button"
-                      onClick={() => setEditorTab('diff')}
-                      className={`rounded-md px-2 py-1 text-[11px] font-medium ${editorTab === 'diff' ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'}`}
-                    >
-                      Diff
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleApplySingleFile(activeFile.path, activeFile.staged_action === 'delete')}
+                        disabled={applyingFile === activeFile.path}
+                        className="rounded-md bg-emerald-600 hover:bg-emerald-700 px-2 py-1 text-[10px] font-semibold text-white disabled:opacity-50"
+                      >
+                        Accept File
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRejectSingleFile(activeFile.path)}
+                        disabled={applyingFile === activeFile.path}
+                        className="rounded-md border border-rose-300 bg-rose-50 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/40 px-2 py-1 text-[10px] font-semibold text-rose-700 dark:text-rose-300 disabled:opacity-50"
+                      >
+                        Reject File
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditorTab('diff')}
+                        className={`rounded-md px-2 py-1 text-[11px] font-medium ${editorTab === 'diff' ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'}`}
+                      >
+                        Diff
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -1107,38 +1348,87 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
                   )}
                 </div>
               </div>
-              <div className="flex-1 overflow-hidden">
-                {editorTab === 'diff' && <DiffLinesView diff={activeFile.diff} />}
+              {showRelated && relatedInfo && (
+                <div className="flex flex-wrap gap-3 border-b border-slate-200 dark:border-slate-800 bg-sky-50/40 dark:bg-slate-900/60 px-3 py-1.5 text-[10px]">
+                  <div>
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">Imports: </span>
+                    {relatedInfo.imports?.length ? (
+                      relatedInfo.imports.map((p) => (
+                        <button key={p} type="button" onClick={() => selectFile(p)} className="mr-1.5 font-mono text-blue-700 dark:text-sky-300 hover:underline">
+                          {p}
+                        </button>
+                      ))
+                    ) : <span className="text-slate-400">none</span>}
+                  </div>
+                  <div>
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">Used by: </span>
+                    {relatedInfo.imported_by?.length ? (
+                      relatedInfo.imported_by.map((p) => (
+                        <button key={p} type="button" onClick={() => selectFile(p)} className="mr-1.5 font-mono text-violet-700 dark:text-violet-300 hover:underline">
+                          {p}
+                        </button>
+                      ))
+                    ) : <span className="text-slate-400">none</span>}
+                  </div>
+                </div>
+              )}
+              <div className="flex-1 min-h-0 overflow-hidden">
+                {editorTab === 'diff' && (
+                  <MonacoCodeEditor
+                    mode="diff"
+                    language={activeFile.language}
+                    original={activeFile.content || ''}
+                    modified={activeFile.staged_content ?? activeFile.content ?? ''}
+                  />
+                )}
                 {editorTab === 'code' && (
-                  <CodeLinesView
-                    content={
+                  <MonacoCodeEditor
+                    mode="code"
+                    language={activeFile.language}
+                    readOnly
+                    value={
                       activeFile.staged_action && activeFile.staged_content !== null
                         ? activeFile.staged_content
                         : activeFile.content
                     }
                   />
                 )}
-                {editorTab === 'original' && <CodeLinesView content={activeFile.content} />}
+                {editorTab === 'original' && (
+                  <MonacoCodeEditor
+                    mode="code"
+                    language={activeFile.language}
+                    readOnly
+                    value={activeFile.content || ''}
+                  />
+                )}
                 {editorTab === 'edit' && (
-                  <textarea
+                  <MonacoCodeEditor
+                    mode="code"
+                    language={activeFile.language}
                     value={draftContent}
-                    onChange={(e) => setDraftContent(e.target.value)}
-                    spellCheck={false}
-                    className="h-full w-full resize-none bg-slate-950 p-3 font-mono text-xs leading-5 text-slate-100 focus:outline-none"
+                    onChange={handleDraftChange}
+                    onSave={handleSaveFile}
                   />
                 )}
               </div>
             </>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center p-6 text-center text-slate-400 space-y-2">
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-slate-400 space-y-2">
               <FileCode2 className="h-8 w-8" />
               <div className="text-sm font-medium text-slate-600 dark:text-slate-300">
                 Select a file from Project Explorer
               </div>
               <p className="text-xs max-w-xs">
-                Inspect source files, compare original vs. staged edits, or ask the AI Agent on the right to modify multiple files.
+                Inspect source files in Monaco, compare original vs. staged edits, or ask the AI Agent on the right to modify multiple files.
               </p>
             </div>
+          )}
+          {showTerminal && (
+            <TerminalPane
+              workspaceId={activeWs.id}
+              liveTaskEvent={liveTaskEvent}
+              onExplainError={(errText) => handleAiQuickAction('explain_error', errText)}
+            />
           )}
         </section>
 
@@ -1271,6 +1561,23 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
             className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-2 bg-white dark:bg-slate-950"
           >
             <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                ['explain', 'Explain'],
+                ['refactor', 'Refactor'],
+                ['fix', 'Fix'],
+                ['document', 'Docs'],
+                ['improve', 'Improve'],
+              ].map(([act, label]) => (
+                <button
+                  key={act}
+                  type="button"
+                  disabled={editingAi || !activeFile}
+                  onClick={() => handleAiQuickAction(act)}
+                  className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:bg-violet-50 hover:text-violet-700 dark:hover:bg-violet-950/40 dark:hover:text-violet-300 disabled:opacity-40"
+                >
+                  {label}
+                </button>
+              ))}
               {activeFile && !attachedPaths.includes(activeFile.path) && (
                 <button
                   type="button"

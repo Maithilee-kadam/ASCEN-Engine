@@ -160,8 +160,67 @@ class AscenAgent:
         workspace: Optional[Any] = None,
         use_workspace_fallback: bool = True,
     ) -> AgentExecutionResult:
-        image_files = [f for f in attached_files if f.mime_type.startswith("image/")]
-        doc_files = [f for f in attached_files if not f.mime_type.startswith("image/")]
+        image_files = [f for f in attached_files if (f.mime_type or "").startswith("image/")]
+        audio_files = [f for f in attached_files if (f.mime_type or "").startswith("audio/")]
+        video_files = [f for f in attached_files if (f.mime_type or "").startswith("video/")]
+        doc_files = [
+            f for f in attached_files
+            if not (f.mime_type or "").startswith(("image/", "audio/", "video/"))
+        ]
+
+        # Unified multimodal routing: uploaded video → VideoUnderstandingService
+        if video_files and mode != "image":
+            from app.services.video_service import video_service
+
+            vid = video_files[0]
+            try:
+                is_summary = bool(re.search(r"\b(summar\w*|overview|recap|what happens|describe)\b", prompt or "", re.I)) or not (prompt or "").strip()
+                if is_summary:
+                    vres = await video_service.summarize_video(db, user_id=user_id, file_id=vid.id)
+                else:
+                    vres = await video_service.ask_video_question(db, user_id=user_id, file_id=vid.id, question=prompt)
+                return AgentExecutionResult(
+                    content=vres.get("result_text") or "Video analysis finished.",
+                    artifacts=[{
+                        "type": "video_analysis",
+                        "file_id": vid.id,
+                        "filename": vid.original_name,
+                        "status": vres.get("status"),
+                        "timestamps": vres.get("timestamps", []),
+                        "frames_analyzed": vres.get("frames_analyzed", 0),
+                        "transcript": vres.get("transcript"),
+                        "limitation": vres.get("limitation"),
+                    }],
+                    status="completed",
+                )
+            except AscenException as exc:
+                return AgentExecutionResult(content="", status="failed", error_message=exc.message)
+
+        # Unified multimodal routing: uploaded audio → transcribe via SpeechService and pass safely into context
+        if audio_files and mode != "image":
+            from app.services.speech_service import speech_service
+
+            for af in audio_files[:2]:
+                if af.extracted_text:
+                    doc_files.append(af)
+                    continue
+                try:
+                    apath = resolve_user_storage_path(user_id, af.stored_name)
+                    if apath.exists():
+                        tx = (
+                            await speech_service.speech_to_text(
+                                db=db,
+                                user_id=user_id,
+                                audio_bytes=apath.read_bytes(),
+                                mime_type=af.mime_type or "audio/webm",
+                            )
+                        ).strip()
+                        if tx:
+                            af.extracted_text = f"[Audio transcript of {af.original_name}]\n{tx}"
+                            db.commit()
+                            doc_files.append(af)
+                except Exception:
+                    continue
 
         # Reuse attached Code Workspace only when explicitly attached (or legacy fallback allowed)
         if workspace is not None:

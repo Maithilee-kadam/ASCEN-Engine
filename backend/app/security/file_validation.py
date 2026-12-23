@@ -282,3 +282,56 @@ def validate_audio_bytes(data: bytes, mime_type: str | None = None) -> bool:
         or (len(data) > 12 and data[4:8] == b"ftyp")
         or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)
     )
+
+
+ALLOWED_VIDEO_EXTENSIONS: dict[str, set[str]] = {
+    ".mp4": {"video/mp4", "application/mp4"},
+    ".webm": {"video/webm", "audio/webm"},
+    ".mov": {"video/quicktime", "video/mp4"},
+    ".mkv": {"video/x-matroska", "application/octet-stream"},
+}
+
+
+def validate_video_upload(
+    filename: str,
+    content_type: str | None,
+    data: bytes,
+) -> tuple[str, str, str]:
+    """Validates uploaded video files (size, extension, MIME type, container magic bytes).
+
+    Returns (safe_filename, extension, normalized_mime_type).
+    """
+    settings = get_settings()
+    if not data:
+        raise ValidationError("The uploaded video file is empty.")
+    if len(data) < 16:
+        raise ValidationError("The uploaded video file is too small or corrupted.")
+    if len(data) > settings.max_video_upload_bytes:
+        raise ValidationError(
+            f"Video exceeds the maximum allowed size of {settings.MAX_VIDEO_UPLOAD_SIZE_MB} MB."
+        )
+
+    safe_name = sanitize_filename(filename or "video.mp4")
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise ValidationError(
+            "Unsupported video format. Allowed formats: MP4, WebM, MOV, MKV."
+        )
+
+    normalized_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    allowed_mimes = ALLOWED_VIDEO_EXTENSIONS[ext]
+    if normalized_ct and normalized_ct not in allowed_mimes and normalized_ct != "application/octet-stream":
+        raise ValidationError("The uploaded video content type does not match its file format.")
+
+    # Container magic byte verification
+    is_iso_bmff = len(data) >= 12 and data[4:8] == b"ftyp"
+    is_ebml = data.startswith(b"\x1a\x45\xdf\xa3")
+    if ext in (".mp4", ".mov") and not is_iso_bmff:
+        raise ValidationError("The uploaded MP4/MOV file has an invalid container header.")
+    if ext in (".webm", ".mkv") and not is_ebml:
+        raise ValidationError("The uploaded WebM/MKV file has an invalid container header.")
+
+    mime_out = normalized_ct if normalized_ct in allowed_mimes else sorted(allowed_mimes)[0]
+    if mime_out == "application/octet-stream":
+        mime_out = "video/x-matroska" if ext == ".mkv" else "video/mp4"
+    return safe_name, ext, mime_out

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   FileText,
+  Film,
   FolderUp,
   Image as ImageIcon,
   Loader2,
@@ -140,8 +141,22 @@ export default function PromptComposer({
     try {
       const uploaded = [];
       for (const file of selected) {
-        const res = await api.uploadFile(file);
-        uploaded.push(res);
+        const isVideo =
+          (file.type || '').startsWith('video/') ||
+          /\.(mp4|mov|mkv)$/i.test(file.name || '');
+        if (isVideo) {
+          const vRes = await api.uploadVideo(file);
+          uploaded.push({
+            id: vRes.file_id,
+            original_name: vRes.data?.original_name || file.name,
+            mime_type: vRes.data?.mime_type || file.type || 'video/mp4',
+            download_url: vRes.url,
+            video_tools: vRes.data?.video_tools,
+          });
+        } else {
+          const res = await api.uploadFile(file);
+          uploaded.push(res);
+        }
       }
       onAddAttachments?.(uploaded);
     } catch (err) {
@@ -310,12 +325,15 @@ export default function PromptComposer({
           <div className="mb-2.5 flex flex-wrap gap-2 px-1">
             {attachments.map((file) => {
               const isImg = (file.mime_type || '').startsWith('image/');
+              const isVid = (file.mime_type || '').startsWith('video/');
               return (
                 <div
                   key={file.id}
                   className="inline-flex items-center gap-2 rounded-xl bg-sky-50 dark:bg-slate-800 border border-sky-200/80 dark:border-slate-700 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200"
                 >
-                  {isImg ? (
+                  {isVid ? (
+                    <Film className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                  ) : isImg ? (
                     <ImageIcon className="h-3.5 w-3.5 text-violet-500" />
                   ) : (
                     <FileText className="h-3.5 w-3.5 text-blue-500" />
@@ -323,6 +341,14 @@ export default function PromptComposer({
                   <span className="max-w-[160px] truncate font-medium">
                     {file.original_name}
                   </span>
+                  {isVid && file.video_tools?.available === false && (
+                    <span
+                      title={file.video_tools?.reason || 'ffmpeg not installed on host'}
+                      className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+                    >
+                      no ffmpeg
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() => onRemoveAttachment?.(file.id)}
@@ -407,7 +433,7 @@ export default function PromptComposer({
               multiple
               onChange={handleFileChange}
               className="hidden"
-              accept=".pdf,.txt,.md,.csv,.json,.docx,.png,.jpg,.jpeg,.webp,.gif,.wav,.mp3,.webm,.m4a,.ogg"
+              accept=".pdf,.txt,.md,.csv,.json,.docx,.png,.jpg,.jpeg,.webp,.gif,.wav,.mp3,.webm,.m4a,.ogg,.mp4,.mov,.mkv"
             />
             <button
               type="button"

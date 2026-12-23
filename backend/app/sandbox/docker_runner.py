@@ -26,6 +26,48 @@ ALLOWED_CONTAINER_IMAGES = {
     "composer:2",
 }
 
+# Controlled runtime profiles mapping user-facing runtime names to pinned images
+RUNTIME_PROFILES: dict[str, dict[str, Any]] = {
+    "python": {"label": "Python 3.12", "image": "python:3.12-slim", "shell": ["sh", "-c"]},
+    "node": {"label": "Node.js 20", "image": "node:20-alpine", "shell": ["sh", "-c"]},
+    "javascript": {"label": "JavaScript (Node 20)", "image": "node:20-alpine", "shell": ["sh", "-c"]},
+    "java": {"label": "Java 17 (Maven)", "image": "maven:3.9-eclipse-temurin-17", "shell": ["sh", "-c"]},
+    "go": {"label": "Go 1.22", "image": "golang:1.22-alpine", "shell": ["sh", "-c"]},
+    "rust": {"label": "Rust 1.80", "image": "rust:1.80-slim", "shell": ["sh", "-c"]},
+}
+
+_FORBIDDEN_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("docker_socket", re.compile(r"docker\.sock|/var/run/docker", re.IGNORECASE)),
+    ("privileged_flag", re.compile(r"--privileged\b|--cap-add\b|--pid\s*=\s*host|--network\s*=\s*host", re.IGNORECASE)),
+    ("host_root_mount", re.compile(r"(?:^|\s)-v\s+/(?:\s|:)", re.IGNORECASE)),
+    ("destructive_root_rm", re.compile(r"\brm\s+-[a-z]*r[a-z]*f?\s+/(?:\s|$|\*)", re.IGNORECASE)),
+    ("fork_bomb", re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;", re.IGNORECASE)),
+    ("sudo_escalation", re.compile(r"\b(?:sudo|su\s+-|chroot|nsenter)\b", re.IGNORECASE)),
+]
+
+
+def resolve_runtime_profile(runtime: str | None) -> tuple[str, dict[str, Any]]:
+    key = (runtime or "python").strip().lower()
+    if key not in RUNTIME_PROFILES:
+        allowed = ", ".join(sorted(RUNTIME_PROFILES.keys()))
+        raise ValidationError(f"Unsupported runtime '{key}'. Allowed: {allowed}")
+    return key, RUNTIME_PROFILES[key]
+
+
+def validate_sandbox_command(command: str) -> str:
+    """Validates a shell command string before passing it to an isolated Docker container."""
+    clean = (command or "").strip()
+    if not clean:
+        raise ValidationError("Command cannot be empty.")
+    if len(clean) > 2000:
+        raise ValidationError("Command exceeds maximum length of 2,000 characters.")
+    if "\x00" in clean:
+        raise ValidationError("Command contains invalid null bytes.")
+    for label, pat in _FORBIDDEN_CMD_PATTERNS:
+        if pat.search(clean):
+            raise ValidationError(f"Command rejected by sandbox security policy ({label}).")
+    return clean
+
 
 @dataclass
 class SandboxConfig:
@@ -205,6 +247,9 @@ class DockerSandboxRunner:
         ]
         if config.read_only_root:
             args.append("--read-only")
+        # Defensive check: never expose Docker socket inside execution containers
+        if any("docker.sock" in str(a).lower() for a in args):
+            raise ValidationError("Docker socket exposure is strictly forbidden.")
         args.append(config.image)
         args.extend(config.command)
         return args

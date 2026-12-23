@@ -355,9 +355,11 @@ class CodingAgentLoop:
         if attached_paths:
             bootstrap_lines.append(f"PINNED FILES: {', '.join(attached_paths[:10])}")
         if existing_task is not None and (existing_task.checkpoint_json or {}).get("turns_used"):
+            recent_trace = "\n".join(f"- {t.get('summary', '')}" for t in tool_trace[-12:]) or "None"
             bootstrap_lines.append(
                 f"RESUMING FROM CHECKPOINT: completed={ [s['key'] for s in plan_steps if s['status'] == 'completed'] }, "
-                f"staged={ [m['path'] for m in overlay.manifest()] }, prior_errors={ errors[-5:] }"
+                f"staged={ [m['path'] for m in overlay.manifest()] }, prior_errors={ errors[-5:] }\n"
+                f"PRIOR TOOL TRACE:\n{recent_trace}"
             )
         bootstrap_lines.append(f"\nUSER REQUEST:\n{instruction.strip()}")
 
@@ -523,16 +525,25 @@ class CodingAgentLoop:
                     # Model returned a text response with no further tool calls
                     final_summary = resp.content
 
-                    # If edits were staged and not yet verified on the latest overlay version, verify now!
-                    if overlay.edits and overlay.verified_version != overlay.version:
+                    # If edits were staged and either unverified OR still failing verification, run verify/repair cycle
+                    needs_verify = overlay.edits and overlay.verified_version != overlay.version
+                    already_failed = bool(
+                        overlay.edits
+                        and overlay.last_verification
+                        and not overlay.last_verification.get("passed", True)
+                    )
+                    if needs_verify or (already_failed and repair_attempts < max_repairs and turns_used < max_turns):
                         if len(plan_steps) >= 3 and plan_steps[1]["status"] != "completed":
                             plan_steps[1]["status"] = "completed"
                             await self._emit(user_id, ws.id, task.id, "agent_subtask_completed", {"step": plan_steps[1]})
                             plan_steps[2]["status"] = "running"
                             await self._emit(user_id, ws.id, task.id, "agent_subtask_started", {"step": plan_steps[2]})
 
-                        ver_res = await tool_exec.execute("verify_staged", {})
-                        tool_trace.append({"tool": "verify_staged", "ok": bool(ver_res.get("passed")), "summary": _compact_tool_summary("verify_staged", {}, ver_res)})
+                        if needs_verify:
+                            ver_res = await tool_exec.execute("verify_staged", {})
+                            tool_trace.append({"tool": "verify_staged", "ok": bool(ver_res.get("passed")), "summary": _compact_tool_summary("verify_staged", {}, ver_res)})
+                        else:
+                            ver_res = overlay.last_verification or {}
 
                         # Bounded automatic repair cycle (strictly static checks; max AGENT_MAX_REPAIR_ATTEMPTS)
                         if not ver_res.get("passed") and repair_attempts < max_repairs and turns_used < max_turns:
