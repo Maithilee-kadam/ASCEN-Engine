@@ -1,0 +1,49 @@
+from typing import Any, Optional
+from pydantic import BaseModel, Field
+
+
+class ImageGenerationRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=2000)
+    width: int = Field(default=768, ge=256, le=1024)
+    height: int = Field(default=768, ge=256, le=1024)
+    project_id: Optional[str] = None
+
+
+class VisionAnalysisRequest(BaseModel):
+    file_id: str
+    prompt: str = Field(default="Describe this image in detail.", max_length=4000)
+
+
+class OCRRequest(BaseModel):
+    file_id: str
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+    voice: Optional[str] = None
+    language: Optional[str] = Field(default=None, max_length=16)
+
+
+class SemanticSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    file_ids: list[str] = Field(default_factory=list)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class RerankRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    documents: list[str] = Field(min_length=1, max_length=50)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class RenderPreviewRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=100000)
+    title: str = Field(default="Generated Preview", max_length=120)
+
+
+class MultimodalResultResponse(BaseModel):
+    success: bool
+    result_text: Optional[str] = None
+    file_id: Optional[str] = None
+    url: Optional[str] = None
+    data: dict[str, Any] = Field(default_factory=dict)

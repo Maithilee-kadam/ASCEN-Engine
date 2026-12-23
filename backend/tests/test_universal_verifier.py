@@ -1,0 +1,218 @@
+import io
+import zipfile
+from pathlib import Path
+import pytest
+from app.agent.autonomous import AutonomousAgentEngine
+from app.core.exceptions import ProviderTimeoutError
+from app.database.models import User
+from app.integrations.base import ProviderChatResponse
+from app.router.omni_router import OmniRouter
+from app.sandbox.docker_runner import DockerSandboxRunner, ExecutionResult
+from app.sandbox.universal_verifier import (
+    STATUS_FAILED,
+    STATUS_NOT_EXECUTED,
+    STATUS_PASSED,
+    BaseVerificationAdapter,
+    UniversalVerificationEngine,
+    VerificationAdapterRegistry,
+    detect_project_profile,
+    render_verification_report_markdown,
+)
+from tests.conftest import MockAIProvider
+
+
+class MockDockerRunner(DockerSandboxRunner):
+    def __init__(self, *, available: bool = True, fail_stage_substring: str = ""):
+        super().__init__()
+        self.available = available
+        self.fail_stage_substring = fail_stage_substring
+        self.commands: list[list[str]] = []
+
+    def detect_availability(self):
+        if self.available:
+            return {"available": True, "mode": "docker_isolated", "server_version": "27.0"}
+        return {"available": False, "mode": "static_only", "reason": "Docker CLI is not installed on this host."}
+
+    async def execute_in_sandbox(self, *, user_id, workspace_dir, config, execution_id=None):
+        cmd_str = " ".join(config.command)
+        self.commands.append(config.command)
+        failed = bool(self.fail_stage_substring and self.fail_stage_substring in cmd_str)
+        return ExecutionResult(
+            execution_id=execution_id or "mock-exec",
+            status="failed" if failed else "passed",
+            isolated=True,
+            exit_code=1 if failed else 0,
+            stdout="" if failed else "OK",
+            stderr=f"Simulated failure for {self.fail_stage_substring}" if failed else "",
+            image=config.image,
+            network_enabled=config.allow_network,
+        )
+
+
+def test_dynamic_detection_across_languages_and_frameworks():
+    # Go
+    go_prof = detect_project_profile({"go.mod": "module example.com/app", "main.go": "package main", "main_test.go": "package main"}, "go-svc")
+    assert "go" in go_prof.languages and "go-modules" in go_prof.build_systems and "go-test" in go_prof.test_frameworks
+    # Rust
+    rs_prof = detect_project_profile({"Cargo.toml": "[package]\nname='demo'", "src/main.rs": "fn main(){}"}, "rs-cli")
+    assert "rust" in rs_prof.languages and "cargo" in rs_prof.build_systems
+    # PHP
+    php_prof = detect_project_profile({"composer.json": '{"require":{"laravel/framework":"^11"}}'}, "php-app")
+    assert "php" in php_prof.languages and "laravel" in php_prof.backend_frameworks
+    # Gradle Java
+    gr_prof = detect_project_profile({"build.gradle": "plugins { id 'org.springframework.boot' }", "src/Main.java": "class Main{}"}, "gr-app")
+    assert "java" in gr_prof.languages and "gradle" in gr_prof.build_systems and "spring-boot" in gr_prof.backend_frameworks
+
+
+def test_extensible_custom_adapter_registration():
+    class CustomElixirAdapter(BaseVerificationAdapter):
+        name = "elixir"
+
+        def matches(self, profile, files):
+            return "mix.exs" in files
+
+        def static_checks(self, files, profile):
+            return [{"adapter": "elixir", "name": "mix_exs", "status": STATUS_PASSED, "passed": True, "required": True, "detail": "ok"}]
+
+    reg = VerificationAdapterRegistry()
+    reg.register(CustomElixirAdapter())
+    eng = UniversalVerificationEngine(registry=reg, runner=MockDockerRunner(available=False))
+    assert "elixir" in [a.name for a in reg.matching(detect_project_profile({"mix.exs": ""}), {"mix.exs": ""})]
+
+
+@pytest.mark.asyncio
+async def test_seven_project_types_without_docker_report_not_executed():
+    projects = {
+        "python": {"main.py": "print('hi')\n", "requirements.txt": "\n", "tests/test_main.py": "def test_ok(): assert True\n"},
+        "fastapi": {"app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n", "requirements.txt": "fastapi\npytest\n", "tests/test_api.py": "def test_h(): assert True\n"},
+        "react_vite": {"package.json": '{"dependencies":{"react":"18","react-dom":"18"},"devDependencies":{"vite":"5"},"scripts":{"build":"vite build","test":"vitest"}}', "src/App.jsx": "export default ()=>null\n"},
+        "react_fastapi": {"frontend/package.json": '{"dependencies":{"react":"18","react-dom":"18"},"devDependencies":{"vite":"5"},"scripts":{"build":"vite build"}}', "frontend/src/App.jsx": "import './api';", "frontend/src/api.js": "fetch('/api/items')", "backend/app/main.py": "from fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\napp=FastAPI()\napp.get('/api/items')", "backend/requirements.txt": "fastapi\n"},
+        "spring_boot": {"backend/pom.xml": "<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>", "backend/src/main/resources/application.properties": "server.port=8080\n", "backend/src/main/java/DemoController.java": "@RestController class DemoController {}"},
+        "nodejs": {"package.json": '{"dependencies":{"express":"4"},"scripts":{"start":"node index.js","test":"node --test"}}', "index.js": "const express=require('express');\n"},
+        "ai_ml": {"train.py": "import sklearn\n", "requirements.txt": "scikit-learn\npandas\npytest\n", "tests/test_ml.py": "def test_m(): assert True\n"},
+    }
+    eng = UniversalVerificationEngine(runner=MockDockerRunner(available=False))
+    for name, files in projects.items():
+        rep = await eng.verify(user_id="u1", files=files, project_name=name)
+        assert rep["stages"]["generated"] == STATUS_PASSED
+        assert rep["stages"]["static"] == STATUS_PASSED, f"{name}: {rep['issues']}"
+        assert rep["stages"]["build"] in (STATUS_NOT_EXECUTED, "NOT APPLICABLE")
+        if name == "nodejs":
+            assert rep["stages"]["tests"] == STATUS_NOT_EXECUTED
+        else:
+            assert rep["stages"]["build"] == STATUS_NOT_EXECUTED
+        assert rep["overall_status"] == "PARTIALLY VERIFIED"
+        assert rep["runtime_verified"] is False
+        assert rep["not_executed_reasons"]
+        # Confirm strictly standardized status values only
+        for st in rep["stages"].values():
+            assert st in ("PASSED", "FAILED", "NOT EXECUTED", "NOT APPLICABLE")
+
+
+@pytest.mark.asyncio
+async def test_mocked_docker_full_verification_and_failure_modes(tmp_path: Path):
+    files = {
+        "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+        "requirements.txt": "fastapi\npytest\n",
+        "tests/test_api.py": "def test_ok(): assert True\n",
+    }
+    # 1. Full success
+    eng_ok = UniversalVerificationEngine(runner=MockDockerRunner(available=True))
+    rep_ok = await eng_ok.verify(user_id="u1", files=files, project_name="ok-api", workspace_dir=tmp_path, allow_network=True)
+    assert rep_ok["overall_status"] == "FULLY VERIFIED"
+    assert rep_ok["stages"]["dependencies"] == STATUS_PASSED
+    assert rep_ok["stages"]["build"] == STATUS_PASSED
+    assert rep_ok["stages"]["tests"] == STATUS_PASSED
+    assert rep_ok["stages"]["runtime"] == STATUS_PASSED
+
+    # 2. Syntax failure caught statically
+    bad_syntax = dict(files)
+    bad_syntax["app/main.py"] = "def broken(:\n"
+    rep_syn = await eng_ok.verify(user_id="u1", files=bad_syntax, project_name="bad-syn", workspace_dir=tmp_path)
+    assert rep_syn["stages"]["static"] == STATUS_FAILED
+    assert rep_syn["overall_status"] == "FAILED"
+
+    # 3. Failed tests in isolated Docker
+    eng_test_fail = UniversalVerificationEngine(runner=MockDockerRunner(available=True, fail_stage_substring="pytest"))
+    rep_tf = await eng_test_fail.verify(user_id="u1", files=files, project_name="fail-tests", workspace_dir=tmp_path, allow_network=True)
+    assert rep_tf["stages"]["tests"] == STATUS_FAILED
+    assert rep_tf["overall_status"] == "FAILED"
+
+    # 4. Runtime startup failure in isolated Docker
+    eng_run_fail = UniversalVerificationEngine(runner=MockDockerRunner(available=True, fail_stage_substring="from app.main import app"))
+    rep_rf = await eng_run_fail.verify(user_id="u1", files=files, project_name="fail-run", workspace_dir=tmp_path, allow_network=True)
+    assert rep_rf["stages"]["runtime"] == STATUS_FAILED
+    assert rep_rf["overall_status"] == "FAILED"
+
+    # 5. Missing dependency in package.json (empty dependencies)
+    rep_dep = await eng_ok.verify(user_id="u1", files={"package.json": '{"name":"empty"}'}, project_name="no-deps")
+    assert rep_dep["stages"]["static"] == STATUS_FAILED
+
+
+@pytest.mark.asyncio
+async def test_repair_loop_uses_failover_and_packages_verification_report_in_zip(
+    db_session, restore_providers, tmp_path: Path, monkeypatch
+):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "STORAGE_DIR", str(tmp_path / "storage"))
+
+    user = User(email="repairqa@example.com", full_name="Repair QA", password_hash="x")
+    db_session.add(user)
+    db_session.commit()
+
+    # OpenRouter generates broken Python on initial build, then times out during repair
+    class FlakyOpenRouter(MockAIProvider):
+        async def generate_chat(self, messages, model_id, timeout_seconds=45.0, temperature=0.7, max_tokens=1500):
+            txt = messages[-1].content
+            self.calls.append({"preview": txt[:60]})
+            if "verification failures" in txt.lower():
+                raise ProviderTimeoutError("Repair model 1 timed out")
+            if "architecture plan" in txt.lower():
+                return ProviderChatResponse(content="Plan: simple FastAPI app.", provider=self.name, model_id=model_id)
+            if "readme.md" in txt.lower() and "files" not in txt.lower()[:120]:
+                return ProviderChatResponse(content="=== FILE: README.md ===\n```md\n# Demo\n```", provider=self.name, model_id=model_id)
+            return ProviderChatResponse(
+                content="=== FILE: app/main.py ===\n```python\ndef broken(:\n```\n=== FILE: requirements.txt ===\n```txt\nfastapi\n```",
+                provider=self.name,
+                model_id=model_id,
+            )
+
+    # Gemini steps in during repair via TaskFailoverEngine and fixes the syntax error!
+    class RepairGemini(MockAIProvider):
+        async def generate_chat(self, messages, model_id, timeout_seconds=45.0, temperature=0.7, max_tokens=1500):
+            self.calls.append({"preview": messages[-1].content[:60]})
+            return ProviderChatResponse(
+                content="=== FILE: app/main.py ===\n```python\nfrom fastapi import FastAPI\napp = FastAPI()\n```",
+                provider=self.name,
+                model_id=model_id,
+            )
+
+    or_mock = FlakyOpenRouter("openrouter", configured=True)
+    gem_mock = RepairGemini("gemini", configured=True)
+    restore_providers.register(or_mock)
+    restore_providers.register(gem_mock)
+    restore_providers.register(MockAIProvider("huggingface", configured=False))
+    restore_providers.register(MockAIProvider("cohere", configured=False))
+
+    engine = AutonomousAgentEngine(router=OmniRouter(registry=restore_providers))
+    res = await engine.run_goal(
+        db_session,
+        user_id=user.id,
+        goal="Create a FastAPI REST API for a notes app",
+        generate_assets=False,
+    )
+    assert res.status == "completed"
+    assert len(gem_mock.calls) >= 1  # Failover repair model executed!
+    assert res.verification["stages"]["static"] == STATUS_PASSED
+    assert res.verification["overall_status"] == "PARTIALLY VERIFIED"
+
+    # Confirm VERIFICATION_REPORT.md was packaged inside the saved ZIP
+    zip_rec = res.files[0]
+    _, raw_zip = engine.tools.read_file(db_session, user_id=user.id, file_id=zip_rec.file_id)
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        names = zf.namelist()
+        report_entry = next((n for n in names if n.endswith("VERIFICATION_REPORT.md")), None)
+        assert report_entry is not None
+        report_md = zf.read(report_entry).decode("utf-8")
+        assert "PARTIALLY VERIFIED" in report_md
+        assert "NOT EXECUTED" in report_md

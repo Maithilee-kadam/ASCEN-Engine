@@ -1,0 +1,801 @@
+import asyncio
+import time
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Optional
+from sqlalchemy.orm import Session
+from app.core.config import get_settings
+from app.core.exceptions import (
+    AllProvidersFailedError,
+    ConfigurationError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+    QuotaExhaustedError,
+)
+from app.core.logging import logger
+from app.database.models import ModelConfiguration
+from app.integrations.base import (
+    ChatMessage,
+    ProviderChatResponse,
+    ProviderEmbeddingResponse,
+    ProviderImageResponse,
+    ProviderRerankResponse,
+)
+from app.integrations.registry import ProviderRegistry, provider_registry
+from app.router.quota import QuotaTracker, quota_tracker
+from app.security.api_keys import (
+    get_effective_key_source,
+    is_capability_allowed_for_provider,
+    is_provider_enabled,
+    mark_dynamic_key_used,
+)
+
+# In-memory cooldown table: {key: (expires_at_epoch, reason)}
+# Keys are either "{provider}:{model_id}" (model cooldown) or "{provider}:*" (free-pool cooldown).
+_PROVIDER_COOLDOWNS: dict[str, tuple[float, str]] = {}
+
+
+def mark_cooldown(
+    provider: str,
+    model_id: str,
+    duration_seconds: float,
+    *,
+    is_daily_quota: bool = False,
+    scope_provider: bool = False,
+) -> None:
+    """Marks a model or provider free pool temporarily unavailable until reset."""
+    ttl = min(max(float(duration_seconds or 60.0), 15.0), 86400.0)
+    expires_at = time.time() + ttl
+    reason = "daily_quota" if is_daily_quota else "rate_limit"
+    key = f"{provider}:*" if scope_provider else f"{provider}:{model_id}"
+    _PROVIDER_COOLDOWNS[key] = (expires_at, reason)
+    logger.warning(
+        f"OmniRouter cooldown set [{key}] reason={reason} ttl={int(ttl)}s"
+    )
+
+
+def get_active_cooldown(provider: str, model_id: str) -> Optional[tuple[float, str]]:
+    """Returns (remaining_seconds, reason) if model or provider is on cooldown."""
+    now = time.time()
+    for key in (f"{provider}:*", f"{provider}:{model_id}"):
+        entry = _PROVIDER_COOLDOWNS.get(key)
+        if not entry:
+            continue
+        expires_at, reason = entry
+        remaining = expires_at - now
+        if remaining > 0:
+            return remaining, reason
+        _PROVIDER_COOLDOWNS.pop(key, None)
+    return None
+
+
+def clear_cooldowns() -> None:
+    _PROVIDER_COOLDOWNS.clear()
+
+
+@dataclass
+class RouteAttemptEvent:
+    provider: str
+    model_id: str
+    attempt: int
+    status: str  # trying | success | failed | skipped
+    detail: str
+    latency_ms: Optional[int] = None
+
+
+AttemptCallback = Callable[[RouteAttemptEvent], Awaitable[None]]
+
+
+class OmniRouter:
+    """Internal multi-model intelligent router with automatic failover.
+
+    Guarantees:
+    - Never exposes provider/model identifiers to end-user error messages.
+    - Never silently falls back to paid-tier models when free quotas are exhausted.
+    - Respects per-provider daily quotas and rate limits.
+    - Prevents infinite retry loops.
+    - Preserves full message context across backup retries.
+    """
+
+    def __init__(
+        self,
+        registry: Optional[ProviderRegistry] = None,
+        tracker: Optional[QuotaTracker] = None,
+    ) -> None:
+        self.registry = registry or provider_registry
+        self.tracker = tracker or quota_tracker
+
+    def _get_candidates(self, db: Session, capability: str) -> list[ModelConfiguration]:
+        settings = get_settings()
+        candidates = (
+            db.query(ModelConfiguration)
+            .filter(
+                ModelConfiguration.capability == capability,
+                ModelConfiguration.is_enabled.is_(True),
+            )
+            .order_by(ModelConfiguration.priority.asc())
+            .all()
+        )
+        # Fallback to general chat candidates for reasoning/code if none configured
+        if not candidates and capability in ("reasoning", "code"):
+            candidates = (
+                db.query(ModelConfiguration)
+                .filter(
+                    ModelConfiguration.capability == "chat",
+                    ModelConfiguration.is_enabled.is_(True),
+                )
+                .order_by(ModelConfiguration.priority.asc())
+                .all()
+            )
+        # Enforce strict no-silent-paid-fallback policy
+        if not settings.ALLOW_PAID_FALLBACK:
+            candidates = [c for c in candidates if c.tier == "free"]
+        return candidates
+
+    def _select_eligible(
+        self,
+        db: Session,
+        capability: str,
+    ) -> tuple[list[ModelConfiguration], bool, bool, bool]:
+        """Returns (eligible_candidates, had_configured_provider, had_quota_exhausted, had_rate_limited)."""
+        candidates = self._get_candidates(db, capability)
+        eligible: list[ModelConfiguration] = []
+        had_configured = False
+        had_quota_exhausted = False
+        had_rate_limited = False
+
+        for cfg in candidates:
+            if not is_provider_enabled(cfg.provider):
+                continue
+            provider = self.registry.get(cfg.provider)
+            if provider is None or not provider.is_configured():
+                continue
+            # Respect active key permissions/capabilities when a key is configured
+            if get_effective_key_source(cfg.provider) != "none" and not is_capability_allowed_for_provider(
+                cfg.provider, capability
+            ):
+                logger.info(
+                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: capability '{capability}' not permitted by key."
+                )
+                continue
+            had_configured = True
+            # Skip models/providers temporarily marked unavailable from HTTP 429 or daily quota exhaustion
+            cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
+            if cooldown is not None:
+                rem_sec, reason = cooldown
+                if reason == "daily_quota":
+                    had_quota_exhausted = True
+                else:
+                    had_rate_limited = True
+                logger.info(
+                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
+                    f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
+                )
+                continue
+            if not self.tracker.has_quota(db, cfg.provider, cfg.daily_limit):
+                had_quota_exhausted = True
+                logger.info(
+                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: daily free quota exhausted."
+                )
+                continue
+            eligible.append(cfg)
+
+        return eligible, had_configured, had_quota_exhausted, had_rate_limited
+
+    def _raise_if_none(
+        self,
+        capability: str,
+        had_configured: bool,
+        had_quota_exhausted: bool,
+        had_rate_limited: bool = False,
+    ) -> None:
+        if had_quota_exhausted and not had_configured:
+            raise QuotaExhaustedError()
+        if had_quota_exhausted:
+            raise QuotaExhaustedError(
+                internal_detail=f"All configured free-tier quotas exhausted for capability={capability}."
+            )
+        if had_rate_limited:
+            raise AllProvidersFailedError(
+                message=(
+                    "All available AI services are temporarily busy due to rate limits. "
+                    "Please try again shortly."
+                ),
+                internal_detail=f"All configured providers are on rate-limit cooldown for capability={capability}.",
+            )
+        raise ConfigurationError(
+            internal_detail=f"No configured hosted provider available for capability={capability}."
+        )
+
+    async def route_chat(
+        self,
+        db: Session,
+        messages: list[ChatMessage],
+        capability: str = "chat",
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: int = 1500,
+        on_attempt: Optional[AttemptCallback] = None,
+    ) -> ProviderChatResponse:
+        settings = get_settings()
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(
+            db, capability
+        )
+        # Deduplicate while preserving priority order. For reasoning/code, append
+        # eligible 'chat' candidates whose keys permit 'chat' so that if all code-only
+        # providers hit rate limits/daily quotas mid-request, failover continues seamlessly.
+        seen_pairs: set[tuple[str, str]] = {(c.provider, c.model_id) for c in eligible}
+        if capability in ("reasoning", "code"):
+            chat_eligible, c2, q2, r2 = self._select_eligible(db, "chat")
+            had_configured = had_configured or c2
+            had_quota_exhausted = had_quota_exhausted or q2
+            had_rate_limited = had_rate_limited or r2
+            for cfg_chat in chat_eligible:
+                pair = (cfg_chat.provider, cfg_chat.model_id)
+                if pair not in seen_pairs:
+                    eligible.append(cfg_chat)
+                    seen_pairs.add(pair)
+        if not eligible:
+            self._raise_if_none(
+                capability, had_configured, had_quota_exhausted, had_rate_limited
+            )
+
+        last_error: Optional[Exception] = None
+        attempt_num = 0
+        max_attempts = max(len(eligible), 1)
+        # Allow a controlled retry per candidate only for transient timeouts (never infinite)
+        per_model_retries = min(max(settings.PROVIDER_MAX_RETRIES, 1), 2)
+
+        for idx, cfg in enumerate(eligible):
+            provider = self.registry.get(cfg.provider)
+            if provider is None:
+                continue
+            cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
+            if cooldown is not None:
+                rem_sec, reason = cooldown
+                logger.info(
+                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
+                    f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
+                )
+                if on_attempt:
+                    await on_attempt(
+                        RouteAttemptEvent(
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            attempt=attempt_num,
+                            status="skipped",
+                            detail=f"Skipped ({reason} cooldown)",
+                        )
+                    )
+                continue
+            was_fallback = idx > 0
+
+            for retry in range(per_model_retries):
+                attempt_num += 1
+                if on_attempt:
+                    await on_attempt(
+                        RouteAttemptEvent(
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            attempt=attempt_num,
+                            status="trying",
+                            detail=f"Routing attempt {attempt_num} ({'backup' if was_fallback else 'primary'})",
+                        )
+                    )
+                try:
+                    response = await provider.generate_chat(
+                        messages=messages,
+                        model_id=cfg.model_id,
+                        timeout_seconds=cfg.timeout_seconds,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                    mark_dynamic_key_used(db, cfg.provider)
+                    self.tracker.record(
+                        db,
+                        provider=cfg.provider,
+                        model_id=cfg.model_id,
+                        capability=capability,
+                        tier=cfg.tier,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        task_id=task_id,
+                        tokens_in=response.tokens_in,
+                        tokens_out=response.tokens_out,
+                        latency_ms=response.latency_ms,
+                        success=True,
+                        was_fallback=was_fallback,
+                    )
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="success",
+                                detail="Response received",
+                                latency_ms=response.latency_ms,
+                            )
+                        )
+                    return response
+                except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                    last_error = exc
+                    if isinstance(exc, ProviderRateLimitError):
+                        mark_cooldown(
+                            cfg.provider,
+                            cfg.model_id,
+                            exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                            is_daily_quota=exc.is_daily_quota,
+                            scope_provider=exc.scope_provider,
+                        )
+                    self.tracker.record(
+                        db,
+                        provider=cfg.provider,
+                        model_id=cfg.model_id,
+                        capability=capability,
+                        tier=cfg.tier,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        task_id=task_id,
+                        success=False,
+                        error_code=exc.error_code,
+                        was_fallback=was_fallback,
+                    )
+                    logger.warning(
+                        f"OmniRouter failover trigger [{cfg.provider}/{cfg.model_id}] "
+                        f"attempt={attempt_num}: {exc.internal_detail}"
+                    )
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="failed",
+                                detail=f"Attempt failed ({exc.error_code}); checking backup",
+                            )
+                        )
+                    # Fail over immediately when another eligible backup candidate exists
+                    # (never stall 90s retrying the same slow/timed-out model before trying backup).
+                    # Only retry the same model once on transient timeout when it is the last candidate.
+                    has_backup_remaining = any(
+                        get_active_cooldown(nxt.provider, nxt.model_id) is None
+                        for nxt in eligible[idx + 1 :]
+                    )
+                    if (
+                        not isinstance(exc, ProviderTimeoutError)
+                        or not exc.retryable
+                        or has_backup_remaining
+                    ):
+                        break
+                    if retry + 1 < per_model_retries:
+                        await asyncio.sleep(0.15 * (retry + 1))
+
+        raise AllProvidersFailedError(
+            internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
+        )
+
+    async def route_image(
+        self,
+        db: Session,
+        prompt: str,
+        width: int = 768,
+        height: int = 768,
+        user_id: Optional[str] = None,
+    ) -> ProviderImageResponse:
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "image_generation")
+        if not eligible:
+            self._raise_if_none("image_generation", had_configured, had_quota_exhausted, had_rate_limited)
+
+        last_error: Optional[Exception] = None
+        for idx, cfg in enumerate(eligible):
+            provider = self.registry.get(cfg.provider)
+            if provider is None:
+                continue
+            if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                continue
+            try:
+                res = await provider.generate_image(
+                    prompt=prompt,
+                    model_id=cfg.model_id,
+                    width=width,
+                    height=height,
+                    timeout_seconds=cfg.timeout_seconds,
+                )
+                mark_dynamic_key_used(db, cfg.provider)
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="image_generation",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    latency_ms=res.latency_ms,
+                    success=True,
+                    was_fallback=idx > 0,
+                )
+                return res
+            except ProviderError as exc:
+                last_error = exc
+                if isinstance(exc, ProviderRateLimitError):
+                    mark_cooldown(
+                        cfg.provider,
+                        cfg.model_id,
+                        exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                        is_daily_quota=exc.is_daily_quota,
+                        scope_provider=exc.scope_provider,
+                    )
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="image_generation",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    success=False,
+                    error_code=exc.error_code,
+                    was_fallback=idx > 0,
+                )
+                logger.warning(f"Image failover [{cfg.provider}/{cfg.model_id}]: {exc.internal_detail}")
+        raise AllProvidersFailedError(internal_detail=f"Image generation failed: {last_error}")
+
+    def _raise_tts_failure(
+        self,
+        failures: list[tuple[str, str, Exception]],
+        had_quota_exhausted: bool = False,
+        had_rate_limited: bool = False,
+    ) -> None:
+        summary = "; ".join(
+            f"{prov}/{mid}:{getattr(exc, 'error_code', type(exc).__name__)}"
+            for prov, mid, exc in failures
+        )
+        detail = f"Text-to-speech failed ({summary})."
+        codes = {getattr(exc, "error_code", "") for _, _, exc in failures}
+
+        if had_quota_exhausted or ("daily_quota_exhausted" in codes and not (codes - {"daily_quota_exhausted", "rate_limited"})):
+            raise QuotaExhaustedError(
+                message=(
+                    "The daily free limit for voice synthesis has been reached. "
+                    "No paid services were used. Please try again after the quota resets."
+                ),
+                internal_detail=detail,
+            )
+        if "daily_quota_exhausted" in codes:
+            raise QuotaExhaustedError(
+                message=(
+                    "Voice synthesis quota has been exhausted for the available free models. "
+                    "No paid services were used. Please try again later."
+                ),
+                internal_detail=detail,
+            )
+        if had_rate_limited or codes == {"rate_limited"}:
+            raise AllProvidersFailedError(
+                message=(
+                    "Voice synthesis is temporarily busy due to rate limits. "
+                    "Please try again shortly."
+                ),
+                internal_detail=detail,
+            )
+        if "provider_auth_error" in codes and codes <= {"provider_auth_error"}:
+            raise ProviderError(
+                message="Voice synthesis could not authenticate with the AI provider. Please verify your API key.",
+                status_code=503,
+                error_code="provider_auth_error",
+                internal_detail=detail,
+                retryable=False,
+            )
+        if codes == {"provider_timeout"}:
+            raise ProviderTimeoutError(internal_detail=detail)
+        if codes == {"unsupported_model"}:
+            raise ProviderError(
+                message="The configured voice synthesis model is not supported by the provider.",
+                status_code=503,
+                error_code="unsupported_model",
+                internal_detail=detail,
+                retryable=False,
+            )
+        if codes <= {"empty_audio", "invalid_audio"} and codes:
+            raise ProviderError(
+                message="The voice synthesis provider returned empty or invalid audio. Please try again.",
+                status_code=502,
+                error_code="invalid_audio",
+                internal_detail=detail,
+                retryable=False,
+            )
+        if "provider_billing_required" in codes and codes <= {"provider_billing_required"}:
+            raise ProviderError(
+                message="Voice synthesis requires account billing on the configured provider. No paid services were used.",
+                status_code=503,
+                error_code="provider_billing_required",
+                internal_detail=detail,
+                retryable=False,
+            )
+        raise AllProvidersFailedError(
+            message="Voice synthesis failed because no eligible TTS service could generate audio. Please try again shortly.",
+            internal_detail=detail,
+        )
+
+    async def route_tts(
+        self,
+        db: Session,
+        text: str,
+        voice: Optional[str] = None,
+        user_id: Optional[str] = None,
+        language: Optional[str] = None,
+    ) -> tuple[bytes, str]:
+        from app.security.file_validation import validate_audio_bytes
+
+        # Strictly select TTS-capable models only (never fall back to chat models).
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "tts")
+        if not eligible:
+            if had_quota_exhausted:
+                raise QuotaExhaustedError(
+                    message=(
+                        "The daily free limit for voice synthesis has been reached. "
+                        "No paid services were used. Please try again after the quota resets."
+                    ),
+                    internal_detail="All configured free-tier TTS quotas exhausted or on daily cooldown.",
+                )
+            if had_rate_limited:
+                raise AllProvidersFailedError(
+                    message="Voice synthesis is temporarily busy due to rate limits. Please try again shortly.",
+                    internal_detail="All configured TTS providers are on rate-limit cooldown.",
+                )
+            raise ConfigurationError(
+                message="No text-to-speech model is currently enabled or configured. Please check API Keys settings.",
+                internal_detail="No configured hosted provider available for capability=tts.",
+            )
+
+        failures: list[tuple[str, str, Exception]] = []
+        for idx, cfg in enumerate(eligible):
+            provider = self.registry.get(cfg.provider)
+            if provider is None:
+                continue
+            if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                continue
+            t0 = time.perf_counter()
+            try:
+                audio_bytes, mime_type = await provider.synthesize_speech(
+                    text=text,
+                    model_id=cfg.model_id,
+                    timeout_seconds=cfg.timeout_seconds,
+                    voice_name=voice,
+                    language=language,
+                )
+                if not validate_audio_bytes(audio_bytes, mime_type):
+                    raise ProviderError(
+                        error_code="invalid_audio",
+                        internal_detail=f"TTS {cfg.provider}/{cfg.model_id} returned invalid audio payload.",
+                        retryable=False,
+                    )
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                mark_dynamic_key_used(db, cfg.provider)
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="tts",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    latency_ms=latency_ms,
+                    success=True,
+                    was_fallback=idx > 0,
+                )
+                return audio_bytes, mime_type
+            except (ProviderError, ConfigurationError) as exc:
+                failures.append((cfg.provider, cfg.model_id, exc))
+                if isinstance(exc, ProviderRateLimitError):
+                    mark_cooldown(
+                        cfg.provider,
+                        cfg.model_id,
+                        exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                        is_daily_quota=exc.is_daily_quota,
+                        scope_provider=exc.scope_provider,
+                    )
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="tts",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    success=False,
+                    error_code=exc.error_code,
+                    was_fallback=idx > 0,
+                )
+                logger.warning(f"TTS failover [{cfg.provider}/{cfg.model_id}]: {exc.internal_detail}")
+        self._raise_tts_failure(
+            failures,
+            had_quota_exhausted=had_quota_exhausted,
+            had_rate_limited=had_rate_limited,
+        )
+
+    async def route_stt(
+        self,
+        db: Session,
+        audio_bytes: bytes,
+        mime_type: str,
+        user_id: Optional[str] = None,
+        language: Optional[str] = None,
+    ) -> ProviderChatResponse:
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "stt")
+        if not eligible:
+            self._raise_if_none("stt", had_configured, had_quota_exhausted, had_rate_limited)
+
+        last_error: Optional[Exception] = None
+        for idx, cfg in enumerate(eligible):
+            provider = self.registry.get(cfg.provider)
+            if provider is None:
+                continue
+            if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                continue
+            try:
+                res = await provider.transcribe_audio(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime_type,
+                    model_id=cfg.model_id,
+                    timeout_seconds=cfg.timeout_seconds,
+                    language=language,
+                )
+                mark_dynamic_key_used(db, cfg.provider)
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="stt",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    latency_ms=res.latency_ms,
+                    success=True,
+                    was_fallback=idx > 0,
+                )
+                return res
+            except ProviderError as exc:
+                last_error = exc
+                if isinstance(exc, ProviderRateLimitError):
+                    mark_cooldown(
+                        cfg.provider,
+                        cfg.model_id,
+                        exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                        is_daily_quota=exc.is_daily_quota,
+                        scope_provider=exc.scope_provider,
+                    )
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="stt",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    success=False,
+                    error_code=exc.error_code,
+                    was_fallback=idx > 0,
+                )
+        raise AllProvidersFailedError(internal_detail=f"Speech transcription failed: {last_error}")
+
+    async def route_embeddings(
+        self,
+        db: Session,
+        texts: list[str],
+        user_id: Optional[str] = None,
+    ) -> ProviderEmbeddingResponse:
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "embedding")
+        if not eligible:
+            self._raise_if_none("embedding", had_configured, had_quota_exhausted, had_rate_limited)
+
+        last_error: Optional[Exception] = None
+        for idx, cfg in enumerate(eligible):
+            provider = self.registry.get(cfg.provider)
+            if provider is None:
+                continue
+            if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                continue
+            try:
+                res = await provider.create_embeddings(
+                    texts=texts,
+                    model_id=cfg.model_id,
+                    timeout_seconds=cfg.timeout_seconds,
+                )
+                mark_dynamic_key_used(db, cfg.provider)
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="embedding",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    latency_ms=res.latency_ms,
+                    success=True,
+                    was_fallback=idx > 0,
+                )
+                return res
+            except ProviderError as exc:
+                last_error = exc
+                if isinstance(exc, ProviderRateLimitError):
+                    mark_cooldown(
+                        cfg.provider,
+                        cfg.model_id,
+                        exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                        is_daily_quota=exc.is_daily_quota,
+                        scope_provider=exc.scope_provider,
+                    )
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="embedding",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    success=False,
+                    error_code=exc.error_code,
+                    was_fallback=idx > 0,
+                )
+        raise AllProvidersFailedError(internal_detail=f"Embeddings failed: {last_error}")
+
+    async def route_rerank(
+        self,
+        db: Session,
+        query: str,
+        documents: list[str],
+        top_n: int = 5,
+        user_id: Optional[str] = None,
+    ) -> ProviderRerankResponse:
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "rerank")
+        if not eligible:
+            self._raise_if_none("rerank", had_configured, had_quota_exhausted, had_rate_limited)
+
+        last_error: Optional[Exception] = None
+        for idx, cfg in enumerate(eligible):
+            provider = self.registry.get(cfg.provider)
+            if provider is None:
+                continue
+            if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                continue
+            try:
+                res = await provider.rerank(
+                    query=query,
+                    documents=documents,
+                    model_id=cfg.model_id,
+                    top_n=top_n,
+                    timeout_seconds=cfg.timeout_seconds,
+                )
+                mark_dynamic_key_used(db, cfg.provider)
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="rerank",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    latency_ms=res.latency_ms,
+                    success=True,
+                    was_fallback=idx > 0,
+                )
+                return res
+            except ProviderError as exc:
+                last_error = exc
+                if isinstance(exc, ProviderRateLimitError):
+                    mark_cooldown(
+                        cfg.provider,
+                        cfg.model_id,
+                        exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                        is_daily_quota=exc.is_daily_quota,
+                        scope_provider=exc.scope_provider,
+                    )
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="rerank",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    success=False,
+                    error_code=exc.error_code,
+                    was_fallback=idx > 0,
+                )
+        raise AllProvidersFailedError(internal_detail=f"Rerank failed: {last_error}")
+
+
+omni_router = OmniRouter()
