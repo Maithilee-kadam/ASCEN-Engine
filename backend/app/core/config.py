@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     SANDBOX_CPU_LIMIT: str = "1.0"
     SANDBOX_MEMORY_LIMIT: str = "512m"
     SANDBOX_PIDS_LIMIT: int = 64
+    SANDBOX_MAX_SERVICES_PER_WORKSPACE: int = 3
+    SANDBOX_MAX_SERVICES_PER_USER: int = 6
+    SANDBOX_MAX_CONCURRENT_DOCKER_OPS: int = 4
+    SANDBOX_MAX_LOG_BYTES: int = 65536
 
     # Phase 5 Video Resource Limits
     MAX_VIDEO_UPLOAD_SIZE_MB: int = 50

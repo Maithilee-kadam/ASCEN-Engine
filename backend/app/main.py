@@ -26,6 +26,7 @@ from app.core.rate_limit import RateLimitMiddleware
 from app.agent.task_failover import recover_unfinished_tasks
 from app.database.seed import seed_model_configurations, seed_provider_configs
 from app.database.session import SessionLocal, init_db
+from app.sandbox.service_manager import service_manager
 from app.security.api_keys import refresh_dynamic_key_cache
 
 
@@ -39,6 +40,7 @@ async def lifespan(app: FastAPI):
         seed_model_configurations(db)
         refresh_dynamic_key_cache(db)
         recover_unfinished_tasks(db)
+        await service_manager.reconcile_on_startup(db)
     finally:
         db.close()
     cfg = get_settings()
@@ -54,6 +56,13 @@ async def lifespan(app: FastAPI):
         )
     logger.info("ASCEN Engine backend started.")
     yield
+    db_down = SessionLocal()
+    try:
+        await service_manager.shutdown_cleanup(db_down)
+    except Exception as exc:
+        logger.warning(f"Graceful service shutdown cleanup error: {type(exc).__name__}")
+    finally:
+        db_down.close()
     logger.info("ASCEN Engine backend shutting down.")
 
 

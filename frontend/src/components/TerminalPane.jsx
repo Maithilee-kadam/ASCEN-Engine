@@ -27,6 +27,7 @@ export default function TerminalPane({
   workspaceId,
   liveTaskEvent,
   onExplainError,
+  prefillCommand,
 }) {
   const [runtimes, setRuntimes] = useState([
     { id: 'python', label: 'Python 3.12' },
@@ -57,6 +58,16 @@ export default function TerminalPane({
       // keep fallback state silently
     }
   }, [workspaceId, selected]);
+
+  useEffect(() => {
+    if (!prefillCommand?.command) return;
+    setCommand(prefillCommand.command);
+    if (prefillCommand.runtime) {
+      const match = runtimes.find((r) => r.id === prefillCommand.runtime);
+      if (match) setRuntime(match.id);
+    }
+    // Never auto-run — user must still go through the two-step approval bar
+  }, [prefillCommand, runtimes]);
 
   useEffect(() => {
     loadMeta();

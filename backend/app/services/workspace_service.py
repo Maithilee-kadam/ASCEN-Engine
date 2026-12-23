@@ -239,6 +239,127 @@ def make_unified_diff(path: str, original: Optional[str], updated: Optional[str]
     return "".join(diff)
 
 
+LARGE_DIFF_LINES_THRESHOLD = 2000
+LARGE_DIFF_BYTES_THRESHOLD = 150_000
+
+
+def compute_diff_stats(
+    original: Optional[str],
+    updated: Optional[str],
+    *,
+    action: str = "update",
+    is_binary: bool = False,
+) -> dict[str, Any]:
+    """Computes exact Git-style line addition/deletion counts (never counts unchanged lines)."""
+    if is_binary:
+        return {"additions": 0, "deletions": 0, "is_binary": True, "is_large": False}
+    orig_str = "" if original is None else str(original)
+    upd_str = "" if updated is None else str(updated)
+    if "\x00" in orig_str or "\x00" in upd_str:
+        return {"additions": 0, "deletions": 0, "is_binary": True, "is_large": False}
+    if action == "create":
+        adds = len(upd_str.splitlines()) if upd_str else 0
+        return {
+            "additions": adds,
+            "deletions": 0,
+            "is_binary": False,
+            "is_large": adds > LARGE_DIFF_LINES_THRESHOLD or len(upd_str.encode("utf-8", errors="ignore")) > LARGE_DIFF_BYTES_THRESHOLD,
+        }
+    if action == "delete":
+        dels = len(orig_str.splitlines()) if orig_str else 0
+        return {
+            "additions": 0,
+            "deletions": dels,
+            "is_binary": False,
+            "is_large": dels > LARGE_DIFF_LINES_THRESHOLD or len(orig_str.encode("utf-8", errors="ignore")) > LARGE_DIFF_BYTES_THRESHOLD,
+        }
+    diff_lines = difflib.unified_diff(
+        orig_str.splitlines(),
+        upd_str.splitlines(),
+        n=0,
+        lineterm="",
+    )
+    additions = 0
+    deletions = 0
+    for ln in diff_lines:
+        if ln.startswith("+++") or ln.startswith("---") or ln.startswith("@@"):
+            continue
+        if ln.startswith("+"):
+            additions += 1
+        elif ln.startswith("-"):
+            deletions += 1
+    total_bytes = len(orig_str.encode("utf-8", errors="ignore")) + len(upd_str.encode("utf-8", errors="ignore"))
+    is_large = (additions + deletions) > LARGE_DIFF_LINES_THRESHOLD or total_bytes > LARGE_DIFF_BYTES_THRESHOLD
+    return {
+        "additions": additions,
+        "deletions": deletions,
+        "is_binary": False,
+        "is_large": is_large,
+    }
+
+
+def compute_staged_diff_summary(staged_json: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregates exact per-file and total diff statistics across all pending staged edits."""
+    if not staged_json or staged_json.get("status") != "pending":
+        return {
+            "total_files": 0,
+            "added_files": 0,
+            "modified_files": 0,
+            "deleted_files": 0,
+            "renamed_files": 0,
+            "total_additions": 0,
+            "total_deletions": 0,
+            "files": [],
+        }
+    added_files = 0
+    modified_files = 0
+    deleted_files = 0
+    renamed_files = 0
+    total_additions = 0
+    total_deletions = 0
+    files_out: list[dict[str, Any]] = []
+    for ed in staged_json.get("edits") or []:
+        path = str(ed.get("path") or "")
+        action = str(ed.get("action") or "update").lower()
+        if action == "create":
+            added_files += 1
+        elif action == "delete":
+            deleted_files += 1
+        elif action == "rename":
+            renamed_files += 1
+        else:
+            modified_files += 1
+        orig = ed.get("original_content")
+        upd = ed.get("updated_content")
+        stats = compute_diff_stats(orig, upd, action=action, is_binary=bool(ed.get("is_binary")))
+        total_additions += stats["additions"]
+        total_deletions += stats["deletions"]
+        base_hash = ed.get("base_hash")
+        if not base_hash and orig is not None:
+            base_hash = hashlib.sha256(str(orig).encode("utf-8")).hexdigest()[:32]
+        files_out.append({
+            "path": path,
+            "old_path": ed.get("old_path"),
+            "action": action,
+            "summary": ed.get("summary", ""),
+            "additions": stats["additions"],
+            "deletions": stats["deletions"],
+            "is_binary": stats["is_binary"],
+            "is_large": stats["is_large"],
+            "base_hash": base_hash,
+        })
+    return {
+        "total_files": len(files_out),
+        "added_files": added_files,
+        "modified_files": modified_files,
+        "deleted_files": deleted_files,
+        "renamed_files": renamed_files,
+        "total_additions": total_additions,
+        "total_deletions": total_deletions,
+        "files": files_out,
+    }
+
+
 def classify_file_role(rel_path: str) -> str:
     low = rel_path.lower()
     name = Path(low).name
@@ -978,11 +1099,13 @@ class WorkspaceService:
         else:
             raise NotFoundError(f"File '{clean_rel}' not found in workspace.")
 
+        raw_bytes = content.encode("utf-8")
         return {
             "path": clean_rel,
             "content": content,
             "language": detect_language(clean_rel),
-            "size_bytes": len(content.encode("utf-8")),
+            "size_bytes": len(raw_bytes),
+            "file_hash": hashlib.sha256(raw_bytes).hexdigest()[:24],
             "staged_action": staged_entry.get("action") if staged_entry else None,
             "staged_content": staged_entry.get("updated_content") if staged_entry else None,
             "diff": staged_entry.get("diff") if staged_entry else None,
@@ -1005,7 +1128,13 @@ class WorkspaceService:
         return files
 
     def write_manual_file(
-        self, db: Session, ws: CodeWorkspace, rel_path: str, content: str, summary: str = "Manual edit"
+        self,
+        db: Session,
+        ws: CodeWorkspace,
+        rel_path: str,
+        content: str,
+        summary: str = "Manual edit",
+        expected_hash: Optional[str] = None,
     ) -> dict[str, Any]:
         clean_rel, target = self.resolve_workspace_file(ws.user_id, ws.id, rel_path)
         size_b = len((content or "").encode("utf-8"))
@@ -1014,6 +1143,15 @@ class WorkspaceService:
             raise ValidationError(f"Cannot write '{clean_rel}': {reason}")
 
         previous = target.read_text(encoding="utf-8", errors="replace") if target.exists() else None
+        if expected_hash and previous is not None:
+            current_hash = hashlib.sha256(previous.encode("utf-8")).hexdigest()[:24]
+            if current_hash != expected_hash:
+                from app.core.exceptions import AscenException
+                raise AscenException(
+                    message=f"Conflict: '{clean_rel}' was modified since you opened it. Reload before saving.",
+                    error_code="file_conflict",
+                    status_code=409,
+                )
         action = "update" if previous is not None else "create"
         change_id = uuid.uuid4().hex[:16]
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1034,6 +1172,72 @@ class WorkspaceService:
         db.commit()
         self._reindex(db, ws)
         return self.read_single_file(ws, clean_rel)
+
+    def add_files_to_workspace(
+        self,
+        db: Session,
+        ws: CodeWorkspace,
+        entries: list[tuple[str, bytes]],
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Safely attaches additional files into an existing workspace without silent overwrites."""
+        if not entries:
+            raise ValidationError("No files were provided to add.")
+        existing_count = len(ws.file_manifest_json or [])
+        existing_bytes = sum(int(m.get("size_bytes") or 0) for m in (ws.file_manifest_json or []))
+        added: list[str] = []
+        skipped: list[dict[str, str]] = []
+        change_id = uuid.uuid4().hex[:16]
+
+        for raw_path, data in entries:
+            norm = (raw_path or "").replace("\\", "/")
+            try:
+                clean_rel = sanitize_workspace_rel_path(norm)
+            except ValidationError as exc:
+                skipped.append({"path": norm[:200], "reason": exc.message})
+                continue
+            reason = check_exclusion_reason(clean_rel, len(data))
+            if reason:
+                skipped.append({"path": clean_rel, "reason": reason})
+                continue
+            if is_binary_bytes(data):
+                skipped.append({"path": clean_rel, "reason": "Binary file content detected"})
+                continue
+            _, target = self.resolve_workspace_file(ws.user_id, ws.id, clean_rel)
+            if target.exists() and not overwrite:
+                skipped.append({"path": clean_rel, "reason": "File already exists (overwrite not approved)"})
+                continue
+            if not target.exists() and existing_count + len(added) >= MAX_WORKSPACE_FILES:
+                skipped.append({"path": clean_rel, "reason": f"Exceeded maximum {MAX_WORKSPACE_FILES} files limit"})
+                continue
+            if existing_bytes + len(data) > MAX_TOTAL_WORKSPACE_BYTES:
+                skipped.append({"path": clean_rel, "reason": "Exceeded total workspace size limit (15 MB)"})
+                continue
+
+            previous = target.read_text(encoding="utf-8", errors="replace") if target.exists() else None
+            text = data.decode("utf-8", errors="replace")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+            existing_bytes += len(data)
+            added.append(clean_rel)
+            db.add(
+                WorkspaceFileVersion(
+                    workspace_id=ws.id,
+                    user_id=ws.user_id,
+                    change_id=change_id,
+                    file_path=clean_rel,
+                    action="update" if previous is not None else "create",
+                    previous_content=previous,
+                    new_content=text,
+                    summary="Uploaded additional file",
+                )
+            )
+
+        db.commit()
+        if added:
+            self._reindex(db, ws)
+        return {"added": added, "skipped": skipped}
 
     def rename_file(self, db: Session, ws: CodeWorkspace, old_path: str, new_path: str) -> None:
         clean_old, src = self.resolve_workspace_file(ws.user_id, ws.id, old_path)
@@ -1219,6 +1423,7 @@ class WorkspaceService:
         *,
         rel_path: str,
         approved_deletion: bool = False,
+        expected_base_hash: Optional[str] = None,
     ) -> str:
         """Applies one staged file change and keeps remaining staged edits pending."""
         staged = dict(ws.staged_changes_json or {})
@@ -1233,6 +1438,15 @@ class WorkspaceService:
         action = match.get("action")
         clean_rel, target = self.resolve_workspace_file(ws.user_id, ws.id, clean_target)
         previous = target.read_text(encoding="utf-8", errors="replace") if target.exists() else None
+        # Optimistic concurrency guard: reject stale diff application if disk file changed externally
+        check_hash = expected_base_hash or match.get("base_hash")
+        if check_hash and previous is not None:
+            current_hash = hashlib.sha256(previous.encode("utf-8")).hexdigest()
+            if not (current_hash == check_hash or current_hash.startswith(check_hash)):
+                raise ValidationError(
+                    f"Conflict detected for '{clean_rel}': file was modified externally since this diff was staged. "
+                    "Reject and regenerate the staged change before applying."
+                )
         change_id = f"{staged.get('change_id') or uuid.uuid4().hex[:12]}_{uuid.uuid4().hex[:4]}"
 
         if action == "delete":
@@ -1473,9 +1687,86 @@ class WorkspaceService:
                 for v in recent_versions
             ],
             "can_undo": len(recent_versions) > 0,
+            "diff_stats": compute_staged_diff_summary(ws.staged_changes_json),
             "created_at": ws.created_at,
             "updated_at": ws.updated_at,
         }
+
+    def get_workspace_git_status(self, ws: CodeWorkspace) -> dict[str, Any]:
+        """Strictly read-only Git status inspector for a workspace (never commits, adds, or pushes)."""
+        files_dir = self.get_files_dir(ws.user_id, ws.id)
+        if not (files_dir / ".git").exists():
+            return {
+                "available": False,
+                "branch": None,
+                "staged_count": 0,
+                "unstaged_count": 0,
+                "untracked_count": 0,
+                "additions": 0,
+                "deletions": 0,
+                "files": [],
+                "note": "No Git repository in this uploaded workspace. ASCEN AI draft staging is tracked separately.",
+            }
+        import shutil
+        import subprocess
+        git_bin = shutil.which("git")
+        if not git_bin:
+            return {"available": False, "branch": None, "staged_count": 0, "unstaged_count": 0, "untracked_count": 0, "additions": 0, "deletions": 0, "files": [], "note": "Git CLI unavailable."}
+        try:
+            st = subprocess.run(
+                [git_bin, "-C", str(files_dir), "status", "--porcelain=v1", "-b"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if st.returncode != 0:
+                return {"available": False, "branch": None, "staged_count": 0, "unstaged_count": 0, "untracked_count": 0, "additions": 0, "deletions": 0, "files": [], "note": "Could not read Git status."}
+            branch = None
+            staged_count = 0
+            unstaged_count = 0
+            untracked_count = 0
+            git_files: list[dict[str, str]] = []
+            for ln in st.stdout.splitlines():
+                if ln.startswith("## "):
+                    branch = ln[3:].split("...")[0].strip()
+                    continue
+                if len(ln) < 3:
+                    continue
+                idx_s, wt_s, path_s = ln[0], ln[1], ln[3:].strip()
+                if idx_s == "?" and wt_s == "?":
+                    untracked_count += 1
+                    git_files.append({"path": path_s, "status": "untracked", "area": "unstaged"})
+                else:
+                    if idx_s != " ":
+                        staged_count += 1
+                    if wt_s != " ":
+                        unstaged_count += 1
+                    git_files.append({"path": path_s, "status": f"{idx_s}{wt_s}".strip(), "area": "staged" if idx_s != " " else "unstaged"})
+            ns = subprocess.run(
+                [git_bin, "-C", str(files_dir), "diff", "--numstat"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            adds = 0
+            dels = 0
+            if ns.returncode == 0:
+                for ln in ns.stdout.splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) >= 2:
+                        if parts[0].isdigit():
+                            adds += int(parts[0])
+                        if parts[1].isdigit():
+                            dels += int(parts[1])
+            return {
+                "available": True,
+                "branch": branch,
+                "staged_count": staged_count,
+                "unstaged_count": unstaged_count,
+                "untracked_count": untracked_count,
+                "additions": adds,
+                "deletions": dels,
+                "files": git_files[:100],
+                "note": "Read-only Git status. AI draft staging is separate; commits require explicit approval.",
+            }
+        except Exception:
+            return {"available": False, "branch": None, "staged_count": 0, "unstaged_count": 0, "untracked_count": 0, "additions": 0, "deletions": 0, "files": [], "note": "Git status check failed."}
 
 
 workspace_service = WorkspaceService()

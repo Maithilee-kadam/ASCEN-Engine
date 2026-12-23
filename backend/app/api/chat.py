@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from app.agent.orchestrator import ascen_agent
 from app.core.exceptions import NotFoundError, ValidationError
 from app.database.models import Conversation, FileRecord, Message, Project, Task, User
+from app.services.file_generation_service import file_generation_service
 from app.services.workspace_service import workspace_service
 from app.database.session import get_db
 from app.schemas.chat import (
@@ -222,6 +223,23 @@ async def send_message(
     db.add(assistant_msg)
     db.commit()
     db.refresh(assistant_msg)
+
+    # Link any generated files directly to the persisted assistant message
+    gen_file_ids = [
+        str(art["file_id"])
+        for art in (agent_result.artifacts or [])
+        if isinstance(art, dict)
+        and art.get("file_id")
+        and art.get("type") in ("generated_file", "project_bundle", "file", "image")
+    ]
+    if gen_file_ids:
+        file_generation_service.link_files_to_message(
+            db,
+            user_id=current_user.id,
+            message_id=assistant_msg.id,
+            file_ids=gen_file_ids,
+        )
+
     db.refresh(conv)
 
     return SendMessageResponse(

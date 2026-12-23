@@ -498,6 +498,8 @@ class OmniRouter:
 
         last_error: Optional[Exception] = None
         attempt_num = 0
+        saw_tools_unsupported = False
+        saw_other_error = False
         try:
             for idx, cfg in enumerate(tool_candidates):
                 provider = self.registry.get(cfg.provider)
@@ -571,7 +573,10 @@ class OmniRouter:
                             scope_provider=exc.scope_provider,
                         )
                     elif exc.error_code == "tools_not_supported":
+                        saw_tools_unsupported = True
                         mark_cooldown(cfg.provider, cfg.model_id, 3600.0, is_daily_quota=False, scope_provider=False)
+                    else:
+                        saw_other_error = True
                     self.tracker.record(
                         db,
                         provider=cfg.provider,
@@ -599,6 +604,14 @@ class OmniRouter:
                                 detail=f"Attempt failed ({exc.error_code}); checking backup",
                             )
                         )
+            if saw_tools_unsupported and not saw_other_error:
+                raise ProviderError(
+                    message="No available model supports structured tool calling.",
+                    status_code=501,
+                    error_code="tools_not_supported",
+                    internal_detail=f"All tool-capable candidates lacked tool support for {capability}.",
+                    retryable=False,
+                )
             raise AllProvidersFailedError(
                 internal_detail=f"All {len(tool_candidates)} tool-capable candidates failed for {capability}. Last: {last_error}"
             )

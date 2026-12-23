@@ -245,11 +245,19 @@ class FileRecord(Base):
     project_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True
     )
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    message_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("messages.id", ondelete="SET NULL"), index=True, nullable=True
+    )
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
     stored_name: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(120), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     category: Mapped[str] = mapped_column(String(32), default="upload", nullable=False)  # upload | generated
+    status: Mapped[str] = mapped_column(String(24), default="ready", nullable=False)  # ready | failed | expired
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     extracted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -432,4 +440,88 @@ class TerminalExecution(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     limitation: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RuntimePullApproval(Base):
+    """Server-verified, single-use approval record for pulling an allowlisted Docker runtime image."""
+
+    __tablename__ = "runtime_pull_approvals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("code_workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    image: Mapped[str] = mapped_column(String(120), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), default="awaiting_approval", index=True, nullable=False
+    )  # awaiting_approval | pulling | pulled | failed | timeout | sandbox_unavailable | cancelled | error
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkspaceServiceInstance(Base):
+    """Lifecycle-managed isolated Docker service container bound strictly to loopback if previewed."""
+
+    __tablename__ = "workspace_service_instances"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("code_workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    service_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    subdir: Mapped[str] = mapped_column(String(160), default=".", nullable=False)
+    runtime: Mapped[str] = mapped_column(String(32), nullable=False)
+    image: Mapped[str] = mapped_column(String(120), nullable=False)
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    command_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    container_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    network_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    network_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_inter_service_network: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_outbound_network: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_loopback_preview: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    container_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    host_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32), default="awaiting_approval", index=True, nullable=False
+    )  # awaiting_approval | starting | running | stopped | failed | sandbox_unavailable | cancelled | error
+    health_status: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    cleanup_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VerificationNetworkApproval(Base):
+    """Server-verified, single-use approval record for network-enabled project verification."""
+
+    __tablename__ = "verification_network_approvals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("code_workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    allow_outbound_network: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), default="awaiting_approval", index=True, nullable=False
+    )  # awaiting_approval | running | completed | failed | cancelled
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

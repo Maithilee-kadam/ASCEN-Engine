@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import { Loader2, Menu, Sparkles } from 'lucide-react';
 import AuthModal from './components/AuthModal';
 import Sidebar from './components/Sidebar';
@@ -7,12 +7,13 @@ import { ThemeProvider } from './context/ThemeContext';
 import { useTaskWebSocket } from './hooks/useWebSocket';
 import ApiKeysPage from './pages/ApiKeysPage';
 import ChatPage from './pages/ChatPage';
-import CodeWorkspacePage from './pages/CodeWorkspacePage';
 import DocumentsDataPage from './pages/DocumentsDataPage';
 import HomePage from './pages/HomePage';
 import ProjectsPage from './pages/ProjectsPage';
 import SettingsPage from './pages/SettingsPage';
 import TaskManagerPage from './pages/TaskManagerPage';
+
+const CodeWorkspacePage = lazy(() => import('./pages/CodeWorkspacePage'));
 
 function WorkspaceShell() {
   const { user, loading, logout } = useAuth();
@@ -134,7 +135,16 @@ function WorkspaceShell() {
             />
           )}
           {activePage === 'code-workspace' && (
-            <CodeWorkspacePage liveTaskEvent={liveTaskEvent} />
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center bg-white dark:bg-slate-950 text-sm text-slate-500">
+                  <Loader2 className="mr-2 h-5 w-5 animate-spin text-violet-600" />
+                  Loading Code Workspace…
+                </div>
+              }
+            >
+              <CodeWorkspacePage liveTaskEvent={liveTaskEvent} />
+            </Suspense>
           )}
           {activePage === 'docs-data' && <DocumentsDataPage />}
           {activePage === 'projects' && (

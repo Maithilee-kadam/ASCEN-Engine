@@ -1,12 +1,14 @@
 import ast
 import json
 import re
+import shlex
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from app.sandbox.docker_runner import DockerSandboxRunner, ExecutionResult, SandboxConfig, docker_runner
+from app.sandbox.runtime_registry import get_runtime_spec
 
 # Strictly standardized verification statuses
 STATUS_PASSED = "PASSED"
@@ -95,21 +97,24 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
     configs: list[str] = []
 
     config_names = {
-        "package.json", "requirements.txt", "pyproject.toml", "pipfile",
-        "pom.xml", "build.gradle", "build.gradle.kts", "composer.json",
-        "cargo.toml", "go.mod", "dockerfile", "docker-compose.yml",
-        "docker-compose.yaml", "cmakelists.txt", "makefile", "tsconfig.json",
+        "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
+        "requirements.txt", "pyproject.toml", "setup.py", "pipfile",
+        "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+        "composer.json", "artisan", "cargo.toml", "go.mod", "gemfile", "pubspec.yaml",
+        "angular.json", "vue.config.js", "vite.config.js", "vite.config.ts",
+        "dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
+        "cmakelists.txt", "makefile", "tsconfig.json",
     }
     for p in paths:
         fn = Path(p).name.lower()
-        if fn in config_names or fn.endswith(".csproj"):
+        if fn in config_names or fn.endswith((".csproj", ".sln")):
             configs.append(p)
 
     # Languages by file extension
     ext_lang = {
-        ".py": "python", ".js": "javascript", ".mjs": "javascript", ".jsx": "javascript",
+        ".py": "python", ".ipynb": "python", ".js": "javascript", ".mjs": "javascript", ".jsx": "javascript",
         ".ts": "typescript", ".tsx": "typescript", ".java": "java", ".kt": "kotlin",
-        ".go": "go", ".rs": "rust", ".php": "php", ".rb": "ruby",
+        ".go": "go", ".rs": "rust", ".php": "php", ".rb": "ruby", ".dart": "dart",
         ".c": "c", ".h": "c", ".cpp": "cpp", ".hpp": "cpp", ".cs": "csharp", ".sql": "sql",
     }
     for lp in low_paths:
@@ -118,10 +123,15 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
             languages.add(ext_lang[ext])
 
     # Python ecosystems
-    if any(n in names for n in ("requirements.txt", "pyproject.toml", "pipfile")) or "python" in languages:
+    if any(n in names for n in ("requirements.txt", "pyproject.toml", "setup.py", "pipfile")) or "python" in languages:
         runtimes.add("python3")
         build_sys.add("python")
-        pkg_mgrs.add("poetry" if "pyproject.toml" in names and "poetry" in all_text else "pip")
+        if "uv.lock" in names or "tool.uv" in all_text:
+            pkg_mgrs.add("uv")
+        elif "pyproject.toml" in names and "poetry" in all_text:
+            pkg_mgrs.add("poetry")
+        else:
+            pkg_mgrs.add("pip")
         if "fastapi" in all_text:
             be_fw.add("fastapi")
         if "flask" in all_text:
@@ -143,6 +153,9 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
             elif any(Path(x).name.lower() == "yarn.lock" for x in paths):
                 pkg_mgrs.add("yarn")
                 build_sys.add("yarn")
+            elif any(Path(x).name.lower() in ("bun.lockb", "bun.lock") for x in paths):
+                pkg_mgrs.add("bun")
+                build_sys.add("bun")
             else:
                 pkg_mgrs.add("npm")
                 build_sys.add("npm")
@@ -174,8 +187,14 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
                     tests.add("mocha")
             except Exception:
                 pass
+    if "angular.json" in names:
+        fe_fw.add("angular")
+    if "vue.config.js" in names:
+        fe_fw.add("vue")
+    if "tsconfig.json" in names:
+        languages.add("typescript")
 
-    # Java ecosystems
+    # Java / Android ecosystems
     if "pom.xml" in names:
         languages.add("java")
         runtimes.add("java17")
@@ -186,8 +205,12 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
         if "junit" in all_text or "spring-boot-starter-test" in all_text:
             tests.add("junit")
     if "build.gradle" in names or "build.gradle.kts" in names:
-        languages.add("java")
-        runtimes.add("java17")
+        if "com.android.application" in all_text or "android {" in all_text:
+            runtimes.add("android")
+            be_fw.add("android")
+        else:
+            languages.add("java")
+            runtimes.add("java17")
         build_sys.add("gradle")
         pkg_mgrs.add("gradle")
         if "spring-boot" in all_text or "springframework.boot" in all_text:
@@ -195,7 +218,7 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
         if "junit" in all_text:
             tests.add("junit")
 
-    # Go, Rust, PHP, C/C++, C#
+    # Go, Rust, PHP, Ruby, .NET, Flutter, C/C++
     if "go.mod" in names or "go" in languages:
         languages.add("go")
         runtimes.add("go")
@@ -216,10 +239,35 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
         runtimes.add("php")
         build_sys.add("composer")
         pkg_mgrs.add("composer")
-        if "laravel" in all_text:
+        if "laravel" in all_text or "artisan" in names:
             be_fw.add("laravel")
         if "phpunit" in all_text:
             tests.add("phpunit")
+    if "gemfile" in names or "ruby" in languages:
+        languages.add("ruby")
+        runtimes.add("ruby")
+        build_sys.add("bundler")
+        pkg_mgrs.add("bundler")
+        if "rails" in all_text:
+            be_fw.add("rails")
+        if "rspec" in all_text:
+            tests.add("rspec")
+    if any(n.endswith((".csproj", ".sln")) for n in names) or "csharp" in languages:
+        languages.add("csharp")
+        runtimes.add("dotnet")
+        build_sys.add("dotnet")
+        pkg_mgrs.add("nuget")
+        if "xunit" in all_text:
+            tests.add("xunit")
+        elif "nunit" in all_text:
+            tests.add("nunit")
+    if "pubspec.yaml" in names or "dart" in languages:
+        languages.add("dart")
+        runtimes.add("flutter")
+        build_sys.add("flutter")
+        pkg_mgrs.add("pub")
+        if "flutter" in all_text:
+            fe_fw.add("flutter")
     if "cmakelists.txt" in names:
         build_sys.add("cmake")
     if "makefile" in names:
@@ -241,8 +289,8 @@ def detect_project_profile(files: dict[str, str], project_name: str = "generated
 
     is_ai_ml = any(
         k in all_text
-        for k in ("scikit-learn", "sklearn", "pytorch", "torch", "tensorflow", "langchain", "embedding", "pypdf", "rag")
-    )
+        for k in ("scikit-learn", "sklearn", "pytorch", "torch", "tensorflow", "langchain", "embedding", "pypdf", "rag", "jupyter", "pandas", "numpy")
+    ) or any(lp.endswith(".ipynb") for lp in low_paths)
     has_dockerfile = any(Path(p).name.lower() == "dockerfile" for p in paths)
 
     if fe_fw and be_fw:
@@ -364,8 +412,9 @@ class PythonAdapter(BaseVerificationAdapter):
     def dependency_stages(self, profile: ProjectProfile, files: dict[str, str], *, allow_network: bool) -> list[SandboxStage]:
         if not allow_network:
             return []
-        sd = self._subdir(files)
-        req_path = "backend/requirements.txt" if sd == "backend" else "requirements.txt"
+        sd = shlex.quote(self._subdir(files))
+        spec = get_runtime_spec("python")
+        req_path = "backend/requirements.txt" if self._subdir(files) == "backend" else "requirements.txt"
         if req_path not in files:
             return []
         return [
@@ -374,33 +423,39 @@ class PythonAdapter(BaseVerificationAdapter):
                 adapter=self.name,
                 label="Install Python dependencies",
                 config=SandboxConfig(
-                    image="python:3.12-slim",
+                    image=spec.image or "python:3.12-slim",
                     command=["sh", "-c", f"cd {sd} && pip install --no-cache-dir -r requirements.txt"],
                     allow_network=True,
                     writable_mount=True,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
                     timeout_seconds=120,
                 ),
             )
         ]
 
     def build_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        sd = self._subdir(files)
+        sd = shlex.quote(self._subdir(files))
+        spec = get_runtime_spec("python")
         return [
             SandboxStage(
                 stage="build",
                 adapter=self.name,
                 label="Compile Python bytecode",
                 config=SandboxConfig(
-                    image="python:3.12-slim",
+                    image=spec.image or "python:3.12-slim",
                     command=["sh", "-c", f"cd {sd} && python -m compileall -q ."],
                     allow_network=False,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
                     timeout_seconds=60,
                 ),
             )
         ]
 
     def test_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        sd = self._subdir(files)
+        sd = shlex.quote(self._subdir(files))
+        spec = get_runtime_spec("python")
         has_tests = any("test" in Path(p).name.lower() and p.endswith(".py") for p in files)
         if not has_tests:
             return []
@@ -411,9 +466,11 @@ class PythonAdapter(BaseVerificationAdapter):
                 adapter=self.name,
                 label=f"Run Python tests ({cmd})",
                 config=SandboxConfig(
-                    image="python:3.12-slim",
+                    image=spec.image or "python:3.12-slim",
                     command=["sh", "-c", f"cd {sd} && {cmd}"],
                     allow_network=False,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
                     timeout_seconds=90,
                 ),
             )
@@ -422,16 +479,19 @@ class PythonAdapter(BaseVerificationAdapter):
     def runtime_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
         if "fastapi" not in profile.backend_frameworks:
             return []
-        sd = self._subdir(files)
+        sd = shlex.quote(self._subdir(files))
+        spec = get_runtime_spec("python")
         return [
             SandboxStage(
                 stage="runtime",
                 adapter=self.name,
                 label="FastAPI application startup check",
                 config=SandboxConfig(
-                    image="python:3.12-slim",
+                    image=spec.image or "python:3.12-slim",
                     command=["sh", "-c", f"cd {sd} && python -c 'from app.main import app; assert app is not None'"],
                     allow_network=False,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
                     timeout_seconds=45,
                 ),
             )
@@ -468,6 +528,53 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
                 "detail": detail,
             })
 
+        if "tsconfig.json" in file_set or any(Path(p).name.lower() == "tsconfig.json" for p in files):
+            ts_files = [p for p in files if Path(p).name.lower() == "tsconfig.json"]
+            ts_bad = []
+            for tp in ts_files:
+                try:
+                    json.loads(re.sub(r"//.*$", "", files[tp], flags=re.MULTILINE))
+                except json.JSONDecodeError as exc:
+                    ts_bad.append(f"{tp} ({exc.msg})")
+            checks.append({
+                "adapter": self.name,
+                "name": "typescript_config",
+                "status": STATUS_FAILED if ts_bad else STATUS_PASSED,
+                "passed": not ts_bad,
+                "required": True,
+                "detail": f"Validated {len(ts_files)} tsconfig.json file(s)" if not ts_bad else f"Invalid tsconfig: {', '.join(ts_bad)}",
+            })
+
+        if "angular" in profile.frontend_frameworks:
+            ng_file = next((p for p in files if Path(p).name.lower() == "angular.json"), None)
+            ng_ok = True
+            ng_detail = "angular.json present and valid" if ng_file else "Angular declared in package.json (angular.json missing)"
+            if ng_file:
+                try:
+                    json.loads(files[ng_file])
+                except json.JSONDecodeError as exc:
+                    ng_ok = False
+                    ng_detail = f"Invalid angular.json: {exc.msg}"
+            checks.append({
+                "adapter": self.name,
+                "name": "angular_config",
+                "status": STATUS_PASSED if (ng_ok and ng_file) else STATUS_FAILED,
+                "passed": bool(ng_ok and ng_file),
+                "required": bool(ng_file),
+                "detail": ng_detail,
+            })
+
+        if "vue" in profile.frontend_frameworks:
+            has_vue_cfg = any(Path(p).name.lower() in ("vue.config.js", "vite.config.js", "vite.config.ts") for p in files)
+            checks.append({
+                "adapter": self.name,
+                "name": "vue_config",
+                "status": STATUS_PASSED if has_vue_cfg else STATUS_FAILED,
+                "passed": has_vue_cfg,
+                "required": False,
+                "detail": "Vue build configuration detected" if has_vue_cfg else "Missing vue.config.js or vite.config.js/ts",
+            })
+
         cdn_hits = [
             p for p, c in files.items()
             if p.endswith((".html", ".js", ".jsx", ".ts", ".tsx"))
@@ -499,22 +606,41 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
         })
         return checks
 
+    def _detect_pkg_mgr(self, sd: str, files: dict[str, str]) -> str:
+        prefix = "" if sd == "." else f"{sd}/"
+        sub_names = {Path(p).name.lower() for p in files if (sd == "." or p.startswith(prefix))}
+        if "pnpm-lock.yaml" in sub_names:
+            return "pnpm"
+        if "yarn.lock" in sub_names:
+            return "yarn"
+        if "bun.lockb" in sub_names or "bun.lock" in sub_names:
+            return "bun"
+        return "npm"
+
     def dependency_stages(self, profile: ProjectProfile, files: dict[str, str], *, allow_network: bool) -> list[SandboxStage]:
         if not allow_network:
             return []
+        spec = get_runtime_spec("node")
         stages: list[SandboxStage] = []
         for pkg_p in self._pkg_paths(files):
             sd = str(Path(pkg_p).parent).replace("\\", "/") or "."
+            pm = self._detect_pkg_mgr(sd, files)
+            install_cmd = (
+                "npm install --no-audit --no-fund" if pm == "npm"
+                else ("pnpm install" if pm == "pnpm" else ("yarn install" if pm == "yarn" else "bun install"))
+            )
             stages.append(
                 SandboxStage(
                     stage="dependencies",
                     adapter=self.name,
-                    label=f"Install JS dependencies ({sd})",
+                    label=f"Install JS dependencies ({pm} in {sd})",
                     config=SandboxConfig(
-                        image="node:20-alpine",
-                        command=["sh", "-c", f"cd {sd} && npm install --no-audit --no-fund"],
+                        image=spec.image or "node:20-alpine",
+                        command=["sh", "-c", f"cd {shlex.quote(sd)} && {install_cmd}"],
                         allow_network=True,
                         writable_mount=True,
+                        extra_env=dict(spec.cache_env),
+                        tmpfs_size=spec.default_tmpfs_size,
                         timeout_seconds=120,
                     ),
                 )
@@ -522,6 +648,7 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
         return stages
 
     def build_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
+        spec = get_runtime_spec("node")
         stages: list[SandboxStage] = []
         for pkg_p in self._pkg_paths(files):
             try:
@@ -530,16 +657,19 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
                 continue
             if "build" in scripts:
                 sd = str(Path(pkg_p).parent).replace("\\", "/") or "."
+                pm = self._detect_pkg_mgr(sd, files)
                 stages.append(
                     SandboxStage(
                         stage="build",
                         adapter=self.name,
-                        label=f"Build JS project ({sd})",
+                        label=f"Build JS project ({pm} in {sd})",
                         config=SandboxConfig(
-                            image="node:20-alpine",
-                            command=["sh", "-c", f"cd {sd} && npm run build"],
+                            image=spec.image or "node:20-alpine",
+                            command=["sh", "-c", f"cd {shlex.quote(sd)} && {pm} run build"],
                             allow_network=False,
                             writable_mount=True,
+                            extra_env=dict(spec.cache_env),
+                            tmpfs_size=spec.default_tmpfs_size,
                             timeout_seconds=120,
                         ),
                     )
@@ -547,6 +677,7 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
         return stages
 
     def test_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
+        spec = get_runtime_spec("node")
         stages: list[SandboxStage] = []
         for pkg_p in self._pkg_paths(files):
             try:
@@ -557,15 +688,20 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
             # Never run npm's default failing placeholder script
             if test_cmd and "no test specified" not in test_cmd.lower():
                 sd = str(Path(pkg_p).parent).replace("\\", "/") or "."
+                pm = self._detect_pkg_mgr(sd, files)
+                run_test = f"{pm} test" if pm in ("npm", "yarn", "bun") else "pnpm run test"
                 stages.append(
                     SandboxStage(
                         stage="tests",
                         adapter=self.name,
-                        label=f"Run JS tests ({sd})",
+                        label=f"Run JS tests ({pm} in {sd})",
                         config=SandboxConfig(
-                            image="node:20-alpine",
-                            command=["sh", "-c", f"cd {sd} && npm test"],
+                            image=spec.image or "node:20-alpine",
+                            command=["sh", "-c", f"cd {shlex.quote(sd)} && {run_test}"],
                             allow_network=False,
+                            writable_mount=True,
+                            extra_env=dict(spec.cache_env),
+                            tmpfs_size=spec.default_tmpfs_size,
                             timeout_seconds=90,
                         ),
                     )
@@ -613,60 +749,82 @@ class JavaSpringAdapter(BaseVerificationAdapter):
         return checks
 
     def build_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        pom = next((p for p in files if Path(p).name.lower() == "pom.xml"), None)
-        if pom:
-            sd = str(Path(pom).parent).replace("\\", "/") or "."
-            return [
-                SandboxStage(
-                    stage="build",
-                    adapter=self.name,
-                    label="Maven compile",
-                    config=SandboxConfig(
-                        image="maven:3.9-eclipse-temurin-17",
-                        command=["sh", "-c", f"cd {sd} && mvn -B -q test-compile"],
-                        allow_network=False,
-                        writable_mount=True,
-                        timeout_seconds=150,
-                    ),
+        stages: list[SandboxStage] = []
+        pems = sorted(p for p in files if Path(p).name.lower() == "pom.xml")
+        if pems:
+            spec = get_runtime_spec("java")
+            for pom in pems:
+                sd = str(Path(pom).parent).replace("\\", "/") or "."
+                stages.append(
+                    SandboxStage(
+                        stage="build",
+                        adapter=self.name,
+                        label=f"Maven compile offline ({sd})",
+                        config=SandboxConfig(
+                            image=spec.image or "maven:3.9-eclipse-temurin-17",
+                            command=["sh", "-c", f"cd {shlex.quote(sd)} && mvn -B -o -q test-compile"],
+                            allow_network=False,
+                            writable_mount=True,
+                            extra_env=dict(spec.cache_env),
+                            tmpfs_size=spec.default_tmpfs_size,
+                            memory_limit=spec.default_memory_limit,
+                            pids_limit=spec.default_pids_limit,
+                            timeout_seconds=150,
+                        ),
+                    )
                 )
-            ]
-        gradle = next((p for p in files if Path(p).name.lower() in ("build.gradle", "build.gradle.kts")), None)
-        if gradle:
-            sd = str(Path(gradle).parent).replace("\\", "/") or "."
-            return [
-                SandboxStage(
-                    stage="build",
-                    adapter=self.name,
-                    label="Gradle compile",
-                    config=SandboxConfig(
-                        image="gradle:8-jdk17",
-                        command=["sh", "-c", f"cd {sd} && gradle compileJava --offline"],
-                        allow_network=False,
-                        writable_mount=True,
-                        timeout_seconds=150,
-                    ),
+        gradles = sorted(p for p in files if Path(p).name.lower() in ("build.gradle", "build.gradle.kts"))
+        if gradles:
+            spec = get_runtime_spec("gradle")
+            for gradle in gradles:
+                sd = str(Path(gradle).parent).replace("\\", "/") or "."
+                stages.append(
+                    SandboxStage(
+                        stage="build",
+                        adapter=self.name,
+                        label=f"Gradle compile offline ({sd})",
+                        config=SandboxConfig(
+                            image=spec.image or "gradle:8-jdk17",
+                            command=["sh", "-c", f"cd {shlex.quote(sd)} && gradle compileJava --offline"],
+                            allow_network=False,
+                            writable_mount=True,
+                            extra_env=dict(spec.cache_env),
+                            tmpfs_size=spec.default_tmpfs_size,
+                            memory_limit=spec.default_memory_limit,
+                            pids_limit=spec.default_pids_limit,
+                            timeout_seconds=150,
+                        ),
+                    )
                 )
-            ]
-        return []
+        return stages
 
     def test_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        pom = next((p for p in files if Path(p).name.lower() == "pom.xml"), None)
-        if not pom:
+        pems = sorted(p for p in files if Path(p).name.lower() == "pom.xml")
+        if not pems:
             return []
-        sd = str(Path(pom).parent).replace("\\", "/") or "."
+        spec = get_runtime_spec("java")
         return [
             SandboxStage(
                 stage="tests",
                 adapter=self.name,
-                label="Maven tests",
+                label=f"Maven tests offline ({str(Path(pom).parent).replace(chr(92), '/') or '.'})",
                 config=SandboxConfig(
-                    image="maven:3.9-eclipse-temurin-17",
-                    command=["sh", "-c", f"cd {sd} && mvn -B -o test"],
+                    image=spec.image or "maven:3.9-eclipse-temurin-17",
+                    command=[
+                        "sh",
+                        "-c",
+                        f"cd {shlex.quote(str(Path(pom).parent).replace(chr(92), '/') or '.')} && mvn -B -o test",
+                    ],
                     allow_network=False,
                     writable_mount=True,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
+                    memory_limit=spec.default_memory_limit,
+                    pids_limit=spec.default_pids_limit,
                     timeout_seconds=150,
                 ),
             )
+            for pom in pems
         ]
 
 
@@ -675,6 +833,12 @@ class GoAdapter(BaseVerificationAdapter):
 
     def matches(self, profile: ProjectProfile, files: dict[str, str]) -> bool:
         return "go" in profile.languages or any(Path(p).name.lower() == "go.mod" for p in files)
+
+    def _go_dirs(self, files: dict[str, str]) -> list[str]:
+        mods = sorted(p for p in files if Path(p).name.lower() == "go.mod")
+        if not mods:
+            return ["."]
+        return sorted({str(Path(m).parent).replace("\\", "/") or "." for m in mods})
 
     def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
         has_mod = any(Path(p).name.lower() == "go.mod" for p in files)
@@ -688,10 +852,42 @@ class GoAdapter(BaseVerificationAdapter):
         }]
 
     def build_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        return [SandboxStage("build", self.name, "Go build", SandboxConfig(image="golang:1.22-alpine", command=["go", "build", "./..."], timeout_seconds=120))]
+        spec = get_runtime_spec("go")
+        return [
+            SandboxStage(
+                "build",
+                self.name,
+                f"Go build ({sd})",
+                SandboxConfig(
+                    image=spec.image or "golang:1.22-alpine",
+                    command=["sh", "-c", f"cd {shlex.quote(sd)} && go build ./..."],
+                    writable_mount=True,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
+                    timeout_seconds=120,
+                ),
+            )
+            for sd in self._go_dirs(files)
+        ]
 
     def test_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        return [SandboxStage("tests", self.name, "Go tests", SandboxConfig(image="golang:1.22-alpine", command=["go", "test", "./..."], timeout_seconds=90))]
+        spec = get_runtime_spec("go")
+        return [
+            SandboxStage(
+                "tests",
+                self.name,
+                f"Go tests ({sd})",
+                SandboxConfig(
+                    image=spec.image or "golang:1.22-alpine",
+                    command=["sh", "-c", f"cd {shlex.quote(sd)} && go test ./..."],
+                    writable_mount=True,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
+                    timeout_seconds=90,
+                ),
+            )
+            for sd in self._go_dirs(files)
+        ]
 
 
 class RustAdapter(BaseVerificationAdapter):
@@ -699,6 +895,12 @@ class RustAdapter(BaseVerificationAdapter):
 
     def matches(self, profile: ProjectProfile, files: dict[str, str]) -> bool:
         return "rust" in profile.languages or any(Path(p).name.lower() == "cargo.toml" for p in files)
+
+    def _cargo_dirs(self, files: dict[str, str]) -> list[str]:
+        tomls = sorted(p for p in files if Path(p).name.lower() == "cargo.toml")
+        if not tomls:
+            return ["."]
+        return sorted({str(Path(t).parent).replace("\\", "/") or "." for t in tomls})
 
     def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
         has_toml = any(Path(p).name.lower() == "cargo.toml" for p in files)
@@ -712,7 +914,25 @@ class RustAdapter(BaseVerificationAdapter):
         }]
 
     def build_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        return [SandboxStage("build", self.name, "Cargo check", SandboxConfig(image="rust:1.80-slim", command=["cargo", "check", "--offline"], timeout_seconds=150))]
+        spec = get_runtime_spec("rust")
+        return [
+            SandboxStage(
+                "build",
+                self.name,
+                f"Cargo check ({sd})",
+                SandboxConfig(
+                    image=spec.image or "rust:1.80-slim",
+                    command=["sh", "-c", f"cd {shlex.quote(sd)} && cargo check --offline"],
+                    writable_mount=True,
+                    extra_env=dict(spec.cache_env),
+                    tmpfs_size=spec.default_tmpfs_size,
+                    memory_limit=spec.default_memory_limit,
+                    pids_limit=spec.default_pids_limit,
+                    timeout_seconds=150,
+                ),
+            )
+            for sd in self._cargo_dirs(files)
+        ]
 
 
 class CCppAdapter(BaseVerificationAdapter):
@@ -733,7 +953,48 @@ class CCppAdapter(BaseVerificationAdapter):
         }]
 
     def build_stages(self, profile: ProjectProfile, files: dict[str, str]) -> list[SandboxStage]:
-        return [SandboxStage("build", self.name, "C/C++ compile check", SandboxConfig(image="gcc:14", command=["sh", "-c", "if [ -f Makefile ]; then make; fi"], timeout_seconds=120))]
+        spec = get_runtime_spec("c_cpp")
+        stages: list[SandboxStage] = []
+        cmake_files = sorted(p for p in files if Path(p).name.lower() == "cmakelists.txt")
+        make_files = sorted(p for p in files if Path(p).name.lower() == "makefile")
+        for cf in cmake_files:
+            sd = str(Path(cf).parent).replace("\\", "/") or "."
+            stages.append(
+                SandboxStage(
+                    "build",
+                    self.name,
+                    f"CMake build ({sd})",
+                    SandboxConfig(
+                        image=spec.image or "gcc:14",
+                        command=["sh", "-c", f"cd {shlex.quote(sd)} && cmake -B build && cmake --build build"],
+                        writable_mount=True,
+                        extra_env=dict(spec.cache_env),
+                        tmpfs_size=spec.default_tmpfs_size,
+                        timeout_seconds=120,
+                    ),
+                )
+            )
+        cmake_dirs = {str(Path(c).parent).replace("\\", "/") or "." for c in cmake_files}
+        for mf in make_files:
+            sd = str(Path(mf).parent).replace("\\", "/") or "."
+            if sd in cmake_dirs:
+                continue
+            stages.append(
+                SandboxStage(
+                    "build",
+                    self.name,
+                    f"Make build ({sd})",
+                    SandboxConfig(
+                        image=spec.image or "gcc:14",
+                        command=["sh", "-c", f"cd {shlex.quote(sd)} && make"],
+                        writable_mount=True,
+                        extra_env=dict(spec.cache_env),
+                        tmpfs_size=spec.default_tmpfs_size,
+                        timeout_seconds=120,
+                    ),
+                )
+            )
+        return stages
 
 
 class PhpAdapter(BaseVerificationAdapter):
@@ -787,6 +1048,77 @@ class FullStackIntegrationAdapter(BaseVerificationAdapter):
         return checks
 
 
+class DotNetAdapter(BaseVerificationAdapter):
+    name = "dotnet"
+
+    def matches(self, profile: ProjectProfile, files: dict[str, str]) -> bool:
+        return "csharp" in profile.languages or any(
+            Path(p).name.lower().endswith((".csproj", ".sln")) for p in files
+        )
+
+    def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
+        proj_files = [p for p in files if Path(p).name.lower().endswith(".csproj")]
+        if not proj_files:
+            return [{"adapter": self.name, "name": "dotnet_project", "status": STATUS_PASSED, "passed": True, "required": False, "detail": "C# source files present (.csproj missing)"}]
+        checks: list[dict[str, Any]] = []
+        for p in proj_files:
+            try:
+                ET.fromstring(files[p])
+                ok, detail = True, "Valid .csproj XML"
+            except ET.ParseError as exc:
+                ok, detail = False, f"Invalid XML: {exc}"
+            checks.append({"adapter": self.name, "name": f"csproj_xml:{p}", "status": STATUS_PASSED if ok else STATUS_FAILED, "passed": ok, "required": True, "detail": detail})
+        return checks
+
+
+class RubyAdapter(BaseVerificationAdapter):
+    name = "ruby"
+
+    def matches(self, profile: ProjectProfile, files: dict[str, str]) -> bool:
+        return "ruby" in profile.languages or any(Path(p).name.lower() == "gemfile" for p in files)
+
+    def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
+        has_gf = any(Path(p).name.lower() == "gemfile" for p in files)
+        return [{"adapter": self.name, "name": "gemfile_present", "status": STATUS_PASSED if has_gf else STATUS_FAILED, "passed": has_gf, "required": False, "detail": "Gemfile present" if has_gf else "No Gemfile"}]
+
+
+class FlutterAdapter(BaseVerificationAdapter):
+    name = "flutter"
+
+    def matches(self, profile: ProjectProfile, files: dict[str, str]) -> bool:
+        return "dart" in profile.languages or any(Path(p).name.lower() == "pubspec.yaml" for p in files)
+
+    def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
+        has_ps = any(Path(p).name.lower() == "pubspec.yaml" for p in files)
+        return [{"adapter": self.name, "name": "pubspec_yaml", "status": STATUS_PASSED if has_ps else STATUS_FAILED, "passed": has_ps, "required": True, "detail": "pubspec.yaml present (runtime execution not bundled)" if has_ps else "Missing pubspec.yaml"}]
+
+
+class NotebookAdapter(BaseVerificationAdapter):
+    name = "notebook"
+
+    def matches(self, profile: ProjectProfile, files: dict[str, str]) -> bool:
+        return any(p.lower().endswith(".ipynb") for p in files)
+
+    def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
+        nbs = [p for p in files if p.lower().endswith(".ipynb")]
+        bad: list[str] = []
+        for p in nbs:
+            try:
+                nb = json.loads(files[p])
+                if not isinstance(nb.get("cells"), list):
+                    bad.append(f"{p} (missing cells array)")
+            except json.JSONDecodeError as exc:
+                bad.append(f"{p} ({exc.msg})")
+        return [{
+            "adapter": self.name,
+            "name": "jupyter_notebooks_valid",
+            "status": STATUS_FAILED if bad else STATUS_PASSED,
+            "passed": not bad,
+            "required": True,
+            "detail": f"Validated {len(nbs)} notebook(s)" if not bad else f"Invalid notebook(s): {', '.join(bad[:4])}",
+        }]
+
+
 class VerificationAdapterRegistry:
     """Extensible plugin registry so new languages/frameworks require zero core edits."""
 
@@ -799,6 +1131,10 @@ class VerificationAdapterRegistry:
             RustAdapter(),
             CCppAdapter(),
             PhpAdapter(),
+            DotNetAdapter(),
+            RubyAdapter(),
+            FlutterAdapter(),
+            NotebookAdapter(),
             FullStackIntegrationAdapter(),
         ]
 

@@ -312,6 +312,76 @@ export const api = {
   },
   listFiles: (projectId) =>
     request(`/files${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`),
+  listConversationFiles: (conversationId) =>
+    request(`/files/conversation/${encodeURIComponent(conversationId)}`),
+  generateFiles: (payload) =>
+    request('/files/generate', { method: 'POST', body: payload }),
+  packageConversationZip: (conversationId, filename = 'conversation_files.zip') =>
+    request(
+      `/files/conversation/${encodeURIComponent(conversationId)}/zip?filename=${encodeURIComponent(filename)}`,
+      { method: 'POST' }
+    ),
+  fetchFileBlob: async (downloadUrl, _retried = false) => {
+    const token = getStoredToken();
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const fullUrl = downloadUrl.includes('download=')
+      ? downloadUrl
+      : `${downloadUrl}${downloadUrl.includes('?') ? '&' : '?'}download=1`;
+
+    let res;
+    try {
+      res = await fetch(fullUrl, { method: 'GET', headers });
+    } catch {
+      throw new Error('Cannot reach the server to load this file.');
+    }
+
+    if (res.status === 401 && !_retried) {
+      const newToken = await refreshAccessToken();
+      if (newToken) {
+        return api.fetchFileBlob(downloadUrl, true);
+      }
+    }
+
+    if (!res.ok) {
+      let msg =
+        res.status === 401
+          ? 'Your session has expired. Please sign in again.'
+          : res.status === 404
+          ? 'This file is no longer available or you do not have access to it.'
+          : 'Could not load the file. Please try again.';
+      try {
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = await res.json();
+          msg = data?.message || data?.detail || msg;
+        }
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(msg);
+    }
+
+    const ct = (res.headers.get('content-type') || '').split(';', 1)[0].trim();
+    const blob = await res.blob();
+    return blob.type || !ct ? blob : new Blob([blob], { type: ct });
+  },
+  downloadFile: async (downloadUrl, filename = 'download', _retried = false) => {
+    const blob = await api.fetchFileBlob(downloadUrl, _retried);
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename || 'download';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    }
+    return blob;
+  },
   deleteFile: (id) => request(`/files/${id}`, { method: 'DELETE' }),
 
   // Multimodal
@@ -472,13 +542,14 @@ export const api = {
       method: 'POST',
       body: { approved_deletions: approvedDeletions, run_verification: runVerification },
     }),
-  applyWorkspaceFileChange: (id, filePath, approvedDeletion = false, runVerification = true) =>
+  applyWorkspaceFileChange: (id, filePath, approvedDeletion = false, runVerification = true, expectedBaseHash = null) =>
     request(`/workspaces/${id}/changes/apply-file`, {
       method: 'POST',
       body: {
         path: filePath,
         approved_deletion: approvedDeletion,
         run_verification: runVerification,
+        ...(expectedBaseHash ? { expected_base_hash: expectedBaseHash } : {}),
       },
     }),
   rejectWorkspaceFileChange: (id, filePath) =>
@@ -491,9 +562,29 @@ export const api = {
   undoWorkspaceChanges: (id) =>
     request(`/workspaces/${id}/changes/undo`, { method: 'POST' }),
   getWorkspaceSummary: (id) => request(`/workspaces/${id}/summary`),
+  getWorkspaceGitStatus: (id) => request(`/workspaces/${id}/git-status`),
   getWorkspaceApiMap: (id) => request(`/workspaces/${id}/api-map`),
   getWorkspaceRelated: (id, filePath) =>
     request(`/workspaces/${id}/related?path=${encodeURIComponent(filePath)}`),
+  searchWorkspaceCode: (id, q, glob = '') =>
+    request(
+      `/workspaces/${id}/search?q=${encodeURIComponent(q)}${glob ? `&glob=${encodeURIComponent(glob)}` : ''}`
+    ),
+  uploadWorkspaceAdditionalFiles: (id, fileList, overwrite = false) => {
+    const form = new FormData();
+    const paths = [];
+    for (const f of fileList) {
+      form.append('files', f, f.name);
+      paths.push(f.webkitRelativePath || f.name);
+    }
+    form.append('paths', JSON.stringify(paths));
+    form.append('overwrite', String(Boolean(overwrite)));
+    return request(`/workspaces/${id}/files/upload`, { method: 'POST', body: form });
+  },
+  listWorkspaceAgentRuns: (id, limit = 20) =>
+    request(`/workspaces/${id}/agent/runs?limit=${encodeURIComponent(limit)}`),
+  clearWorkspaceChat: (id) =>
+    request(`/workspaces/${id}/chat/clear`, { method: 'POST' }),
   runWorkspaceAiAction: (id, payload) =>
     request(`/workspaces/${id}/ai-action`, { method: 'POST', body: payload }),
   getTerminalRuntimes: (id) => request(`/workspaces/${id}/terminal/runtimes`),
@@ -503,10 +594,27 @@ export const api = {
     request(`/workspaces/${id}/terminal/run`, { method: 'POST', body: payload }),
   cancelTerminalCommand: (id, executionId) =>
     request(`/workspaces/${id}/terminal/${executionId}/cancel`, { method: 'POST' }),
-  verifyWorkspace: (id, allowNetwork = false) =>
-    request(`/workspaces/${id}/verify`, {
-      method: 'POST',
-      body: { allow_network: allowNetwork },
-    }),
+  verifyWorkspace: (id, payloadOrAllowNetwork = false) => {
+    const body =
+      typeof payloadOrAllowNetwork === 'boolean'
+        ? { allow_network: payloadOrAllowNetwork }
+        : payloadOrAllowNetwork || {};
+    return request(`/workspaces/${id}/verify`, { method: 'POST', body });
+  },
+  analyzeWorkspaceUniversal: (id) => request(`/workspaces/${id}/universal/analyze`),
+  getUniversalRuntimes: (id) => request(`/workspaces/${id}/runtimes`),
+  pullRuntimeImage: (id, payload) =>
+    request(`/workspaces/${id}/runtimes/pull`, { method: 'POST', body: payload }),
+  listWorkspaceServices: (id) => request(`/workspaces/${id}/services`),
+  startWorkspaceService: (id, payload) =>
+    request(`/workspaces/${id}/services/start`, { method: 'POST', body: payload }),
+  stopWorkspaceService: (id, serviceId) =>
+    request(`/workspaces/${id}/services/${serviceId}/stop`, { method: 'POST' }),
+  restartWorkspaceService: (id, serviceId) =>
+    request(`/workspaces/${id}/services/${serviceId}/restart`, { method: 'POST' }),
+  getWorkspaceServiceLogs: (id, serviceId, tail = 150) =>
+    request(`/workspaces/${id}/services/${serviceId}/logs?tail=${encodeURIComponent(tail)}`),
+  checkWorkspaceServiceHealth: (id, serviceId) =>
+    request(`/workspaces/${id}/services/${serviceId}/health`),
   downloadWorkspaceUrl: (id) => buildFileUrl(`/api/v1/workspaces/${id}/download`),
 };

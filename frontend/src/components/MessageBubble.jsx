@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { api, buildFileUrl } from '../services/api';
 import { normalizeMarkdown } from '../utils/markdownNormalize';
+import GeneratedFileCard from './GeneratedFileCard';
 import {
   claimAudioPlayback,
   releaseAudioPlayback,
@@ -577,12 +578,15 @@ export default function MessageBubble({ message }) {
     );
   }
 
-  // Deduplicate image artifacts by file_id to prevent duplicate rendering
-  const seenImageIds = new Set();
+  // Deduplicate file & image artifacts by file_id to prevent duplicate rendering
+  const seenFileIds = new Set();
   const artifacts = (message.artifacts || []).filter((art) => {
-    if (art?.type === 'image' && art.file_id) {
-      if (seenImageIds.has(art.file_id)) return false;
-      seenImageIds.add(art.file_id);
+    if (
+      art?.file_id &&
+      (art.type === 'image' || art.type === 'generated_file' || art.type === 'project_bundle' || art.type === 'file')
+    ) {
+      if (seenFileIds.has(art.file_id)) return false;
+      seenFileIds.add(art.file_id);
     }
     return true;
   });
@@ -607,10 +611,14 @@ export default function MessageBubble({ message }) {
           </div>
         )}
 
-        {/* Artifacts: Generated Images, Project Bundles & Interactive HTML Previews */}
+        {/* Artifacts: Generated Files, Images, Project Bundles & Interactive HTML Previews */}
         {artifacts.length > 0 && (
           <div className="space-y-2.5">
             {artifacts.map((art, idx) => {
+              if (art.type === 'generated_file') {
+                return <GeneratedFileCard key={art.file_id || `genfile-${idx}`} artifact={art} />;
+              }
+
               if (art.type === 'image') {
                 return <ImageArtifactCard key={art.file_id || `img-${idx}`} art={art} />;
               }

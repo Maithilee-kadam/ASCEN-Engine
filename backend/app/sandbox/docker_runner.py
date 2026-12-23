@@ -11,30 +11,109 @@ from typing import Any, Optional
 from app.core.config import get_settings
 from app.core.exceptions import ValidationError
 from app.core.logging import logger
+from app.sandbox.runtime_registry import (
+    ALLOWED_CONTAINER_IMAGES,
+    RUNTIME_PROFILES,
+    get_runtime_spec,
+    is_allowlisted_image,
+)
 from app.security.api_keys import active_dynamic_secret_values
 
 # Conservative default resource & security limits for isolated container runs
 MAX_LOG_CHARS = 12000
-ALLOWED_CONTAINER_IMAGES = {
-    "python:3.12-slim",
-    "node:20-alpine",
-    "maven:3.9-eclipse-temurin-17",
-    "gradle:8-jdk17",
-    "golang:1.22-alpine",
-    "rust:1.80-slim",
-    "gcc:14",
-    "composer:2",
-}
+_SAFE_TMPFS_SIZES = {"64m", "128m", "256m"}
+_FORBIDDEN_ENV_KEY_RE = re.compile(r"(?i)(key|secret|token|pass|auth|credential|cookie|jwt)")
+_DOCKER_OP_SEMAPHORE: Optional[asyncio.Semaphore] = None
 
-# Controlled runtime profiles mapping user-facing runtime names to pinned images
-RUNTIME_PROFILES: dict[str, dict[str, Any]] = {
-    "python": {"label": "Python 3.12", "image": "python:3.12-slim", "shell": ["sh", "-c"]},
-    "node": {"label": "Node.js 20", "image": "node:20-alpine", "shell": ["sh", "-c"]},
-    "javascript": {"label": "JavaScript (Node 20)", "image": "node:20-alpine", "shell": ["sh", "-c"]},
-    "java": {"label": "Java 17 (Maven)", "image": "maven:3.9-eclipse-temurin-17", "shell": ["sh", "-c"]},
-    "go": {"label": "Go 1.22", "image": "golang:1.22-alpine", "shell": ["sh", "-c"]},
-    "rust": {"label": "Rust 1.80", "image": "rust:1.80-slim", "shell": ["sh", "-c"]},
-}
+
+def get_docker_semaphore() -> asyncio.Semaphore:
+    global _DOCKER_OP_SEMAPHORE
+    if _DOCKER_OP_SEMAPHORE is None:
+        limit = max(1, int(get_settings().SANDBOX_MAX_CONCURRENT_DOCKER_OPS))
+        _DOCKER_OP_SEMAPHORE = asyncio.Semaphore(limit)
+    return _DOCKER_OP_SEMAPHORE
+
+
+def minimal_docker_env() -> dict[str, str]:
+    """Minimal subprocess env for Docker CLI calls so host API keys/JWTs never leak."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    # Windows Docker Desktop context lookup only needs standard OS profile pointers if present
+    if os.name == "nt":
+        for k in ("SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
+            val = os.environ.get(k)
+            if val:
+                env[k] = val
+    return env
+
+
+def filter_safe_env(extra_env: Optional[dict[str, str]]) -> dict[str, str]:
+    """Shared allowlist-style filter for non-secret runtime cache/config env vars."""
+    clean: dict[str, str] = {}
+    for ek, ev in (extra_env or {}).items():
+        key_s = str(ek).strip()
+        val_s = str(ev).strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_s):
+            continue
+        if _FORBIDDEN_ENV_KEY_RE.search(key_s):
+            continue
+        if "\x00" in val_s or "\n" in val_s or len(val_s) > 256:
+            continue
+        clean[key_s] = val_s
+    return clean
+
+
+async def read_stream_bounded(stream: Optional[asyncio.StreamReader], max_bytes: int) -> bytes:
+    """Reads up to `max_bytes` from an async stream and drains any remainder safely."""
+    if stream is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        if total < max_bytes:
+            keep = max_bytes - total
+            chunks.append(chunk[:keep])
+            total += min(len(chunk), keep)
+    return b"".join(chunks)
+
+
+async def run_process_bounded(
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout_seconds: float,
+    max_bytes: Optional[int] = None,
+) -> tuple[bytes, bytes]:
+    """Reads stdout/stderr with hard byte caps and terminates/reaps on timeout."""
+    cap = max_bytes if max_bytes is not None else int(get_settings().SANDBOX_MAX_LOG_BYTES)
+    try:
+        if getattr(proc, "stdout", None) is None and getattr(proc, "stderr", None) is None and hasattr(proc, "communicate"):
+            out_raw, err_raw = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=max(1.0, float(timeout_seconds)),
+            )
+            return (out_raw or b"")[:cap], (err_raw or b"")[:cap]
+        out_b, err_b = await asyncio.wait_for(
+            asyncio.gather(
+                read_stream_bounded(proc.stdout, cap),
+                read_stream_bounded(proc.stderr, cap),
+            ),
+            timeout=max(1.0, float(timeout_seconds)),
+        )
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+        return out_b, err_b
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except Exception:
+                pass
+        raise
 
 _FORBIDDEN_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("docker_socket", re.compile(r"docker\.sock|/var/run/docker", re.IGNORECASE)),
@@ -46,12 +125,33 @@ _FORBIDDEN_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def resolve_docker_binary() -> Optional[str]:
+    """Resolves docker CLI binary from PATH or fixed Windows Docker Desktop install locations."""
+    found = shutil.which("docker")
+    if found:
+        return found
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            os.path.join(local_app, "Programs", "DockerDesktop", "resources", "bin", "docker.exe") if local_app else "",
+            r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
+        ]
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+    return None
+
+
 def resolve_runtime_profile(runtime: str | None) -> tuple[str, dict[str, Any]]:
-    key = (runtime or "python").strip().lower()
-    if key not in RUNTIME_PROFILES:
-        allowed = ", ".join(sorted(RUNTIME_PROFILES.keys()))
-        raise ValidationError(f"Unsupported runtime '{key}'. Allowed: {allowed}")
-    return key, RUNTIME_PROFILES[key]
+    try:
+        spec = get_runtime_spec(runtime)
+    except ValueError as exc:
+        raise ValidationError(str(exc))
+    if not spec.image or spec.id not in RUNTIME_PROFILES:
+        raise ValidationError(
+            f"Runtime '{spec.id}' has no pinned runnable container image ({spec.notes or spec.support_status})."
+        )
+    return spec.id, RUNTIME_PROFILES[spec.id]
 
 
 def validate_sandbox_command(command: str) -> str:
@@ -81,6 +181,8 @@ class SandboxConfig:
     read_only_root: bool = True
     workdir: str = "/workspace"
     writable_mount: bool = False
+    extra_env: dict[str, str] = field(default_factory=dict)
+    tmpfs_size: str = "64m"
 
 
 @dataclass
@@ -142,9 +244,19 @@ class DockerSandboxRunner:
         self._active_owners: dict[str, str] = {}
         self._cancelled_ids: set[str] = set()
 
+    def _configured_limits(self) -> dict[str, Any]:
+        cfg = get_settings()
+        return {
+            "cpu": str(cfg.SANDBOX_CPU_LIMIT),
+            "memory": str(cfg.SANDBOX_MEMORY_LIMIT),
+            "pids": int(cfg.SANDBOX_PIDS_LIMIT),
+            "timeout_seconds": int(cfg.SANDBOX_DEFAULT_TIMEOUT_SECONDS),
+        }
+
     def detect_availability(self) -> dict[str, Any]:
         """Checks whether Docker CLI and daemon are available without modifying host state."""
-        docker_bin = shutil.which("docker")
+        docker_bin = resolve_docker_binary()
+        limits = self._configured_limits()
         if not docker_bin:
             return {
                 "available": False,
@@ -152,12 +264,7 @@ class DockerSandboxRunner:
                 "reason": "Docker CLI is not installed on this host.",
                 "safe_alternative": "Non-executing static verification (AST syntax, config JSON/XML parsing, import & API alignment, security scan).",
                 "network_default": "disabled",
-                "limits": {
-                    "cpu": "1.0",
-                    "memory": "512m",
-                    "pids": 64,
-                    "timeout_seconds": 90,
-                },
+                "limits": limits,
             }
         try:
             proc = subprocess.run(
@@ -166,6 +273,7 @@ class DockerSandboxRunner:
                 text=True,
                 timeout=8,
                 check=False,
+                env=minimal_docker_env(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return {
@@ -173,12 +281,7 @@ class DockerSandboxRunner:
                     "mode": "docker_isolated",
                     "server_version": proc.stdout.strip(),
                     "network_default": "disabled",
-                    "limits": {
-                        "cpu": "1.0",
-                        "memory": "512m",
-                        "pids": 64,
-                        "timeout_seconds": 90,
-                    },
+                    "limits": limits,
                 }
             return {
                 "available": False,
@@ -186,6 +289,7 @@ class DockerSandboxRunner:
                 "reason": "Docker CLI is present, but the Docker daemon is not running or inaccessible.",
                 "safe_alternative": "Non-executing static verification (AST syntax, config JSON/XML parsing, import & API alignment, security scan).",
                 "network_default": "disabled",
+                "limits": limits,
             }
         except Exception:
             return {
@@ -194,7 +298,91 @@ class DockerSandboxRunner:
                 "reason": "Could not query Docker daemon status.",
                 "safe_alternative": "Non-executing static verification only.",
                 "network_default": "disabled",
+                "limits": limits,
             }
+
+    async def detect_availability_async(self) -> dict[str, Any]:
+        """Non-blocking Docker daemon probe with bounded concurrency."""
+        async with get_docker_semaphore():
+            return await asyncio.to_thread(self.detect_availability)
+
+    def list_local_images(self) -> Optional[set[str]]:
+        """Lists locally present Docker repository:tag image names (read-only; never pulls)."""
+        docker_bin = resolve_docker_binary()
+        if not docker_bin:
+            return None
+        try:
+            proc = subprocess.run(
+                [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+                env=minimal_docker_env(),
+            )
+            if proc.returncode != 0:
+                return None
+            return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip() and "<none>" not in ln}
+        except Exception:
+            return None
+
+    async def list_local_images_async(self) -> Optional[set[str]]:
+        """Non-blocking local image listing with bounded concurrency."""
+        async with get_docker_semaphore():
+            return await asyncio.to_thread(self.list_local_images)
+
+    async def pull_allowlisted_image(self, image: str, timeout_seconds: int = 300) -> dict[str, Any]:
+        """Pulls a strictly allowlisted runtime image. Rejects arbitrary/untrusted image names."""
+        clean_img = (image or "").strip()
+        if not is_allowlisted_image(clean_img):
+            raise ValidationError(f"Image '{clean_img}' is not in the approved ASCEN Engine runtime registry.")
+        avail = await self.detect_availability_async()
+        if not avail.get("available"):
+            return {
+                "status": "sandbox_unavailable",
+                "image": clean_img,
+                "error_message": avail.get("reason", "Docker unavailable."),
+            }
+        docker_bin = resolve_docker_binary() or "docker"
+        async with get_docker_semaphore():
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    docker_bin, "pull", clean_img,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=minimal_docker_env(),
+                )
+                stdout_b, stderr_b = await run_process_bounded(
+                    proc,
+                    timeout_seconds=max(30, int(timeout_seconds)),
+                )
+                return {
+                    "status": "pulled" if proc.returncode == 0 else "failed",
+                    "image": clean_img,
+                    "exit_code": proc.returncode,
+                    "stdout": redact_secrets(stdout_b.decode("utf-8", errors="replace")),
+                    "stderr": redact_secrets(stderr_b.decode("utf-8", errors="replace")),
+                }
+            except asyncio.TimeoutError:
+                return {
+                    "status": "timeout",
+                    "image": clean_img,
+                    "error_message": f"Image pull exceeded {timeout_seconds}s timeout.",
+                }
+            except OSError as exc:
+                logger.warning(f"Image pull OS error [{clean_img}]: {type(exc).__name__}")
+                return {
+                    "status": "error",
+                    "image": clean_img,
+                    "error_message": "Could not execute Docker CLI to pull image.",
+                }
+            except Exception as exc:
+                logger.warning(f"Image pull error [{clean_img}]: {type(exc).__name__}")
+                return {
+                    "status": "error",
+                    "image": clean_img,
+                    "error_message": "Image pull failed unexpectedly.",
+                }
 
     def validate_workspace_path(self, user_id: str, workspace_dir: Path) -> Path:
         """Ensures the mount path is strictly inside the authenticated user's storage root."""
@@ -225,9 +413,11 @@ class DockerSandboxRunner:
         if not config.command:
             raise ValidationError("Sandbox execution command cannot be empty.")
 
+        docker_bin = resolve_docker_binary() or "docker"
+        tmpfs_sz = config.tmpfs_size if config.tmpfs_size in _SAFE_TMPFS_SIZES else "64m"
         mount_mode = "rw" if config.writable_mount else "ro"
         args = [
-            "docker", "run",
+            docker_bin, "run",
             "--rm",
             "--name", container_name,
             "--cpus", str(config.cpu_limit),
@@ -238,13 +428,16 @@ class DockerSandboxRunner:
             "--security-opt", "no-new-privileges",
             "--user", "65534:65534",
             "--ipc", "none",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+            "--tmpfs", f"/tmp:rw,noexec,nosuid,size={tmpfs_sz}",
             "--network", "bridge" if config.allow_network else "none",
             "-e", "HOME=/tmp",
             "-e", "PYTHONDONTWRITEBYTECODE=1",
             "-v", f"{workspace_dir.resolve()}:{config.workdir}:{mount_mode}",
             "-w", config.workdir,
         ]
+        # Safe non-secret runtime cache/config env vars (shared allowlist filter)
+        for key_s, val_s in filter_safe_env(config.extra_env).items():
+            args.extend(["-e", f"{key_s}={val_s}"])
         if config.read_only_root:
             args.append("--read-only")
         # Defensive check: never expose Docker socket inside execution containers
@@ -298,17 +491,16 @@ class DockerSandboxRunner:
         start = time.perf_counter()
         proc: Optional[asyncio.subprocess.Process] = None
         try:
-            # Launch with a clean minimal environment (never pass host API keys/JWTs!)
-            minimal_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            # Launch with minimal Docker CLI env + bounded output capture
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=minimal_env,
+                env=minimal_docker_env(),
             )
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=max(int(config.timeout_seconds), 5),
+            stdout_b, stderr_b = await run_process_bounded(
+                proc,
+                timeout_seconds=max(int(config.timeout_seconds), 5),
             )
             duration_ms = int((time.perf_counter() - start) * 1000)
             stdout = redact_secrets((stdout_b or b"").decode("utf-8", errors="replace"))
@@ -385,19 +577,26 @@ class DockerSandboxRunner:
         await self._force_remove_container(container_name)
         return True
 
-    async def _force_remove_container(self, container_name: str) -> None:
-        docker_bin = shutil.which("docker")
+    async def _force_remove_container(self, container_name: str) -> bool:
+        docker_bin = resolve_docker_binary()
         if not docker_bin:
-            return
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                docker_bin, "rm", "-f", container_name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except Exception:
-            pass
+            return False
+        for attempt in range(2):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    docker_bin, "rm", "-f", container_name,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=minimal_docker_env(),
+                )
+                rc = await asyncio.wait_for(proc.wait(), timeout=10)
+                if rc == 0:
+                    return True
+            except Exception:
+                if attempt == 1:
+                    return False
+                await asyncio.sleep(0.2)
+        return False
 
 
 docker_runner = DockerSandboxRunner()

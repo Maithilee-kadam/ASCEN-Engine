@@ -65,6 +65,8 @@ def _compact_tool_summary(tool_name: str, args: dict[str, Any], result: dict[str
         return f"Staged delete proposal {result.get('path', '')}"
     if tool_name == "verify_staged":
         return f"Static verification: {result.get('overall_status', 'COMPLETED')}"
+    if tool_name == "run_command":
+        return f"Approval required (not executed): {str(args.get('command', ''))[:60]}"
     return f"Executed {tool_name}"
 
 
@@ -354,6 +356,26 @@ class CodingAgentLoop:
             bootstrap_lines.append(f"ACTIVE FILE: {active_file}")
         if attached_paths:
             bootstrap_lines.append(f"PINNED FILES: {', '.join(attached_paths[:10])}")
+        # Preserve multi-turn workspace conversation context across follow-up requests
+        raw_hist = list(ws.conversation_history_json or [])
+        prior_hist = raw_hist[:-1] if (raw_hist and raw_hist[-1].get("role") == "user" and raw_hist[-1].get("content", "").strip() == instruction.strip()) else raw_hist
+        recent_turns = [
+            m for m in prior_hist[-6:]
+            if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
+        ]
+        if recent_turns:
+            turn_lines = []
+            for m in recent_turns:
+                role_lbl = "USER" if m["role"] == "user" else "ASSISTANT"
+                snippet = str(m["content"]).strip()[:450]
+                ch = m.get("changed_files") or []
+                ch_note = f" [files: {', '.join(ch[:6])}]" if ch else ""
+                turn_lines.append(f"{role_lbl}{ch_note}: {snippet}")
+            bootstrap_lines.append("RECENT CONVERSATION CONTEXT:\n" + "\n".join(turn_lines))
+        if overlay.edits and (existing_task is None or not (existing_task.checkpoint_json or {}).get("turns_used")):
+            bootstrap_lines.append(
+                f"ALREADY STAGED (pending review, not yet applied): {', '.join(m['path'] for m in overlay.manifest())}"
+            )
         if existing_task is not None and (existing_task.checkpoint_json or {}).get("turns_used"):
             recent_trace = "\n".join(f"- {t.get('summary', '')}" for t in tool_trace[-12:]) or "None"
             bootstrap_lines.append(
@@ -398,7 +420,7 @@ class CodingAgentLoop:
                             conversation_id=ws.conversation_id,
                             task_id=task.id,
                             temperature=0.2,
-                            max_tokens=2048,
+                            max_tokens=4096,
                             preferred_provider=preferred_provider,
                             preferred_model_id=preferred_model_id,
                         )
@@ -627,14 +649,25 @@ class CodingAgentLoop:
                 },
                 event_message="Iterative coding agent completed.",
             )
+            first_changed = sorted(overlay.edits.keys())[0] if overlay.edits else None
             if staged_payload is not None:
                 await self._emit(
                     user_id, ws.id, task.id, "agent_staged",
-                    {"change_id": staged_payload["change_id"], "edit_count": len(overlay.edits), "verification_status": ver_status},
+                    {
+                        "change_id": staged_payload["change_id"],
+                        "edit_count": len(overlay.edits),
+                        "first_changed_path": first_changed,
+                        "verification_status": ver_status,
+                    },
                 )
             await self._emit(
                 user_id, ws.id, task.id, "agent_completed",
-                {"summary": hist_note, "staged_count": len(overlay.edits), "verification_status": ver_status},
+                {
+                    "summary": hist_note,
+                    "staged_count": len(overlay.edits),
+                    "first_changed_path": first_changed,
+                    "verification_status": ver_status,
+                },
             )
             return {
                 "status": "staged" if overlay.edits else "completed",

@@ -34,8 +34,16 @@ def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def compute_command_hash(workspace_id: str, runtime: str, command: str, allow_network: bool) -> str:
-    payload = f"{workspace_id}|{runtime}|{command.strip()}|{int(bool(allow_network))}"
+def compute_command_hash(
+    workspace_id: str,
+    runtime: str,
+    command: str,
+    allow_network: bool,
+    *,
+    user_id: str = "",
+    image: str = "",
+) -> str:
+    payload = f"{user_id}|{workspace_id}|{runtime}|{image}|{command.strip()}|{int(bool(allow_network))}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
@@ -152,7 +160,9 @@ class TerminalExecutionService:
                 int(cfg.SANDBOX_MAX_TIMEOUT_SECONDS),
             ),
         )
-        expected_hash = compute_command_hash(ws.id, rt_key, clean_cmd, allow_network)
+        expected_hash = compute_command_hash(
+            ws.id, rt_key, clean_cmd, allow_network, user_id=user_id, image=profile["image"]
+        )
 
         # Step 1: Always require explicit approval backed by a persisted pending record.
         if not approved:
@@ -206,7 +216,12 @@ class TerminalExecutionService:
             raise ValidationError("Approval request has expired. Please submit the command again.")
 
         stored_hash = compute_command_hash(
-            row.workspace_id, row.runtime, row.command, bool(row.network_enabled)
+            row.workspace_id,
+            row.runtime,
+            row.command,
+            bool(row.network_enabled),
+            user_id=row.user_id,
+            image=row.image,
         )
         if (
             not hmac.compare_digest(str(command_hash).strip(), stored_hash)
@@ -253,6 +268,8 @@ class TerminalExecutionService:
             read_only_root=True,
             workdir="/workspace",
             writable_mount=True,
+            extra_env=dict(profile.get("cache_env") or {}),
+            tmpfs_size=str(profile.get("tmpfs_size") or "64m"),
         )
 
         res = await self.runner.execute_in_sandbox(

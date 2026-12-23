@@ -25,6 +25,16 @@ from app.router.model_metadata import (
 )
 from app.router.omni_router import OmniRouter, RouteAttemptEvent, omni_router
 from app.security.file_validation import resolve_user_storage_path
+from app.services.file_generation_service import (
+    FileGenerationService,
+    file_generation_service,
+)
+from app.services.file_intent import (
+    build_file_generation_system_prompt,
+    detect_file_generation_request,
+    extract_inline_pdf_source,
+    parse_file_generation_response,
+)
 from app.services.image_service import ImageService, image_service
 from app.services.rendering_service import rendering_service
 from app.services.workspace_service import workspace_service
@@ -144,9 +154,11 @@ class AscenAgent:
         self,
         router: Optional[OmniRouter] = None,
         images: Optional[ImageService] = None,
+        file_gen: Optional[FileGenerationService] = None,
     ) -> None:
         self.router = router or omni_router
         self.images = images or image_service
+        self.file_gen = file_gen or file_generation_service
 
     async def handle_user_request(
         self,
@@ -303,6 +315,19 @@ class AscenAgent:
                 status="completed",
                 model_status=conv_model_status,
             )
+
+        # Natural-language downloadable file generation (PDF, DOCX, XLSX, PPTX, CSV, TXT, MD, JSON, code, ZIP)
+        if not attached_ws and mode != "image" and not image_files:
+            file_intent = detect_file_generation_request(prompt, explicit_mode=mode)
+            if file_intent is not None:
+                return await self._handle_file_generation(
+                    db=db,
+                    user_id=user_id,
+                    conversation=conversation,
+                    prompt=prompt,
+                    doc_files=doc_files,
+                    file_intent=file_intent,
+                )
 
         # Route complete multi-file application requests through the autonomous project-generation DAG
         if not attached_ws and mode != "image" and not image_files and is_full_project_goal(prompt):
@@ -697,6 +722,293 @@ class AscenAgent:
                 content="",
                 parent_task_id=parent_task.id,
                 plan_summary=plan_summary,
+                status="failed",
+                error_message=exc.message,
+                model_status=conv_model_status,
+            )
+
+    async def _handle_file_generation(
+        self,
+        db: Session,
+        *,
+        user_id: str,
+        conversation: Conversation,
+        prompt: str,
+        doc_files: list[FileRecord],
+        file_intent: Any,
+    ) -> AgentExecutionResult:
+        """Handles natural-language requests to generate real downloadable files."""
+        from app.core.exceptions import NotFoundError
+
+        fmt_label = ", ".join(f.lstrip(".").upper() for f in (file_intent.formats or [".file"]))
+        parent_task = task_manager.create_task(
+            db,
+            user_id=user_id,
+            title=f"Generate {fmt_label} file",
+            description=prompt[:500],
+            task_type="file_generation",
+            priority=1,
+            project_id=conversation.project_id,
+            conversation_id=conversation.id,
+            context_json={
+                "formats": file_intent.formats,
+                "is_conversation_zip": file_intent.is_conversation_zip,
+                "is_project_zip": file_intent.is_project_zip,
+            },
+        )
+        await task_manager.update_status(
+            db,
+            parent_task,
+            "running",
+            progress=15,
+            event_message=f"Preparing {fmt_label} file generation.",
+        )
+
+        # Shortcut: package existing generated files from this conversation into a ZIP (no LLM call needed)
+        if file_intent.is_conversation_zip:
+            zip_name = (
+                file_intent.requested_filenames[0]
+                if file_intent.requested_filenames
+                else "conversation_files.zip"
+            )
+            try:
+                zip_rec, zip_art = self.file_gen.create_conversation_zip(
+                    db,
+                    user_id=user_id,
+                    conversation_id=conversation.id,
+                    filename=zip_name,
+                    project_id=conversation.project_id,
+                )
+            except NotFoundError:
+                msg = (
+                    "No generated files were found in this conversation yet. "
+                    "Ask me to create a file first (for example, a PDF, Word document, Excel sheet, or PowerPoint), "
+                    "and then I can package everything into a ZIP archive."
+                )
+                await task_manager.update_status(
+                    db,
+                    parent_task,
+                    "completed",
+                    progress=100,
+                    result_text=msg,
+                    event_message="No conversation files available to archive.",
+                )
+                return AgentExecutionResult(
+                    content=msg,
+                    artifacts=[],
+                    parent_task_id=parent_task.id,
+                    plan_summary=[{"task_id": parent_task.id, "title": "Package conversation files", "type": "file_generation", "depends_on": []}],
+                    status="completed",
+                )
+            except AscenException as exc:
+                await task_manager.update_status(
+                    db,
+                    parent_task,
+                    "failed",
+                    error_message=exc.message,
+                    event_message=exc.message,
+                )
+                return AgentExecutionResult(
+                    content="",
+                    parent_task_id=parent_task.id,
+                    status="failed",
+                    error_message=exc.message,
+                )
+
+            included_count = (zip_art.get("metadata") or {}).get("file_count", 0)
+            msg = (
+                f"I packaged **{included_count}** file(s) from this conversation into "
+                f"**{zip_rec.original_name}**. You can download the archive below."
+            )
+            await task_manager.update_status(
+                db,
+                parent_task,
+                "completed",
+                progress=100,
+                result_text=msg,
+                result_data={"file_ids": [zip_rec.id], "artifact_count": 1},
+                event_message=f"Created ZIP archive {zip_rec.original_name}.",
+            )
+            conv_model_status = await compute_conversation_token_status(db, user_id, conversation.id)
+            return AgentExecutionResult(
+                content=msg,
+                artifacts=[zip_art],
+                parent_task_id=parent_task.id,
+                plan_summary=[{"task_id": parent_task.id, "title": f"Create {zip_rec.original_name}", "type": "file_generation", "depends_on": []}],
+                status="completed",
+                model_status=conv_model_status,
+            )
+
+        # Standard AI-assisted file generation flow
+        failover_history: list[dict[str, Any]] = []
+
+        async def _on_attempt(event: RouteAttemptEvent) -> None:
+            if event.status in ("failed", "success", "skipped"):
+                failover_history.append(
+                    {
+                        "provider": event.provider,
+                        "model_id": event.model_id,
+                        "attempt": event.attempt,
+                        "status": event.status,
+                        "detail": event.detail,
+                        "latency_ms": event.latency_ms,
+                    }
+                )
+            task_manager.add_history(
+                db,
+                task_id=parent_task.id,
+                event_type=f"route_{event.status}",
+                status=parent_task.status,
+                message=event.detail,
+                provider_internal=event.provider,
+                model_internal=event.model_id,
+                attempt=event.attempt,
+                latency_ms=event.latency_ms,
+            )
+
+        try:
+            history_messages = self._build_context_messages(
+                db,
+                conversation,
+                prompt,
+                doc_files,
+            )
+            file_sys_prompt = build_file_generation_system_prompt(file_intent)
+            if history_messages and history_messages[0].role == "system":
+                history_messages[0] = ChatMessage(role="system", content=file_sys_prompt)
+            else:
+                history_messages.insert(0, ChatMessage(role="system", content=file_sys_prompt))
+
+            heavy_format = any(f in file_intent.formats for f in (".xlsx", ".pptx", ".zip")) or len(file_intent.formats) > 1
+            capability = "code" if (file_intent.is_project_zip or any(f in file_intent.formats for f in (".py", ".js", ".html", ".css", ".json"))) else "reasoning"
+            max_tokens = 6500 if heavy_format else 4096
+
+            response = None
+            used_local_pdf_fallback = False
+            inline_pdf_spec = extract_inline_pdf_source(prompt, file_intent)
+            try:
+                response = await self.router.route_chat(
+                    db=db,
+                    messages=history_messages,
+                    capability=capability,
+                    user_id=user_id,
+                    conversation_id=conversation.id,
+                    task_id=parent_task.id,
+                    max_tokens=max_tokens,
+                    on_attempt=_on_attempt,
+                )
+            except (ConfigurationError, QuotaExhaustedError, AllProvidersFailedError):
+                if inline_pdf_spec is None:
+                    raise
+                used_local_pdf_fallback = True
+
+            await task_manager.update_status(
+                db,
+                parent_task,
+                "running",
+                progress=70,
+                event_message="Generating and validating downloadable file(s).",
+            )
+
+            if used_local_pdf_fallback and inline_pdf_spec is not None:
+                specs = [inline_pdf_spec]
+                summary_text = (
+                    f"I formatted your provided content directly into **{inline_pdf_spec.filename}** "
+                    "and attached it below for preview and download."
+                )
+            else:
+                summary_text, specs = parse_file_generation_response(
+                    response.content if response else "", file_intent, prompt
+                )
+                if not specs and inline_pdf_spec is not None:
+                    specs = [inline_pdf_spec]
+                    summary_text = (
+                        f"I formatted your provided content into **{inline_pdf_spec.filename}** "
+                        "and attached it below for preview and download."
+                    )
+            if not specs:
+                raise AscenException(
+                    "Could not prepare structured content for the requested file(s). Please provide more detail and try again.",
+                    status_code=422,
+                    error_code="file_generation_empty",
+                )
+
+            records, artifacts = self.file_gen.create_files(
+                db,
+                user_id=user_id,
+                specs=specs,
+                conversation_id=conversation.id,
+                project_id=conversation.project_id,
+            )
+
+            if response is not None:
+                ctx_limit = await fetch_verified_context_limit(
+                    response.provider, response.model_id, user_id=user_id
+                )
+                has_both = response.tokens_in is not None and response.tokens_out is not None
+                has_any = has_both or response.total_tokens is not None
+                turn_status = compute_token_status(
+                    provider=response.provider,
+                    model_id=response.model_id,
+                    input_tokens=response.tokens_in,
+                    output_tokens=response.tokens_out,
+                    total_tokens=response.total_tokens,
+                    context_limit=ctx_limit,
+                    latency_ms=response.latency_ms,
+                    status="active",
+                    failover_history=failover_history,
+                    usage_source="provider_reported" if has_both else ("partial" if has_any else "unavailable"),
+                )
+                cp = dict(parent_task.checkpoint_json or {})
+                cp["model_status"] = turn_status
+                cp["file_ids"] = [r.id for r in records]
+                parent_task.checkpoint_json = cp
+                db.commit()
+            else:
+                cp = dict(parent_task.checkpoint_json or {})
+                cp["file_ids"] = [r.id for r in records]
+                cp["local_pdf_fallback"] = True
+                parent_task.checkpoint_json = cp
+                db.commit()
+
+            conv_model_status = await compute_conversation_token_status(db, user_id, conversation.id)
+            await task_manager.update_status(
+                db,
+                parent_task,
+                "completed",
+                progress=100,
+                result_text=summary_text,
+                result_data={"file_ids": [r.id for r in records], "artifact_count": len(artifacts)},
+                event_message=f"Generated {len(records)} file(s) successfully.",
+            )
+            return AgentExecutionResult(
+                content=summary_text,
+                artifacts=artifacts,
+                parent_task_id=parent_task.id,
+                plan_summary=[
+                    {
+                        "task_id": parent_task.id,
+                        "title": f"Generate {', '.join(r.original_name for r in records)}",
+                        "type": "file_generation",
+                        "depends_on": [],
+                    }
+                ],
+                status="completed",
+                model_status=conv_model_status,
+            )
+
+        except AscenException as exc:
+            await task_manager.update_status(
+                db,
+                parent_task,
+                "failed",
+                error_message=exc.message,
+                event_message=exc.message,
+            )
+            conv_model_status = await compute_conversation_token_status(db, user_id, conversation.id)
+            return AgentExecutionResult(
+                content="",
+                parent_task_id=parent_task.id,
                 status="failed",
                 error_message=exc.message,
                 model_status=conv_model_status,

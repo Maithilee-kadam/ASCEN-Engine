@@ -105,8 +105,89 @@ def _ensure_code_workspace_columns() -> None:
         pass
 
 
+def _ensure_file_record_columns() -> None:
+    """Safely adds additive columns to existing files tables without losing data."""
+    try:
+        inspector = inspect(engine)
+        if not inspector.has_table("files"):
+            return
+        existing_cols = {c["name"] for c in inspector.get_columns("files")}
+        with engine.begin() as conn:
+            if "conversation_id" not in existing_cols:
+                conn.execute(text("ALTER TABLE files ADD COLUMN conversation_id VARCHAR(36)"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_files_conversation_id "
+                        "ON files (conversation_id)"
+                    )
+                )
+            if "message_id" not in existing_cols:
+                conn.execute(text("ALTER TABLE files ADD COLUMN message_id VARCHAR(36)"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_files_message_id "
+                        "ON files (message_id)"
+                    )
+                )
+            if "status" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE files ADD COLUMN status VARCHAR(24) NOT NULL DEFAULT 'ready'")
+                )
+            if "metadata_json" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE files ADD COLUMN metadata_json JSON NOT NULL DEFAULT '{}'")
+                )
+    except Exception:
+        pass
+
+
+def _ensure_universal_engine_columns() -> None:
+    """Safely adds additive lifecycle/network/approval columns and indexes to existing DBs."""
+    try:
+        inspector = inspect(engine)
+        if not inspector.has_table("workspace_service_instances"):
+            return
+        existing_cols = {c["name"] for c in inspector.get_columns("workspace_service_instances")}
+        with engine.begin() as conn:
+            additions = [
+                ("allow_inter_service_network", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("allow_outbound_network", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("allow_loopback_preview", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("config_json", "JSON NOT NULL DEFAULT '{}'"),
+                ("cleanup_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("approved_at", "DATETIME"),
+            ]
+            for col_name, col_ddl in additions:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE workspace_service_instances ADD COLUMN {col_name} {col_ddl}"))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_wsi_user_ws_status "
+                    "ON workspace_service_instances (user_id, workspace_id, status)"
+                )
+            )
+            if inspector.has_table("runtime_pull_approvals"):
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_rpa_user_ws_status "
+                        "ON runtime_pull_approvals (user_id, workspace_id, status)"
+                    )
+                )
+            if inspector.has_table("verification_network_approvals"):
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_vna_user_ws_status "
+                        "ON verification_network_approvals (user_id, workspace_id, status)"
+                    )
+                )
+    except Exception:
+        pass
+
+
 def init_db() -> None:
     from app.database import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
     _ensure_usage_record_columns()
     _ensure_code_workspace_columns()
+    _ensure_file_record_columns()
+    _ensure_universal_engine_columns()

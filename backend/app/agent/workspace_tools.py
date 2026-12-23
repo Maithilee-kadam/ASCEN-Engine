@@ -164,6 +164,11 @@ WORKSPACE_TOOL_DEFINITIONS: list[ToolDefinition] = [
         parameters={"type": "object", "properties": {}},
     ),
     ToolDefinition(
+        name="analyze_project_universal",
+        description="Run universal multi-stack analysis (languages, frameworks, runtime versions, entry points, monorepo services, env var keys, lockfiles, discovered build/test/start commands, diagnostics, and local Docker image availability).",
+        parameters={"type": "object", "properties": {}},
+    ),
+    ToolDefinition(
         name="propose_edit",
         description="Stage creating or updating a complete workspace file in the review overlay. Does NOT modify original disk files.",
         parameters={
@@ -350,6 +355,11 @@ class WorkspaceToolExecutor:
                 res = self.ws_service.get_project_api_map(self.ws)
                 return _truncate_json_payload({"ok": True, **res}, self.max_output_chars)
 
+            if name == "analyze_project_universal":
+                from app.services.universal_analyzer import analyze_project_universal
+                res = analyze_project_universal(self.overlay.current_files(), project_name=self.ws.name)
+                return _truncate_json_payload({"ok": True, **res}, self.max_output_chars)
+
             if name == "propose_edit":
                 content = str(args.get("content") if args.get("content") is not None else "")
                 clean_rel = self._validate_safe_path(str(args.get("path") or ""), len(content.encode("utf-8")))
@@ -363,6 +373,7 @@ class WorkspaceToolExecutor:
                     "language": detect_language(clean_rel),
                     "original_content": original,
                     "updated_content": content,
+                    "base_hash": hashlib.sha256(original.encode("utf-8")).hexdigest()[:32] if original is not None else None,
                     "diff": diff,
                     "summary": summary,
                 }
@@ -395,6 +406,7 @@ class WorkspaceToolExecutor:
                     "language": detect_language(clean_rel),
                     "original_content": original,
                     "updated_content": updated,
+                    "base_hash": hashlib.sha256(original.encode("utf-8")).hexdigest()[:32] if original is not None else None,
                     "diff": make_unified_diff(clean_rel, original, updated),
                     "summary": summary,
                 }
@@ -414,6 +426,7 @@ class WorkspaceToolExecutor:
                     "language": detect_language(clean_rel),
                     "original_content": original,
                     "updated_content": None,
+                    "base_hash": hashlib.sha256(original.encode("utf-8")).hexdigest()[:32],
                     "diff": make_unified_diff(clean_rel, original, None),
                     "summary": summary,
                 }
@@ -454,7 +467,9 @@ class WorkspaceToolExecutor:
                 clean_cmd = validate_sandbox_command(str(args.get("command") or ""))
                 rt_key, profile = resolve_runtime_profile(str(args.get("runtime") or "python"))
                 avail = self.verifier.runner.detect_availability()
-                cmd_hash = compute_command_hash(self.ws.id, rt_key, clean_cmd, False)
+                cmd_hash = compute_command_hash(
+                    self.ws.id, rt_key, clean_cmd, False, user_id=self.user_id, image=profile["image"]
+                )
                 return {
                     "ok": True,
                     "executed": False,

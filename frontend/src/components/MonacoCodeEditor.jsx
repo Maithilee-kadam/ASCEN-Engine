@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { Loader2, WrapText, Map, AlignLeft, Minus, Plus } from 'lucide-react';
+import { Loader2, WrapText, Map, AlignLeft, Minus, Plus, Columns2, Rows2 } from 'lucide-react';
 
 const LazyEditor = lazy(() =>
   import('@monaco-editor/react').then((mod) => ({ default: mod.Editor || mod.default }))
@@ -61,12 +61,15 @@ export default function MonacoCodeEditor({
   modified = '',
   language = 'plaintext',
   readOnly = false,
+  revealLine = null, // { line: number, nonce: number }
+  sideBySide: sideBySideProp,
   onChange,
   onSave,
 }) {
   const [wordWrap, setWordWrap] = useState('on');
   const [minimap, setMinimap] = useState(false);
   const [fontSize, setFontSize] = useState(13);
+  const [sideBySide, setSideBySide] = useState(sideBySideProp ?? true);
   const [editorRef, setEditorRef] = useState(null);
   const [isDark, setIsDark] = useState(
     () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
@@ -92,6 +95,18 @@ export default function MonacoCodeEditor({
     },
     [onSave]
   );
+
+  useEffect(() => {
+    if (!editorRef || !revealLine?.line || mode !== 'code') return;
+    const lineNum = Math.max(1, Number(revealLine.line) || 1);
+    try {
+      editorRef.revealLineInCenter?.(lineNum);
+      editorRef.setPosition?.({ lineNumber: lineNum, column: 1 });
+      editorRef.focus?.();
+    } catch {
+      // ignore if editor is disposed
+    }
+  }, [editorRef, revealLine, mode]);
 
   const handleFormat = useCallback(() => {
     editorRef?.getAction?.('editor.action.formatDocument')?.run?.();
@@ -119,6 +134,17 @@ export default function MonacoCodeEditor({
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
       <div className="flex items-center justify-end gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 px-2.5 py-1 text-[10px] text-slate-500 dark:text-slate-400">
+        {mode === 'diff' && (
+          <button
+            type="button"
+            onClick={() => setSideBySide((s) => !s)}
+            title={sideBySide ? 'Switch to inline diff' : 'Switch to side-by-side diff'}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+          >
+            {sideBySide ? <Rows2 className="h-3 w-3" /> : <Columns2 className="h-3 w-3" />}
+            {sideBySide ? 'Inline' : 'Split'}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setWordWrap((w) => (w === 'on' ? 'off' : 'on'))}
@@ -189,7 +215,7 @@ export default function MonacoCodeEditor({
                 theme={theme}
                 options={{
                   readOnly: true,
-                  renderSideBySide: true,
+                  renderSideBySide: sideBySide,
                   minimap: { enabled: minimap },
                   wordWrap,
                   fontSize,
