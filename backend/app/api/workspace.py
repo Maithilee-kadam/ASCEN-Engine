@@ -1,12 +1,19 @@
+import asyncio
 import json
 from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
+from app.agent.coding_loop import coding_agent_loop
 from app.agent.workspace_editor import workspace_editor
-from app.core.exceptions import AuthenticationError, NotFoundError, ValidationError
-from app.database.models import CodeWorkspace, Conversation, Project, User
-from app.database.session import get_db
+from app.core.config import get_settings
+from app.core.exceptions import AscenException, AuthenticationError, NotFoundError, ValidationError
+from app.core.logging import logger
+from app.database.models import CodeWorkspace, Conversation, Project, Task, User
+from app.database.session import SessionLocal, get_db
+from app.router.quota import quota_tracker
 from app.sandbox.universal_verifier import universal_verifier
+from app.tasks.events import task_event_bus
+from app.tasks.manager import task_manager
 from app.schemas.workspace import (
     WorkspaceActionResponse,
     WorkspaceApplyRequest,
@@ -23,6 +30,10 @@ from app.security.dependencies import get_current_user, get_user_from_token
 from app.services.workspace_service import workspace_service
 
 router = APIRouter(prefix="/workspaces", tags=["Code Workspace"])
+
+# Tracks active background agent runs per workspace to avoid concurrent edit races
+_ACTIVE_WORKSPACE_RUNS: dict[str, str] = {}
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 
 def _validate_project_ref(db: Session, user_id: str, project_id: Optional[str]) -> None:
@@ -215,6 +226,227 @@ async def ai_edit_workspace(
         task_id=task_id,
         analyzed_files=analyzed,
     )
+
+
+async def _run_workspace_agent_bg(
+    *,
+    workspace_id: str,
+    user_id: str,
+    task_id: str,
+    instruction: str,
+    active_file: Optional[str],
+    attached_paths: list[str],
+    resume: bool = False,
+) -> None:
+    db = SessionLocal()
+    try:
+        ws = workspace_service.get_user_workspace(db, user_id, workspace_id)
+        task_obj = task_manager.get_task(db, user_id, task_id)
+        await coding_agent_loop.run(
+            db,
+            ws=ws,
+            user_id=user_id,
+            instruction=instruction,
+            active_file=active_file,
+            attached_paths=attached_paths,
+            existing_task=task_obj,
+        )
+    except AscenException:
+        # CodingAgentLoop already persisted terminal status, checkpoint, and emitted agent_error.
+        pass
+    except asyncio.CancelledError:
+        # Preserve external/shutdown cancellation semantics after finally cleanup.
+        raise
+    except Exception as exc:
+        logger.error(
+            f"Unexpected workspace agent error [ws={workspace_id[:8]} task={task_id[:8]}]: {type(exc).__name__}"
+        )
+        safe_msg = "An unexpected error occurred while running the coding agent."
+        try:
+            db.rollback()
+            task_obj = (
+                db.query(Task)
+                .filter(Task.id == task_id, Task.user_id == user_id)
+                .first()
+            )
+            if task_obj is not None and task_obj.status not in ("completed", "failed", "cancelled"):
+                await task_manager.update_status(
+                    db,
+                    task_obj,
+                    "failed",
+                    error_message=safe_msg,
+                    event_message=safe_msg,
+                )
+        except Exception as db_exc:
+            logger.error(
+                f"Failed to persist terminal failed status [task={task_id[:8]}]: {type(db_exc).__name__}"
+            )
+        try:
+            await task_event_bus.broadcast(
+                user_id,
+                "agent_error",
+                {
+                    "workspace_id": workspace_id,
+                    "task_id": task_id,
+                    "error": "internal_error",
+                    "message": safe_msg,
+                },
+            )
+        except Exception:
+            pass
+    finally:
+        if _ACTIVE_WORKSPACE_RUNS.get(workspace_id) == task_id:
+            _ACTIVE_WORKSPACE_RUNS.pop(workspace_id, None)
+        db.close()
+
+
+@router.post("/{workspace_id}/agent/run", status_code=status.HTTP_202_ACCEPTED)
+async def run_workspace_agent(
+    workspace_id: str,
+    payload: WorkspaceEditRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    if workspace_id in _ACTIVE_WORKSPACE_RUNS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An AI agent task is already running on this workspace. Wait or stop it first.",
+        )
+
+    # Create task synchronously so we can return task_id immediately
+    task = task_manager.create_task(
+        db,
+        user_id=current_user.id,
+        title=f"Agent: {ws.name[:55]}",
+        description=payload.instruction.strip()[:500],
+        task_type="code",
+        priority=1,
+        project_id=ws.project_id,
+        conversation_id=ws.conversation_id,
+        context_json={"workspace_id": ws.id, "mode": "iterative_coding_loop"},
+    )
+    # Record initial user message in workspace history once
+    from app.services.workspace_service import utcnow_iso
+
+    hist = list(ws.conversation_history_json or [])
+    hist.append({
+        "role": "user",
+        "content": payload.instruction.strip(),
+        "changed_files": [],
+        "status": "sent",
+        "ts": utcnow_iso(),
+    })
+    ws.conversation_history_json = hist
+    db.commit()
+
+    _ACTIVE_WORKSPACE_RUNS[workspace_id] = task.id
+    bg = asyncio.create_task(
+        _run_workspace_agent_bg(
+            workspace_id=ws.id,
+            user_id=current_user.id,
+            task_id=task.id,
+            instruction=payload.instruction.strip(),
+            active_file=payload.active_file,
+            attached_paths=list(payload.attached_paths or []),
+            resume=False,
+        )
+    )
+    _BACKGROUND_TASKS.add(bg)
+    bg.add_done_callback(_BACKGROUND_TASKS.discard)
+    return {"workspace_id": ws.id, "task_id": task.id, "status": "running"}
+
+
+@router.post("/{workspace_id}/agent/{task_id}/cancel")
+async def cancel_workspace_agent(
+    workspace_id: str,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    task = task_manager.get_task(db, current_user.id, task_id)
+    if (task.context_json or {}).get("workspace_id") not in (None, ws.id):
+        raise NotFoundError("Task does not belong to this workspace.")
+    cancelled = await task_manager.cancel_task(db, current_user.id, task_id)
+    # Do NOT pop _ACTIVE_WORKSPACE_RUNS here; the background task's finally block
+    # releases the workspace slot only after cancellation cleanup and DB writes finish.
+    return {"workspace_id": ws.id, "task_id": cancelled.id, "status": cancelled.status}
+
+
+@router.post("/{workspace_id}/agent/{task_id}/resume", status_code=status.HTTP_202_ACCEPTED)
+async def resume_workspace_agent(
+    workspace_id: str,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    task = task_manager.get_task(db, current_user.id, task_id)
+    if (task.context_json or {}).get("workspace_id") not in (None, ws.id):
+        raise NotFoundError("Task does not belong to this workspace.")
+    if ws.id in _ACTIVE_WORKSPACE_RUNS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An AI agent task is already running on this workspace.",
+        )
+
+    instruction = (task.checkpoint_json or {}).get("original_request") or task.description or ""
+    _ACTIVE_WORKSPACE_RUNS[ws.id] = task.id
+    bg = asyncio.create_task(
+        _run_workspace_agent_bg(
+            workspace_id=ws.id,
+            user_id=current_user.id,
+            task_id=task.id,
+            instruction=instruction,
+            active_file=None,
+            attached_paths=[],
+            resume=True,
+        )
+    )
+    _BACKGROUND_TASKS.add(bg)
+    bg.add_done_callback(_BACKGROUND_TASKS.discard)
+    return {"workspace_id": ws.id, "task_id": task.id, "status": "resuming"}
+
+
+@router.get("/{workspace_id}/agent/usage")
+def get_workspace_agent_usage(
+    workspace_id: str,
+    task_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    cfg = get_settings()
+    task_totals = {
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "tokens_thinking": 0,
+        "tokens_cached": 0,
+        "total_tokens": 0,
+        "turn_count": 0,
+    }
+    if task_id:
+        task_obj = task_manager.get_task(db, current_user.id, task_id)
+        if (task_obj.context_json or {}).get("workspace_id") not in (None, ws.id):
+            raise NotFoundError("Task does not belong to this workspace.")
+        task_totals = quota_tracker.get_task_token_totals(db, user_id=current_user.id, task_id=task_id)
+
+    daily_used = quota_tracker.get_user_daily_tokens(db, user_id=current_user.id)
+    return {
+        "workspace_id": ws.id,
+        "task_id": task_id,
+        "active_task_id": _ACTIVE_WORKSPACE_RUNS.get(ws.id),
+        "task": task_totals,
+        "daily_tokens_used": daily_used,
+        "limits": {
+            "max_task_tokens": int(cfg.AGENT_MAX_TASK_TOKENS),
+            "max_turns_per_task": int(cfg.AGENT_MAX_TURNS_PER_TASK),
+            "max_user_daily_tokens": int(cfg.AGENT_MAX_USER_DAILY_TOKENS),
+            "max_repair_attempts": int(cfg.AGENT_MAX_REPAIR_ATTEMPTS),
+            "max_tool_output_chars": int(cfg.AGENT_MAX_TOOL_OUTPUT_CHARS),
+        },
+    }
 
 
 @router.post("/{workspace_id}/changes/apply", response_model=WorkspaceActionResponse)

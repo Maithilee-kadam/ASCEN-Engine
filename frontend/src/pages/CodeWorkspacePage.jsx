@@ -221,6 +221,11 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
   const [showReviewPanel, setShowReviewPanel] = useState(false);
   const [sandboxStatus, setSandboxStatus] = useState(null);
   const [sandboxError, setSandboxError] = useState(false);
+  const [activeAgentTaskId, setActiveAgentTaskId] = useState(null);
+  const [resumableTaskId, setResumableTaskId] = useState(null);
+  const [agentPlan, setAgentPlan] = useState([]);
+  const [agentEvents, setAgentEvents] = useState([]);
+  const [agentUsage, setAgentUsage] = useState(null);
 
   const folderInputRef = useRef(null);
   const zipInputRef = useRef(null);
@@ -258,6 +263,89 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeWs?.conversation_history?.length]);
 
+  const refreshUsage = useCallback(async (wsId, taskId = null) => {
+    try {
+      const data = await api.getWorkspaceUsage(wsId, taskId);
+      setAgentUsage(data);
+    } catch {
+      // ignore usage poll errors
+    }
+  }, []);
+
+  // Consume live Phase 2 WebSocket agent events scoped to the open workspace
+  useEffect(() => {
+    if (!liveTaskEvent || !activeWs) return;
+    const { event, data } = liveTaskEvent;
+    if (!data || data.workspace_id !== activeWs.id) return;
+
+    if (event === 'agent_plan') {
+      setAgentPlan(Array.isArray(data.steps) ? data.steps : []);
+      if (data.task_id) setActiveAgentTaskId(data.task_id);
+    } else if (event === 'agent_subtask_started' || event === 'agent_subtask_completed') {
+      const step = data.step;
+      if (step?.key) {
+        setAgentPlan((prev) =>
+          prev.map((s) => (s.key === step.key ? { ...s, status: step.status } : s))
+        );
+      }
+    } else if (event === 'agent_tool_call') {
+      setAgentEvents((prev) => [
+        ...prev.slice(-19),
+        { kind: 'call', text: `Calling ${data.tool}${data.path ? ` (${data.path})` : ''}…` },
+      ]);
+    } else if (event === 'agent_tool_result') {
+      setAgentEvents((prev) => [
+        ...prev.slice(-19),
+        { kind: data.ok ? 'ok' : 'err', text: data.summary || `${data.tool} done` },
+      ]);
+    } else if (event === 'agent_repair') {
+      setAgentEvents((prev) => [
+        ...prev.slice(-19),
+        { kind: 'repair', text: `Auto-repair attempt ${data.attempt}/${data.max_attempts}` },
+      ]);
+    } else if (event === 'agent_usage') {
+      setAgentUsage({
+        task: {
+          total_tokens: data.task_tokens_used || 0,
+          turn_count: data.turns_used || 0,
+          tokens_thinking: data.tokens_thinking || 0,
+          tokens_cached: data.tokens_cached || 0,
+        },
+        daily_tokens_used: data.daily_tokens_used || 0,
+        limits: {
+          max_task_tokens: data.task_tokens_limit || 120000,
+          max_turns_per_task: data.turns_limit || 12,
+          max_user_daily_tokens: data.daily_tokens_limit || 500000,
+        },
+      });
+    } else if (event === 'agent_staged' || event === 'agent_completed') {
+      setEditingAi(false);
+      setActiveAgentTaskId(null);
+      setResumableTaskId(null);
+      api.getWorkspace(activeWs.id).then((detail) => {
+        setActiveWs(detail);
+        if (detail.staged_changes?.status === 'pending') {
+          setShowReviewPanel(true);
+        }
+      }).catch(() => {});
+      if (event === 'agent_completed' && data.summary) {
+        setNotice(data.verification_status ? `Done — ${data.verification_status} (static-only)` : 'Agent completed.');
+      }
+    } else if (event === 'agent_cancelled') {
+      setEditingAi(false);
+      setActiveAgentTaskId(null);
+      setResumableTaskId(data.task_id || null);
+      setNotice('Agent stopped. Any already-staged changes were preserved.');
+      api.getWorkspace(activeWs.id).then(setActiveWs).catch(() => {});
+    } else if (event === 'agent_error') {
+      setEditingAi(false);
+      setActiveAgentTaskId(null);
+      setResumableTaskId(data.task_id || null);
+      setError(data.message || 'Agent run failed.');
+      api.getWorkspace(activeWs.id).then(setActiveWs).catch(() => {});
+    }
+  }, [liveTaskEvent, activeWs]);
+
   const openWorkspace = useCallback(async (wsId) => {
     setError('');
     setNotice('');
@@ -268,7 +356,12 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       setExpandedDirs({});
       setApprovedDeletes({});
       setAttachedPaths([]);
+      setAgentPlan([]);
+      setAgentEvents([]);
+      setActiveAgentTaskId(null);
+      setResumableTaskId(null);
       setShowReviewPanel(Boolean(detail.staged_changes?.status === 'pending'));
+      refreshUsage(wsId);
       const firstStaged =
         detail.staged_changes?.status === 'pending' && detail.staged_changes?.edits?.[0]?.path;
       const firstPath = firstStaged || detail.files?.[0]?.path;
@@ -397,33 +490,52 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
     setEditingAi(true);
     setError('');
     setNotice('');
+    setAgentPlan([]);
+    setAgentEvents([]);
+    setResumableTaskId(null);
     try {
-      const res = await api.editWorkspace(activeWs.id, {
+      const started = await api.runWorkspaceAgent(activeWs.id, {
         instruction: text,
         active_file: activeFile?.path || null,
         attached_paths: attachedPaths,
       });
-      setActiveWs(res.workspace);
+      setActiveAgentTaskId(started.task_id);
       setAttachedPaths([]);
       setApprovedDeletes({});
-      setShowReviewPanel(true);
-      const firstEditPath = res.workspace.staged_changes?.edits?.[0]?.path;
-      if (firstEditPath) {
-        const fData = await api.getWorkspaceFile(activeWs.id, firstEditPath);
-        setActiveFile(fData);
-        setDraftContent(fData.content || '');
-        setEditorTab('diff');
-      }
-      setNotice('Changes staged for review. Original files are preserved until you click Apply Changes.');
-    } catch (err) {
-      setError(err?.message || 'AI editing request failed.');
+      refreshUsage(activeWs.id, started.task_id);
+      // Reload immediately so the user prompt appears right away
       try {
         setActiveWs(await api.getWorkspace(activeWs.id));
       } catch {
         // ignore refresh error
       }
-    } finally {
+    } catch (err) {
       setEditingAi(false);
+      setError(err?.message || 'AI agent request failed.');
+    }
+  };
+
+  const handleCancelAgent = async () => {
+    if (!activeWs || !activeAgentTaskId) return;
+    try {
+      await api.cancelWorkspaceAgent(activeWs.id, activeAgentTaskId);
+    } catch (err) {
+      setError(err?.message || 'Could not cancel running agent.');
+    }
+  };
+
+  const handleResumeAgent = async () => {
+    if (!activeWs || !resumableTaskId || editingAi) return;
+    setEditingAi(true);
+    setError('');
+    try {
+      const res = await api.resumeWorkspaceAgent(activeWs.id, resumableTaskId);
+      setActiveAgentTaskId(res.task_id);
+      setResumableTaskId(null);
+      refreshUsage(activeWs.id, res.task_id);
+    } catch (err) {
+      setEditingAi(false);
+      setError(err?.message || 'Could not resume agent task.');
     }
   };
 
@@ -1059,6 +1171,26 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
                 ))}
               </div>
             )}
+            {agentUsage && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-[10px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-1">
+                <span>
+                  Task: <strong>{(agentUsage.task?.total_tokens || 0).toLocaleString()}</strong>/{(agentUsage.limits?.max_task_tokens || 120000).toLocaleString()} tok · {agentUsage.task?.turn_count || 0}/{agentUsage.limits?.max_turns_per_task || 12} turns
+                </span>
+                <span>
+                  Today: <strong>{(agentUsage.daily_tokens_used || 0).toLocaleString()}</strong>/{(agentUsage.limits?.max_user_daily_tokens || 500000).toLocaleString()}
+                </span>
+              </div>
+            )}
+            {agentPlan.length > 0 && (
+              <div className="space-y-1 text-[10px]">
+                {agentPlan.map((step) => (
+                  <div key={step.key} className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                    <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${step.status === 'completed' ? 'bg-emerald-500' : step.status === 'running' ? 'bg-violet-500 animate-pulse' : 'bg-slate-300 dark:bg-slate-700'}`} />
+                    <span className="truncate">{step.title}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-3">
@@ -1094,9 +1226,41 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
               </div>
             ))}
             {editingAi && (
-              <div className="flex items-center gap-2 rounded-2xl border border-violet-200 dark:border-violet-800/50 bg-violet-50/70 dark:bg-violet-950/30 px-3.5 py-2.5 text-xs text-violet-700 dark:text-violet-300">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Analyzing relevant files and staging edits...
+              <div className="space-y-2 rounded-2xl border border-violet-200 dark:border-violet-800/50 bg-violet-50/70 dark:bg-violet-950/30 px-3.5 py-2.5 text-xs text-violet-700 dark:text-violet-300">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Agent working…
+                  </span>
+                  {activeAgentTaskId && (
+                    <button
+                      type="button"
+                      onClick={handleCancelAgent}
+                      className="rounded-md bg-rose-600 hover:bg-rose-700 px-2 py-0.5 text-[10px] font-semibold text-white"
+                    >
+                      Stop
+                    </button>
+                  )}
+                </div>
+                {agentEvents.length > 0 && (
+                  <div className="space-y-0.5 text-[10px] max-h-24 overflow-y-auto opacity-90">
+                    {agentEvents.slice(-5).map((ev, i) => (
+                      <div key={i} className="truncate">{ev.text}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {!editingAi && resumableTaskId && (
+              <div className="flex items-center justify-between rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                <span>Interrupted run can resume from checkpoint.</span>
+                <button
+                  type="button"
+                  onClick={handleResumeAgent}
+                  className="inline-flex items-center gap-1 rounded-md bg-amber-600 hover:bg-amber-700 px-2 py-0.5 text-[10px] font-semibold text-white"
+                >
+                  <RotateCcw className="h-3 w-3" /> Resume
+                </button>
               </div>
             )}
             <div ref={chatEndRef} />

@@ -892,14 +892,20 @@ class AutonomousAgentEngine:
                             allow_overwrite_other_task=False,
                         )
                 merged_files = dict(resume_staging.files)
-                report = await project_verifier.verify_project(
-                    user_id=user_id, files=merged_files, goal=cleaned_goal
+                report = await universal_verifier.verify(
+                    user_id=user_id,
+                    files=merged_files,
+                    project_name=stack_resume["slug"],
+                    workspace_dir=None,
+                    allow_network=False,
                 )
+                bundle_files = dict(merged_files)
+                bundle_files["VERIFICATION_REPORT.md"] = render_verification_report_markdown(report)
                 zip_rec, bundle_art = save_project_bundle(
                     db,
                     user_id=user_id,
                     project_slug=stack_resume["slug"],
-                    files=merged_files,
+                    files=bundle_files,
                     verification=report,
                     project_id=project_id,
                 )

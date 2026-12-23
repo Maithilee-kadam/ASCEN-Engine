@@ -21,6 +21,7 @@ from app.integrations.base import (
     ProviderEmbeddingResponse,
     ProviderImageResponse,
     ProviderRerankResponse,
+    ToolDefinition,
 )
 from app.integrations.registry import ProviderRegistry, provider_registry
 from app.router.quota import QuotaTracker, quota_tracker
@@ -416,6 +417,190 @@ class OmniRouter:
 
             raise AllProvidersFailedError(
                 internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
+            )
+        finally:
+            self.budget.release_reservation(reservation)
+
+    async def route_with_tools(
+        self,
+        db: Session,
+        messages: list[ChatMessage],
+        tools: list[ToolDefinition],
+        capability: str = "code",
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        preferred_provider: Optional[str] = None,
+        preferred_model_id: Optional[str] = None,
+        on_attempt: Optional[AttemptCallback] = None,
+    ) -> ProviderChatResponse:
+        """Routes a tool-calling turn across tool-capable free-tier models.
+
+        Preserves M1 budgets, Phase 1 per-user key isolation, cooldowns, no paid fallback,
+        and no Grok. Raises ProviderError(error_code='tools_not_supported') if no eligible
+        configured provider supports tool calling so callers can fall back to text mode.
+        """
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(
+            db, capability, user_id=user_id
+        )
+        seen_pairs: set[tuple[str, str]] = {(c.provider, c.model_id) for c in eligible}
+        if capability in ("reasoning", "code"):
+            chat_eligible, c2, q2, r2 = self._select_eligible(db, "chat", user_id=user_id)
+            had_configured = had_configured or c2
+            had_quota_exhausted = had_quota_exhausted or q2
+            had_rate_limited = had_rate_limited or r2
+            for cfg_chat in chat_eligible:
+                pair = (cfg_chat.provider, cfg_chat.model_id)
+                if pair not in seen_pairs:
+                    eligible.append(cfg_chat)
+                    seen_pairs.add(pair)
+
+        # Keep only tool-capable providers (and prioritize preferred model when continuing same session)
+        tool_candidates: list[ModelConfiguration] = []
+        for cfg in eligible:
+            prov = self.registry.get(cfg.provider)
+            if prov is not None and getattr(prov, "supports_tools", False):
+                tool_candidates.append(cfg)
+
+        if preferred_provider:
+            def _sort_key(c: ModelConfiguration) -> tuple[int, int]:
+                exact = 0 if (c.provider == preferred_provider and (not preferred_model_id or c.model_id == preferred_model_id)) else 1
+                same_prov = 0 if c.provider == preferred_provider else 1
+                return (exact, same_prov)
+            tool_candidates.sort(key=_sort_key)
+
+        if not tool_candidates:
+            if not eligible:
+                self._raise_if_none(capability, had_configured, had_quota_exhausted, had_rate_limited)
+            raise ProviderError(
+                message="No currently available AI service supports structured tool calling.",
+                status_code=501,
+                error_code="tools_not_supported",
+                internal_detail=f"No tool-capable provider eligible for capability={capability}.",
+                retryable=False,
+            )
+
+        # Estimate input tokens including serialized tool schemas conservatively
+        import json as _json
+        tool_schema_chars = len(_json.dumps([{"name": t.name, "description": t.description, "parameters": t.parameters} for t in tools])) if tools else 0
+        est_input = estimate_input_tokens(messages) + (tool_schema_chars // max(int(get_settings().AGENT_ESTIMATED_CHARS_PER_TOKEN), 1))
+        reservation = self.budget.check_and_reserve(
+            db,
+            user_id=user_id,
+            task_id=task_id,
+            estimated_input_tokens=est_input,
+            requested_max_output_tokens=max_tokens,
+            reserve_turn=True,
+        )
+        effective_max_tokens = reservation.effective_max_output_tokens or max_tokens
+
+        last_error: Optional[Exception] = None
+        attempt_num = 0
+        try:
+            for idx, cfg in enumerate(tool_candidates):
+                provider = self.registry.get(cfg.provider)
+                if provider is None or get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                    continue
+                was_fallback = idx > 0
+                attempt_num += 1
+                if on_attempt:
+                    await on_attempt(
+                        RouteAttemptEvent(
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            attempt=attempt_num,
+                            status="trying",
+                            detail=f"Tool routing attempt {attempt_num} ({'backup' if was_fallback else 'primary'})",
+                        )
+                    )
+                try:
+                    with use_api_key_user(user_id):
+                        response = await provider.generate_with_tools(
+                            messages=messages,
+                            tools=tools,
+                            model_id=cfg.model_id,
+                            timeout_seconds=cfg.timeout_seconds,
+                            temperature=temperature,
+                            max_tokens=effective_max_tokens,
+                        )
+                    mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
+                    self.budget.reconcile_and_release(
+                        reservation,
+                        lambda: self.tracker.record(
+                            db,
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            capability=capability,
+                            tier=cfg.tier,
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            task_id=task_id,
+                            tokens_in=response.tokens_in,
+                            tokens_out=response.tokens_out,
+                            tokens_thinking=response.tokens_thinking,
+                            tokens_cached=response.tokens_cached,
+                            latency_ms=response.latency_ms,
+                            success=True,
+                            was_fallback=was_fallback,
+                        ),
+                    )
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="success",
+                                detail="Tool response received",
+                                latency_ms=response.latency_ms,
+                            )
+                        )
+                    return response
+                except BudgetExceededError:
+                    raise
+                except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                    last_error = exc
+                    if isinstance(exc, ProviderRateLimitError):
+                        mark_cooldown(
+                            cfg.provider,
+                            cfg.model_id,
+                            exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                            is_daily_quota=exc.is_daily_quota,
+                            scope_provider=exc.scope_provider,
+                        )
+                    elif exc.error_code == "tools_not_supported":
+                        mark_cooldown(cfg.provider, cfg.model_id, 3600.0, is_daily_quota=False, scope_provider=False)
+                    self.tracker.record(
+                        db,
+                        provider=cfg.provider,
+                        model_id=cfg.model_id,
+                        capability=capability,
+                        tier=cfg.tier,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        task_id=task_id,
+                        tokens_in=0,
+                        tokens_out=0,
+                        tokens_thinking=0,
+                        tokens_cached=0,
+                        success=False,
+                        error_code=exc.error_code,
+                        was_fallback=was_fallback,
+                    )
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="failed",
+                                detail=f"Attempt failed ({exc.error_code}); checking backup",
+                            )
+                        )
+            raise AllProvidersFailedError(
+                internal_detail=f"All {len(tool_candidates)} tool-capable candidates failed for {capability}. Last: {last_error}"
             )
         finally:
             self.budget.release_reservation(reservation)

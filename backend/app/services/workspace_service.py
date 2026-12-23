@@ -15,6 +15,12 @@ from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.database.models import CodeWorkspace, WorkspaceFileVersion
 from app.sandbox.universal_verifier import detect_project_profile
+from app.services.project_intelligence import (
+    build_api_map,
+    build_import_graph,
+    search_files_literal,
+    slice_file_lines,
+)
 
 MAX_WORKSPACE_FILES = 400
 MAX_SINGLE_FILE_BYTES = 1 * 1024 * 1024  # 1 MB per text source file
@@ -389,10 +395,24 @@ class WorkspaceService:
         if entry_points:
             summary_parts.append(f"Entry points: {', '.join(entry_points[:6])}.")
 
+        import_graph = build_import_graph(files)
+        api_map = build_api_map(files)
+
         profile["entry_points"] = entry_points[:12]
         profile["database_files"] = db_hints
         profile["secret_flagged_files"] = secret_flagged_files
         profile["import_map_sample"] = dict(list(import_links.items())[:25])
+        profile["import_graph"] = import_graph
+        profile["api_map"] = api_map
+        profile["dependency_files"] = [
+            p for p in sorted(files.keys()) if Path(p).name.lower() in CONFIG_NAMES
+        ][:30]
+        if api_map["endpoints"]:
+            summary_parts.append(f"API endpoints: {len(api_map['endpoints'])}.")
+        if api_map["database_models"]:
+            summary_parts.append(f"DB models: {len(api_map['database_models'])}.")
+        if import_graph["circular_imports"]:
+            summary_parts.append(f"Circular imports detected: {len(import_graph['circular_imports'])}.")
         profile["summary"] = " ".join(summary_parts)
         return profile, manifest
 
@@ -667,6 +687,28 @@ class WorkspaceService:
                 scored.append((score, rel))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
+
+        # Expand top candidates with 1-hop import-graph neighbors so related files travel together
+        import_graph = (ws.profile_json or {}).get("import_graph") or {}
+        imports_map = import_graph.get("imports") or {}
+        imported_by_map = import_graph.get("imported_by") or {}
+        neighbor_boost: set[str] = set()
+        seed_paths = list(pinned) + [rel for _, rel in scored[:3]]
+        for sp in seed_paths:
+            for nb in imports_map.get(sp, ()):
+                if nb in all_files:
+                    neighbor_boost.add(nb)
+            for nb in imported_by_map.get(sp, ()):
+                if nb in all_files:
+                    neighbor_boost.add(nb)
+
+        if neighbor_boost:
+            boosted: list[tuple[int, str]] = []
+            for score, rel in scored:
+                boosted.append((score + (12 if rel in neighbor_boost else 0), rel))
+            boosted.sort(key=lambda item: (-item[0], item[1]))
+            scored = boosted
+
         selected: list[tuple[str, str]] = []
         used_chars = 0
         for _, rel in scored:
@@ -680,6 +722,157 @@ class WorkspaceService:
             selected.append((rel, snippet))
             used_chars += len(snippet)
         return selected
+
+    def list_workspace_files(
+        self,
+        ws: CodeWorkspace,
+        *,
+        subdir: str = "",
+        pattern: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Lists indexed workspace files only, safely filtered by subdir/pattern."""
+        import fnmatch
+
+        sub_clean = ""
+        if subdir and subdir.strip() not in (".", "/", "./"):
+            sub_clean = sanitize_workspace_rel_path(subdir.strip()).rstrip("/") + "/"
+        pat_clean = (pattern or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for entry in ws.file_manifest_json or []:
+            rel = entry.get("path", "")
+            if sub_clean and not rel.startswith(sub_clean):
+                continue
+            if pat_clean and not (
+                fnmatch.fnmatch(rel.lower(), pat_clean) or pat_clean in rel.lower()
+            ):
+                continue
+            out.append(
+                {
+                    "path": rel,
+                    "language": entry.get("language", "plaintext"),
+                    "role": entry.get("role", "source"),
+                    "size_bytes": entry.get("size_bytes", 0),
+                }
+            )
+            if len(out) >= max(1, min(int(limit), 400)):
+                break
+        return out
+
+    def read_file_range(
+        self,
+        ws: CodeWorkspace,
+        rel_path: str,
+        *,
+        start_line: int = 1,
+        end_line: int = 200,
+        max_chars: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Reads a line-numbered, secret-redacted slice of a workspace file (symlink-safe)."""
+        clean_rel, target = self.resolve_workspace_file(ws.user_id, ws.id, rel_path)
+        reason = check_exclusion_reason(clean_rel, 0)
+        if reason:
+            raise ValidationError(f"Access denied for '{clean_rel}': {reason}")
+        if not target.exists() or not target.is_file() or target.is_symlink():
+            raise NotFoundError(f"File '{clean_rel}' not found in workspace.")
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        redacted, hits = redact_file_secrets(raw)
+        char_cap = int(max_chars if max_chars is not None else get_settings().AGENT_MAX_TOOL_OUTPUT_CHARS)
+        sliced = slice_file_lines(redacted, start_line=start_line, end_line=end_line, max_chars=char_cap)
+        return {
+            "path": clean_rel,
+            "language": detect_language(clean_rel),
+            "secrets_redacted": hits,
+            **sliced,
+        }
+
+    def search_code(
+        self,
+        ws: CodeWorkspace,
+        query: str,
+        *,
+        path_glob: str = "",
+        max_matches: int = 40,
+        max_chars: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Literal case-insensitive search across indexed workspace files with secret redaction."""
+        files = self.read_all_files(ws)
+        matches = search_files_literal(
+            files,
+            query,
+            path_glob=path_glob,
+            max_matches=max(1, min(int(max_matches), 80)),
+            redactor=redact_file_secrets,
+        )
+        char_cap = int(max_chars if max_chars is not None else get_settings().AGENT_MAX_TOOL_OUTPUT_CHARS)
+        kept: list[dict[str, Any]] = []
+        used = 0
+        truncated = False
+        for m in matches:
+            est = len(m["path"]) + len(m["snippet"]) + 24
+            if kept and used + est > char_cap:
+                truncated = True
+                break
+            kept.append(m)
+            used += est
+        return {"query": query, "count": len(kept), "truncated": truncated, "matches": kept}
+
+    def get_related_files(self, ws: CodeWorkspace, rel_path: str) -> dict[str, Any]:
+        """Returns resolved imports, reverse importers, missing local imports, and cycle peers."""
+        clean_rel, _ = self.resolve_workspace_file(ws.user_id, ws.id, rel_path)
+        graph = (ws.profile_json or {}).get("import_graph") or {}
+        imports = list((graph.get("imports") or {}).get(clean_rel) or [])
+        imported_by = list((graph.get("imported_by") or {}).get(clean_rel) or [])
+        missing = list((graph.get("missing_imports") or {}).get(clean_rel) or [])
+        cycles = [c for c in (graph.get("circular_imports") or []) if clean_rel in c]
+        return {
+            "path": clean_rel,
+            "imports": imports,
+            "imported_by": imported_by,
+            "missing_imports": missing,
+            "circular_imports": cycles,
+        }
+
+    def get_project_summary(self, ws: CodeWorkspace, *, max_tree_lines: int = 120) -> dict[str, Any]:
+        """Returns a compact, refreshable summary of the workspace without dumping file contents."""
+        profile = ws.profile_json or {}
+        manifest_paths = [m["path"] for m in (ws.file_manifest_json or [])]
+        graph = profile.get("import_graph") or {}
+        api_map = profile.get("api_map") or {}
+        return {
+            "name": ws.name,
+            "architecture": profile.get("architecture", "general"),
+            "summary": profile.get("summary", ""),
+            "file_count": len(manifest_paths),
+            "excluded_count": len(ws.excluded_files_json or []),
+            "languages": profile.get("languages", []),
+            "frontend_frameworks": profile.get("frontend_frameworks", []),
+            "backend_frameworks": profile.get("backend_frameworks", []),
+            "build_systems": profile.get("build_systems", []),
+            "databases": profile.get("databases", []),
+            "entry_points": profile.get("entry_points", []),
+            "dependency_files": profile.get("dependency_files", []),
+            "database_files": profile.get("database_files", []),
+            "api_endpoint_count": len(api_map.get("endpoints") or []),
+            "db_model_count": len(api_map.get("database_models") or []),
+            "react_component_count": len(api_map.get("react_components") or []),
+            "link_count": len(api_map.get("links") or []),
+            "circular_import_count": len(graph.get("circular_imports") or []),
+            "missing_import_file_count": len(graph.get("missing_imports") or {}),
+            "tree": self.build_project_tree(manifest_paths, max_lines=max_tree_lines),
+        }
+
+    def get_project_api_map(self, ws: CodeWorkspace) -> dict[str, Any]:
+        """Returns the compact indexed API map (endpoints, models, services, React pages, links)."""
+        profile = ws.profile_json or {}
+        return dict(profile.get("api_map") or {
+            "endpoints": [],
+            "frontend_calls": [],
+            "react_components": [],
+            "database_models": [],
+            "services": [],
+            "links": [],
+        })
 
     def build_project_tree(self, paths: list[str], max_lines: int = 160) -> str:
         """Builds a compact hierarchical ASCII tree from normalized relative file paths."""

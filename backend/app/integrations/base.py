@@ -12,11 +12,39 @@ from app.core.exceptions import (
 
 
 @dataclass
+class ToolDefinition:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    thought_signature: Optional[str] = None
+    raw_provider: Optional[str] = None
+    raw_model_id: Optional[str] = None
+
+
+@dataclass
+class ToolResult:
+    call_id: str
+    name: str
+    content: Any
+    is_error: bool = False
+
+
+@dataclass
 class ChatMessage:
-    role: str  # system | user | assistant
+    role: str  # system | user | assistant | tool
     content: str
     image_base64: Optional[str] = None
     image_mime: Optional[str] = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_results: list[ToolResult] = field(default_factory=list)
+    provider_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -30,6 +58,8 @@ class ProviderChatResponse:
     tokens_cached: Optional[int] = None
     total_tokens: Optional[int] = None
     latency_ms: int = 0
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    provider_metadata: dict[str, Any] = field(default_factory=dict)
     raw_metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -69,6 +99,7 @@ class BaseAIProvider(ABC):
     """Abstract base class for all hosted online AI API providers."""
 
     name: str = "base"
+    supports_tools: bool = False
 
     @abstractmethod
     def is_configured(self) -> bool:
@@ -282,6 +313,23 @@ class BaseAIProvider(ABC):
         max_tokens: int = 1500,
     ) -> ProviderChatResponse:
         raise NotImplementedError(f"{self.name} does not support chat.")
+
+    async def generate_with_tools(
+        self,
+        messages: list[ChatMessage],
+        tools: list[ToolDefinition],
+        model_id: str,
+        timeout_seconds: float = 45.0,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+    ) -> ProviderChatResponse:
+        raise ProviderError(
+            message="This AI service does not support structured tool calling.",
+            status_code=501,
+            error_code="tools_not_supported",
+            internal_detail=f"{self.name}/{model_id} does not implement generate_with_tools.",
+            retryable=False,
+        )
 
     async def generate_image(
         self,

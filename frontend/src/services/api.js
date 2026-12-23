@@ -412,6 +412,16 @@ export const api = {
     }),
   editWorkspace: (id, payload) =>
     request(`/workspaces/${id}/edit`, { method: 'POST', body: payload }),
+  runWorkspaceAgent: (id, payload) =>
+    request(`/workspaces/${id}/agent/run`, { method: 'POST', body: payload }),
+  cancelWorkspaceAgent: (id, taskId) =>
+    request(`/workspaces/${id}/agent/${taskId}/cancel`, { method: 'POST' }),
+  resumeWorkspaceAgent: (id, taskId) =>
+    request(`/workspaces/${id}/agent/${taskId}/resume`, { method: 'POST' }),
+  getWorkspaceUsage: (id, taskId = null) =>
+    request(
+      `/workspaces/${id}/agent/usage${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ''}`
+    ),
   applyWorkspaceChanges: (id, approvedDeletions = [], runVerification = true) =>
     request(`/workspaces/${id}/changes/apply`, {
       method: 'POST',

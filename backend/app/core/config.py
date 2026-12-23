@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     AGENT_MAX_TURNS_PER_TASK: int = 12
     AGENT_MAX_USER_DAILY_TOKENS: int = 500000
     AGENT_ESTIMATED_CHARS_PER_TOKEN: int = 4
+    AGENT_MAX_REPAIR_ATTEMPTS: int = 2
+    AGENT_MAX_TOOL_OUTPUT_CHARS: int = 10000
+    GEMINI_CODING_MODEL: str = ""
 
     # OpenRouter (free-tier open-weight models)
     OPENROUTER_API_KEY: str = ""
@@ -112,6 +115,20 @@ class Settings(BaseSettings):
     def validate_positive_budget(cls, v: int) -> int:
         if v < 1:
             raise ValueError("Agent budget limits must be positive integers")
+        return v
+
+    @field_validator("AGENT_MAX_REPAIR_ATTEMPTS")
+    @classmethod
+    def validate_repair_attempts(cls, v: int) -> int:
+        if v < 0 or v > 10:
+            raise ValueError("AGENT_MAX_REPAIR_ATTEMPTS must be between 0 and 10")
+        return v
+
+    @field_validator("AGENT_MAX_TOOL_OUTPUT_CHARS")
+    @classmethod
+    def validate_tool_output_chars(cls, v: int) -> int:
+        if v < 500 or v > 100000:
+            raise ValueError("AGENT_MAX_TOOL_OUTPUT_CHARS must be between 500 and 100000")
         return v
 
     @property

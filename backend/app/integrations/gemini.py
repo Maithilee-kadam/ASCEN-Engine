@@ -1,6 +1,8 @@
 import asyncio
 import base64
+import copy
 import io
+import json
 import time
 import wave
 import httpx
@@ -12,6 +14,8 @@ from app.integrations.base import (
     ChatMessage,
     ProviderChatResponse,
     ProviderEmbeddingResponse,
+    ToolCall,
+    ToolDefinition,
 )
 
 
@@ -44,6 +48,7 @@ class GeminiProvider(BaseAIProvider):
     """Hosted Google Gemini API integration (free-tier capable via AI Studio)."""
 
     name = "gemini"
+    supports_tools = True
 
     def is_configured(self) -> bool:
         return bool(get_effective_api_key(self.name))
@@ -140,6 +145,214 @@ class GeminiProvider(BaseAIProvider):
             tokens_cached=cached_tok,
             total_tokens=total_tok,
             latency_ms=latency_ms,
+        )
+
+    def _build_tool_contents(
+        self,
+        messages: list[ChatMessage],
+        model_id: str,
+    ) -> tuple[list[str], list[dict]]:
+        system_texts: list[str] = []
+        contents: list[dict] = []
+
+        for msg in messages:
+            if msg.role == "system":
+                system_texts.append(msg.content)
+                continue
+
+            if msg.role == "assistant":
+                meta = msg.provider_metadata or {}
+                same_gemini_model = (
+                    meta.get("provider") == self.name
+                    and meta.get("model_id") == model_id
+                )
+                # Preserve exact Gemini parts (including thought parts & thoughtSignature)
+                # ONLY when continuing on the exact same Gemini model.
+                raw_parts = meta.get("raw_parts")
+                if same_gemini_model and isinstance(raw_parts, list) and raw_parts:
+                    contents.append({"role": "model", "parts": copy.deepcopy(raw_parts)})
+                    continue
+
+                parts: list[dict] = []
+                if msg.content:
+                    parts.append({"text": msg.content})
+                for tc in msg.tool_calls:
+                    part: dict = {
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments if isinstance(tc.arguments, dict) else {},
+                        }
+                    }
+                    # Never forward incompatible thought signatures across providers/models
+                    if (
+                        tc.thought_signature
+                        and tc.raw_provider == self.name
+                        and tc.raw_model_id == model_id
+                    ):
+                        part["thoughtSignature"] = tc.thought_signature
+                    parts.append(part)
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+                continue
+
+            if msg.role == "tool" or msg.tool_results:
+                parts = []
+                for tr in msg.tool_results:
+                    resp_obj = tr.content if isinstance(tr.content, dict) else {"result": tr.content}
+                    if tr.is_error and "error" not in resp_obj:
+                        resp_obj = {"error": str(tr.content), **resp_obj} if isinstance(tr.content, dict) else {"error": str(tr.content)}
+                    parts.append(
+                        {
+                            "functionResponse": {
+                                "name": tr.name,
+                                "response": resp_obj,
+                            }
+                        }
+                    )
+                if parts:
+                    contents.append({"role": "user", "parts": parts})
+                continue
+
+            user_parts: list[dict] = [{"text": msg.content}]
+            if msg.image_base64 and msg.image_mime:
+                user_parts.append(
+                    {"inlineData": {"mimeType": msg.image_mime, "data": msg.image_base64}}
+                )
+            contents.append({"role": "user", "parts": user_parts})
+
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
+        return system_texts, contents
+
+    async def generate_with_tools(
+        self,
+        messages: list[ChatMessage],
+        tools: list[ToolDefinition],
+        model_id: str,
+        timeout_seconds: float = 45.0,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+    ) -> ProviderChatResponse:
+        self._require_configured()
+        settings = get_settings()
+        base = (get_provider_base_url(self.name) or settings.GEMINI_BASE_URL).rstrip("/")
+        url = f"{base}/models/{model_id}:generateContent"
+        params = {"key": get_effective_api_key(self.name)}
+
+        system_texts, contents = self._build_tool_contents(messages, model_id=model_id)
+        payload: dict = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            },
+        }
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
+        if system_texts:
+            payload["systemInstruction"] = {
+                "parts": [{"text": "\n\n".join(system_texts)}]
+            }
+
+        start = time.perf_counter()
+        try:
+            http_timeout = httpx.Timeout(timeout_seconds, connect=10.0, read=timeout_seconds)
+            async with httpx.AsyncClient(timeout=http_timeout) as client:
+                resp = await asyncio.wait_for(
+                    client.post(url, params=params, json=payload),
+                    timeout=timeout_seconds + 2.0,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            if isinstance(exc, asyncio.TimeoutError):
+                exc = httpx.ReadTimeout(f"Hard timeout after {timeout_seconds}s")
+            raise self._map_http_error(exc, model_id)
+
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise ProviderError(
+                error_code="empty_content",
+                internal_detail=f"Gemini returned no candidates for {model_id}.",
+                retryable=False,
+            )
+
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        parts = cand0.get("content", {}).get("parts") or []
+        text_chunks: list[str] = []
+        tool_calls: list[ToolCall] = []
+        thought_sigs: list[str] = []
+
+        for idx, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            sig = part.get("thoughtSignature") or part.get("thought_signature")
+            if isinstance(sig, str) and sig:
+                thought_sigs.append(sig)
+            if "functionCall" in part and isinstance(part["functionCall"], dict):
+                fc = part["functionCall"]
+                fc_name = str(fc.get("name") or "").strip()
+                if not fc_name:
+                    continue
+                fc_args = fc.get("args")
+                if isinstance(fc_args, str):
+                    try:
+                        fc_args = json.loads(fc_args)
+                    except Exception:
+                        fc_args = {}
+                tool_calls.append(
+                    ToolCall(
+                        id=str(fc.get("id") or f"gemini_call_{idx}"),
+                        name=fc_name,
+                        arguments=fc_args if isinstance(fc_args, dict) else {},
+                        thought_signature=sig if isinstance(sig, str) else None,
+                        raw_provider=self.name,
+                        raw_model_id=model_id,
+                    )
+                )
+            elif not part.get("thought") and isinstance(part.get("text"), str):
+                text_chunks.append(part["text"])
+
+        usage = data.get("usageMetadata") or {}
+        prompt_tok, cand_tok, think_tok, cached_tok, total_tok = _parse_gemini_usage(usage)
+        content_text = "".join(text_chunks).strip()
+        if not content_text and not tool_calls:
+            raise ProviderError(
+                error_code="empty_content",
+                internal_detail=f"Gemini returned empty text and no tool calls for {model_id}.",
+                retryable=False,
+            )
+
+        return ProviderChatResponse(
+            content=content_text,
+            provider=self.name,
+            model_id=model_id,
+            tokens_in=prompt_tok,
+            tokens_out=cand_tok,
+            tokens_thinking=think_tok,
+            tokens_cached=cached_tok,
+            total_tokens=total_tok,
+            latency_ms=latency_ms,
+            tool_calls=tool_calls,
+            provider_metadata={
+                "provider": self.name,
+                "model_id": model_id,
+                "raw_parts": copy.deepcopy(parts),
+                "thought_signatures": thought_sigs,
+                "finish_reason": cand0.get("finishReason"),
+            },
         )
 
     async def create_embeddings(
