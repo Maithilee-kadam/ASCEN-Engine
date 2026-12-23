@@ -8,6 +8,7 @@ import { useTaskWebSocket } from './hooks/useWebSocket';
 import ApiKeysPage from './pages/ApiKeysPage';
 import ChatPage from './pages/ChatPage';
 import CodeWorkspacePage from './pages/CodeWorkspacePage';
+import DocumentsDataPage from './pages/DocumentsDataPage';
 import HomePage from './pages/HomePage';
 import ProjectsPage from './pages/ProjectsPage';
 import SettingsPage from './pages/SettingsPage';
@@ -135,6 +136,7 @@ function WorkspaceShell() {
           {activePage === 'code-workspace' && (
             <CodeWorkspacePage liveTaskEvent={liveTaskEvent} />
           )}
+          {activePage === 'docs-data' && <DocumentsDataPage />}
           {activePage === 'projects' && (
             <ProjectsPage onOpenProjectChat={handleOpenProjectChat} />
           )}

@@ -195,11 +195,14 @@ export default function TaskManagerPage({ liveTaskEvent }) {
     }
   };
 
-  const handleResume = async (id) => {
+  const handleResume = async (task) => {
     setError('');
     try {
-      const res = await api.resumeGoal(id);
-      setGoalResult(res);
+      const res =
+        task.task_type === 'autonomous_goal'
+          ? await api.resumeGoal(task.id)
+          : await api.resumeTask(task.id);
+      if (task.task_type === 'autonomous_goal') setGoalResult(res);
       await loadTasks();
     } catch (err) {
       setError(err.message);
@@ -458,6 +461,11 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                         <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                           {task.title}
                         </h3>
+                        {task.requires_approval && !task.approved && task.status === 'pending' && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                            Approval required
+                          </span>
+                        )}
                         {recoveringIds[task.id] && task.status === 'running' && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -502,11 +510,10 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                           Verify
                         </button>
                       )}
-                      {(task.status === 'failed' || task.status === 'cancelled') &&
-                        task.task_type === 'autonomous_goal' && (
+                      {(task.status === 'failed' || task.status === 'cancelled') && (
                           <button
                             type="button"
-                            onClick={() => handleResume(task.id)}
+                            onClick={() => handleResume(task)}
                             className="inline-flex items-center gap-1 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-700 px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-sky-300"
                           >
                             <Play className="h-3.5 w-3.5" />
@@ -586,6 +593,28 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                               </span>
                             </div>
                           ))}
+                        </div>
+                      )}
+                      {detail?.history?.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="font-semibold text-slate-700 dark:text-slate-300">
+                            Execution Trace ({detail.history.length})
+                          </div>
+                          <div className="max-h-40 overflow-y-auto space-y-1 rounded-lg border border-slate-200/70 dark:border-slate-800 bg-white dark:bg-slate-900 p-2">
+                            {detail.history.slice(-15).map((ev, i) => (
+                              <div key={ev.id || i} className="flex items-start justify-between gap-2 text-[11px] border-b last:border-b-0 border-slate-100 dark:border-slate-800 pb-1 last:pb-0">
+                                <span className="text-slate-700 dark:text-slate-200">
+                                  <strong className="font-mono text-[10px] text-violet-600 dark:text-violet-400">
+                                    {ev.event_type || ev.status}
+                                  </strong>{' '}
+                                  {ev.message || ''}
+                                </span>
+                                <span className="shrink-0 text-[10px] text-slate-400 font-mono">
+                                  {ev.latency_ms ? `${ev.latency_ms}ms` : ev.status}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </div>

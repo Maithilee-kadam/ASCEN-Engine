@@ -271,9 +271,37 @@ export const api = {
   createTask: (payload) => request('/tasks', { method: 'POST', body: payload }),
   getTask: (id) => request(`/tasks/${id}`),
   runTask: (id) => request(`/tasks/${id}/run`, { method: 'POST' }),
+  planTask: (payload) => request('/tasks/plan', { method: 'POST', body: payload }),
+  resumeTask: (id) => request(`/tasks/${id}/resume`, { method: 'POST' }),
   approveTask: (id) => request(`/tasks/${id}/approve`, { method: 'POST' }),
   cancelTask: (id) => request(`/tasks/${id}/cancel`, { method: 'POST' }),
   deleteTask: (id) => request(`/tasks/${id}`, { method: 'DELETE' }),
+
+  // Documents & Research (Phase 6)
+  listDocuments: () => request('/documents'),
+  getDocumentInfo: (fileId) => request(`/documents/${fileId}/info`),
+  summarizeDocument: (fileId, payload = {}) =>
+    request(`/documents/${fileId}/summarize`, { method: 'POST', body: payload }),
+  askDocuments: (payload) =>
+    request('/documents/ask', { method: 'POST', body: payload }),
+  compareDocuments: (payload) =>
+    request('/documents/compare', { method: 'POST', body: payload }),
+  extractDocumentStructure: (fileId, payload = {}) =>
+    request(`/documents/${fileId}/extract`, { method: 'POST', body: payload }),
+
+  // Data Analysis (Phase 7)
+  listDatasets: () => request('/data/datasets'),
+  profileDataset: (fileId) => request(`/data/${fileId}/profile`, { method: 'POST' }),
+  queryDataset: (fileId, payload) =>
+    request(`/data/${fileId}/query`, { method: 'POST', body: payload }),
+  cleanDatasetPreview: (fileId, payload = {}) =>
+    request(`/data/${fileId}/clean`, { method: 'POST', body: payload }),
+  chartDataset: (fileId, payload) =>
+    request(`/data/${fileId}/chart`, { method: 'POST', body: payload }),
+  compareDatasets: (fileIdA, fileIdB) =>
+    request('/data/compare', { method: 'POST', body: { file_id_a: fileIdA, file_id_b: fileIdB } }),
+  askDataset: (fileId, question) =>
+    request(`/data/${fileId}/ask`, { method: 'POST', body: { question } }),
 
   // Files
   uploadFile: (file, projectId = null) => {

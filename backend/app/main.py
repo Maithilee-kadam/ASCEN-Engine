@@ -8,6 +8,8 @@ from app.api import (
     api_keys,
     auth,
     chat,
+    data as data_api,
+    documents as documents_api,
     files,
     health,
     multimodal,
@@ -133,6 +135,8 @@ def create_app() -> FastAPI:
     app.include_router(projects.router, prefix=prefix)
     app.include_router(tasks.router, prefix=prefix)
     app.include_router(files.router, prefix=prefix)
+    app.include_router(documents_api.router, prefix=prefix)
+    app.include_router(data_api.router, prefix=prefix)
     app.include_router(multimodal.router, prefix=prefix)
     app.include_router(settings_api.router, prefix=prefix)
     app.include_router(api_keys.router, prefix=prefix)

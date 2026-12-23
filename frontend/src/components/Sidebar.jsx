@@ -1,5 +1,6 @@
 import {
   Code2,
+  FileSpreadsheet,
   FolderKanban,
   Home,
   KeyRound,
@@ -16,6 +17,7 @@ const NAV_ITEMS = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'chat', label: 'Chat', icon: MessageSquare },
   { id: 'code-workspace', label: 'Code Workspace', icon: Code2 },
+  { id: 'docs-data', label: 'Docs & Data', icon: FileSpreadsheet },
   { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'tasks', label: 'Task Manager', icon: ListChecks },
   { id: 'api-keys', label: 'API Keys', icon: KeyRound },

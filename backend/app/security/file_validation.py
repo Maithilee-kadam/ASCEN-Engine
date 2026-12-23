@@ -18,6 +18,10 @@ ALLOWED_EXTENSIONS: dict[str, set[str]] = {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/octet-stream",
     },
+    ".xlsx": {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/octet-stream",
+    },
     ".png": {"image/png"},
     ".jpg": {"image/jpeg"},
     ".jpeg": {"image/jpeg"},
@@ -37,6 +41,7 @@ MAGIC_SIGNATURES: dict[str, list[bytes]] = {
     ".jpeg": [b"\xff\xd8\xff"],
     ".gif": [b"GIF87a", b"GIF89a"],
     ".docx": [b"PK\x03\x04"],
+    ".xlsx": [b"PK\x03\x04"],
     ".webp": [b"RIFF"],
 }
 
