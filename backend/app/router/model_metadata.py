@@ -19,7 +19,11 @@ def clear_context_limit_cache() -> None:
     _CONTEXT_LIMIT_CACHE.clear()
 
 
-async def fetch_verified_context_limit(provider: str, model_id: str) -> Optional[int]:
+async def fetch_verified_context_limit(
+    provider: str,
+    model_id: str,
+    user_id: Optional[str] = None,
+) -> Optional[int]:
     """Queries the provider's official model metadata API for the verified context window.
 
     Returns None when unavailable — never invents or guesses a context-window limit.
@@ -32,7 +36,7 @@ async def fetch_verified_context_limit(provider: str, model_id: str) -> Optional
     if cached and cached[1] > now:
         return cached[0]
 
-    api_key = get_effective_api_key(provider)
+    api_key = get_effective_api_key(provider, user_id=user_id)
     if not api_key:
         return None
 
@@ -342,7 +346,7 @@ async def compute_conversation_token_status(
         usage_source = "unavailable"
 
     context_limit = (
-        await fetch_verified_context_limit(active_provider, active_model_id)
+        await fetch_verified_context_limit(active_provider, active_model_id, user_id=user_id)
         if (active_provider and active_model_id)
         else None
     )
@@ -452,7 +456,7 @@ async def enrich_model_configs_with_usage(
     limits_map: dict[tuple[str, str], Optional[int]] = {}
     if llm_pairs:
         results = await asyncio.gather(
-            *(fetch_verified_context_limit(p, mid) for p, mid in llm_pairs),
+            *(fetch_verified_context_limit(p, mid, user_id=user_id) for p, mid in llm_pairs),
             return_exceptions=True,
         )
         for pair, val in zip(llm_pairs, results):
@@ -558,15 +562,19 @@ async def enrich_model_configs_with_usage(
                 avail_reason = "Provider disabled"
             else:
                 prov_adapter = provider_registry.get(m.provider)
-                key_source = get_effective_key_source(m.provider)
+                key_source = get_effective_key_source(m.provider, user_id=user_id)
+                from app.security.api_keys import use_api_key_user
+
+                with use_api_key_user(user_id):
+                    adapter_configured = prov_adapter.is_configured() if prov_adapter is not None else False
                 if prov_adapter is None:
                     avail_status = "unknown"
                     avail_reason = "Availability unknown"
-                elif not prov_adapter.is_configured():
+                elif not adapter_configured:
                     avail_status = "unavailable"
                     avail_reason = "Missing API key"
                 elif key_source != "none" and not is_capability_allowed_for_provider(
-                    m.provider, m.capability
+                    m.provider, m.capability, user_id=user_id
                 ):
                     avail_status = "unavailable"
                     avail_reason = "Capability not permitted"

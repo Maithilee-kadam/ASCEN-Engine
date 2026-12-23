@@ -7,6 +7,7 @@ import { ThemeProvider } from './context/ThemeContext';
 import { useTaskWebSocket } from './hooks/useWebSocket';
 import ApiKeysPage from './pages/ApiKeysPage';
 import ChatPage from './pages/ChatPage';
+import CodeWorkspacePage from './pages/CodeWorkspacePage';
 import HomePage from './pages/HomePage';
 import ProjectsPage from './pages/ProjectsPage';
 import SettingsPage from './pages/SettingsPage';
@@ -130,6 +131,9 @@ function WorkspaceShell() {
               liveTaskEvent={liveTaskEvent}
               onActiveConversationChange={handleActiveConversationChange}
             />
+          )}
+          {activePage === 'code-workspace' && (
+            <CodeWorkspacePage liveTaskEvent={liveTaskEvent} />
           )}
           {activePage === 'projects' && (
             <ProjectsPage onOpenProjectChat={handleOpenProjectChat} />

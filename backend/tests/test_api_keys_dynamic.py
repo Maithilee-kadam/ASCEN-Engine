@@ -19,6 +19,7 @@ def test_dynamic_api_keys_require_auth(client):
 
 def test_dynamic_api_key_lifecycle_encryption_and_live_switching(client, db_session):
     headers, _ = register_and_login(client, "keys@example.com", "Keys User")
+    user_id = client.get("/api/v1/auth/me", headers=headers).json()["id"]
     raw_secret_1 = "sk-or-v1-dynamic-primary-99887766"
     raw_secret_2 = "sk-or-v1-dynamic-rotated-11223344"
 
@@ -52,9 +53,9 @@ def test_dynamic_api_key_lifecycle_encryption_and_live_switching(client, db_sess
     assert db_row is not None
     assert raw_secret_1 not in db_row.encrypted_key
 
-    # Takes effect immediately without restarting
-    assert get_effective_api_key("openrouter") == raw_secret_1
-    assert get_effective_key_source("openrouter") == "dynamic"
+    # Takes effect immediately without restarting (strictly scoped to owner)
+    assert get_effective_api_key("openrouter", user_id=user_id) == raw_secret_1
+    assert get_effective_key_source("openrouter", user_id=user_id) == "dynamic"
     assert client.get("/api/v1/health").json()["ai_configured"] is True
 
     # Dynamic key is redacted in logs
@@ -71,7 +72,7 @@ def test_dynamic_api_key_lifecycle_encryption_and_live_switching(client, db_sess
     assert upd.status_code == 200
     assert upd.json()["label"] == "Rotated Key"
     assert raw_secret_2 not in upd.text
-    assert get_effective_api_key("openrouter") == raw_secret_2
+    assert get_effective_api_key("openrouter", user_id=user_id) == raw_secret_2
 
     # Adding a second active key for same provider deactivates the first
     c2 = client.post(
@@ -89,11 +90,11 @@ def test_dynamic_api_key_lifecycle_encryption_and_live_switching(client, db_sess
     by_id = {x["id"]: x for x in listing["keys"]}
     assert by_id[k1["id"]]["is_active"] is False
     assert by_id[c2.json()["id"]]["is_active"] is True
-    assert get_effective_api_key("openrouter") == "sk-or-v1-newer-55667788"
+    assert get_effective_api_key("openrouter", user_id=user_id) == "sk-or-v1-newer-55667788"
 
     # Revoking active key removes it cleanly and resets health ai_configured
     assert client.delete(f"/api/v1/api-keys/{c2.json()['id']}", headers=headers).status_code == 204
-    assert get_effective_key_source("openrouter") == "none"
+    assert get_effective_key_source("openrouter", user_id=user_id) == "none"
     assert client.get("/api/v1/health").json()["ai_configured"] is False
 
     # Existing /settings/status remains clean with zero provider/model/key names
@@ -116,6 +117,7 @@ async def test_dynamic_key_last_used_and_capability_enforcement(client, db_sessi
     from tests.conftest import MockAIProvider
 
     headers, _ = register_and_login(client, "cap@example.com", "Cap User")
+    user_id = client.get("/api/v1/auth/me", headers=headers).json()["id"]
     created = client.post(
         "/api/v1/api-keys",
         headers=headers,
@@ -134,15 +136,20 @@ async def test_dynamic_key_last_used_and_capability_enforcement(client, db_sessi
     db_session.commit()
     refresh_dynamic_key_cache(db_session)
 
-    assert is_capability_allowed_for_provider("openrouter", "chat") is True
-    assert is_capability_allowed_for_provider("openrouter", "vision") is False
+    assert is_capability_allowed_for_provider("openrouter", "chat", user_id=user_id) is True
+    assert is_capability_allowed_for_provider("openrouter", "vision", user_id=user_id) is False
 
     # Calling OmniRouter updates last_used_at ONLY after an actual call
     orig = provider_registry.get("openrouter")
     provider_registry.register(MockAIProvider("openrouter", configured=True, reply_text="ok"))
     try:
         router = OmniRouter(registry=provider_registry)
-        res = await router.route_chat(db_session, [ChatMessage(role="user", content="Hi")], capability="chat")
+        res = await router.route_chat(
+            db_session,
+            [ChatMessage(role="user", content="Hi")],
+            capability="chat",
+            user_id=user_id,
+        )
         assert res.content == "ok"
         db_session.refresh(row)
         assert row.last_used_at is not None
@@ -171,7 +178,13 @@ async def test_register_new_dynamic_openai_compatible_provider_and_route_without
     from app.router.omni_router import OmniRouter
     from app.security.api_keys import is_provider_enabled, refresh_dynamic_key_cache
 
+    from app.database.models import User
+
     headers, _ = register_and_login(client, "dynprov@example.com", "Dyn Prov")
+    user_id = client.get("/api/v1/auth/me", headers=headers).json()["id"]
+    admin_row = db_session.query(User).filter(User.id == user_id).first()
+    admin_row.role = "admin"
+    db_session.commit()
 
     # 1. Grok/xai rejected by policy
     bad = client.post(
@@ -254,7 +267,10 @@ async def test_register_new_dynamic_openai_compatible_provider_and_route_without
 
     with patch("app.integrations.openai_compat.httpx.AsyncClient", return_value=mock_client):
         routed = await OmniRouter(registry=restore_providers).route_chat(
-            db_session, [ChatMessage(role="user", content="Hi")], capability="chat"
+            db_session,
+            [ChatMessage(role="user", content="Hi")],
+            capability="chat",
+            user_id=user_id,
         )
     assert routed.provider == "mygateway"
     assert routed.model_id == "custom-free-llama"

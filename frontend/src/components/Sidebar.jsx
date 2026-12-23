@@ -1,4 +1,5 @@
 import {
+  Code2,
   FolderKanban,
   Home,
   KeyRound,
@@ -14,6 +15,7 @@ import ThemeToggle from './ThemeToggle';
 const NAV_ITEMS = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'chat', label: 'Chat', icon: MessageSquare },
+  { id: 'code-workspace', label: 'Code Workspace', icon: Code2 },
   { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'tasks', label: 'Task Manager', icon: ListChecks },
   { id: 'api-keys', label: 'API Keys', icon: KeyRound },

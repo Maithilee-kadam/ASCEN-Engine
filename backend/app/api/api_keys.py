@@ -21,8 +21,9 @@ from app.security.api_keys import (
     get_effective_key_source,
     mask_secret,
     refresh_dynamic_key_cache,
+    refresh_user_provider_keys,
 )
-from app.security.dependencies import get_current_user
+from app.security.dependencies import get_current_user, require_admin
 
 router = APIRouter(prefix="/api-keys", tags=["API Keys & Providers"])
 
@@ -50,11 +51,11 @@ def _to_key_response(row: ProviderApiKey, provider_map: dict[str, ProviderConfig
     )
 
 
-def _provider_statuses(db: Session) -> list[ProviderStatusItem]:
+def _provider_statuses(db: Session, user_id: str | None = None) -> list[ProviderStatusItem]:
     rows = db.query(ProviderConfiguration).order_by(ProviderConfiguration.created_at.asc()).all()
     items: list[ProviderStatusItem] = []
     for p in rows:
-        source = get_effective_key_source(p.slug)
+        source = get_effective_key_source(p.slug, user_id=user_id)
         if source == "none" and not p.requires_api_key and p.is_enabled:
             source = "keyless"
         items.append(
@@ -99,7 +100,7 @@ async def list_api_keys(
     enriched_models, active_model, valid_conv_id = await enrich_model_configs_with_usage(
         db, current_user.id, models, conversation_id
     )
-    providers = _provider_statuses(db)
+    providers = _provider_statuses(db, user_id=current_user.id)
     return ApiKeysOverviewResponse(
         keys=[_to_key_response(r, prov_map) for r in rows],
         providers=providers,
@@ -142,7 +143,7 @@ def create_api_key(
     db.commit()
     db.refresh(row)
 
-    refresh_dynamic_key_cache(db)
+    refresh_user_provider_keys(db, row.created_by_user_id, row.provider)
     return _to_key_response(row, {prov.slug: prov})
 
 
@@ -183,7 +184,7 @@ def update_api_key(
     db.commit()
     db.refresh(row)
 
-    refresh_dynamic_key_cache(db)
+    refresh_user_provider_keys(db, row.created_by_user_id, row.provider)
     prov = db.query(ProviderConfiguration).filter(ProviderConfiguration.slug == row.provider).first()
     return _to_key_response(row, {prov.slug: prov} if prov else {})
 
@@ -200,10 +201,12 @@ def revoke_api_key(
     row = del_q.first()
     if not row:
         raise NotFoundError("API key entry not found.")
+    owner_id = row.created_by_user_id
+    provider_slug = row.provider
     db.delete(row)
     db.commit()
 
-    refresh_dynamic_key_cache(db)
+    refresh_user_provider_keys(db, owner_id, provider_slug)
     return None
 
 
@@ -212,7 +215,7 @@ def revoke_api_key(
 @router.post("/providers", response_model=ProviderStatusItem, status_code=status.HTTP_201_CREATED)
 def register_provider(
     payload: ProviderCreateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     existing = db.query(ProviderConfiguration).filter(ProviderConfiguration.slug == payload.slug).first()
@@ -240,14 +243,14 @@ def register_provider(
         base_url=prov.base_url,
         requires_api_key=prov.requires_api_key,
     )
-    return next(item for item in _provider_statuses(db) if item.provider == prov.slug)
+    return next(item for item in _provider_statuses(db, user_id=current_user.id) if item.provider == prov.slug)
 
 
 @router.patch("/providers/{slug}", response_model=ProviderStatusItem)
 def update_provider(
     slug: str,
     payload: ProviderUpdateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     prov = _get_provider_row(db, slug)
@@ -275,7 +278,7 @@ def update_provider(
         prov.is_enabled = payload.is_enabled
     db.commit()
     refresh_dynamic_key_cache(db)
-    return next(item for item in _provider_statuses(db) if item.provider == prov.slug)
+    return next(item for item in _provider_statuses(db, user_id=current_user.id) if item.provider == prov.slug)
 
 
 # ---- Dynamic Model Registry Management ----
@@ -302,7 +305,7 @@ async def list_models(
 @router.post("/models", response_model=ModelConfigResponse, status_code=status.HTTP_201_CREATED)
 def create_model(
     payload: ModelConfigCreateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     _get_provider_row(db, payload.provider.strip().lower())
@@ -326,7 +329,7 @@ def create_model(
 def update_model(
     model_config_id: str,
     payload: ModelConfigUpdateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     model = db.query(ModelConfiguration).filter(ModelConfiguration.id == model_config_id).first()
@@ -350,7 +353,7 @@ def update_model(
 @router.delete("/models/{model_config_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_model(
     model_config_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     model = db.query(ModelConfiguration).filter(ModelConfiguration.id == model_config_id).first()

@@ -1,16 +1,44 @@
 import base64
 import hashlib
 import os
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 
-# Dynamic runtime caches populated from SQLite (`provider_configs` & `provider_api_keys`).
-# No provider names, base URLs, or model IDs are hardcoded in runtime vault logic.
+# Sentinel owner key for legacy system-wide rows that have created_by_user_id=None.
+# User-owned keys are NEVER stored under or resolved from this sentinel.
+_SYSTEM_USER_ID = "__system__"
+
+# Thread-safe dynamic runtime caches populated from SQLite (`provider_configs` & `provider_api_keys`).
+# `_DYNAMIC_KEYS` is strictly isolated by `(user_id, provider)` so one user's key
+# can never overwrite, invalidate, or be used by another user.
+_CACHE_LOCK = threading.RLock()
 _PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {}
-_DYNAMIC_KEYS: dict[str, tuple[str, str, set[str]]] = {}
+_DYNAMIC_KEYS: dict[tuple[str, str], tuple[str, str, set[str]]] = {}
+
+# Per-request/async-task user scope for provider adapters that call get_effective_api_key(provider)
+_CURRENT_USER_ID: ContextVar[Optional[str]] = ContextVar("ascen_api_key_user_id", default=None)
+
+
+@contextmanager
+def use_api_key_user(user_id: Optional[str]) -> Iterator[None]:
+    """Binds the current async/sync execution context to a specific user's API keys."""
+    token = _CURRENT_USER_ID.set(user_id)
+    try:
+        yield
+    finally:
+        _CURRENT_USER_ID.reset(token)
+
+
+def _resolve_owner_id(user_id: Optional[str]) -> Optional[str]:
+    if user_id is not None:
+        return user_id
+    return _CURRENT_USER_ID.get()
 
 
 def _get_fernet() -> Fernet:
@@ -40,7 +68,8 @@ def mask_secret(plaintext: str) -> str:
 
 
 def _env_key_for_provider(provider: str) -> str:
-    cfg = _PROVIDER_CONFIGS.get(provider)
+    with _CACHE_LOCK:
+        cfg = _PROVIDER_CONFIGS.get(provider)
     env_var = (cfg or {}).get("env_var_name") or ""
     if not env_var:
         return ""
@@ -51,8 +80,19 @@ def _env_key_for_provider(provider: str) -> str:
     return str(val or "").strip()
 
 
+def _lookup_cached_key(provider: str, user_id: Optional[str] = None) -> Optional[tuple[str, str, set[str]]]:
+    owner_id = _resolve_owner_id(user_id)
+    with _CACHE_LOCK:
+        if owner_id:
+            entry = _DYNAMIC_KEYS.get((owner_id, provider))
+            if entry is not None:
+                return entry
+        # Only fall back to legacy system-owned key (created_by_user_id=None), NEVER another user's key
+        return _DYNAMIC_KEYS.get((_SYSTEM_USER_ID, provider))
+
+
 def refresh_dynamic_key_cache(db: Session) -> None:
-    """Reloads enabled provider definitions and active encrypted keys from SQLite."""
+    """Atomically reloads enabled provider definitions and active encrypted keys from SQLite."""
     from app.database.models import ProviderApiKey, ProviderConfiguration
 
     cfg_rows = db.query(ProviderConfiguration).all()
@@ -71,8 +111,6 @@ def refresh_dynamic_key_cache(db: Session) -> None:
             "env_var_name": c.env_var_name,
             "is_enabled": bool(c.is_enabled),
         }
-    _PROVIDER_CONFIGS.clear()
-    _PROVIDER_CONFIGS.update(next_configs)
 
     key_rows = (
         db.query(ProviderApiKey)
@@ -80,56 +118,116 @@ def refresh_dynamic_key_cache(db: Session) -> None:
         .order_by(ProviderApiKey.updated_at.desc(), ProviderApiKey.created_at.desc())
         .all()
     )
-    updated: dict[str, tuple[str, str, set[str]]] = {}
+    updated: dict[tuple[str, str], tuple[str, str, set[str]]] = {}
     for row in key_rows:
-        if row.provider in updated:
+        owner_id = row.created_by_user_id or _SYSTEM_USER_ID
+        cache_key = (owner_id, row.provider)
+        if cache_key in updated:
             continue
         secret = decrypt_secret(row.encrypted_key)
         if secret:
             default_caps = next_configs.get(row.provider, {}).get("capabilities", [])
             caps = set(row.capabilities if row.capabilities else default_caps)
-            updated[row.provider] = (row.id, secret, caps)
+            updated[cache_key] = (row.id, secret, caps)
 
-    _DYNAMIC_KEYS.clear()
-    _DYNAMIC_KEYS.update(updated)
+    with _CACHE_LOCK:
+        _PROVIDER_CONFIGS.clear()
+        _PROVIDER_CONFIGS.update(next_configs)
+        _DYNAMIC_KEYS.clear()
+        _DYNAMIC_KEYS.update(updated)
+
+
+def refresh_user_provider_keys(
+    db: Session,
+    user_id: Optional[str],
+    provider: Optional[str] = None,
+) -> None:
+    """Refreshes cached dynamic keys ONLY for the given user (and optional provider).
+
+    Guarantees that creating, updating, or deleting one user's API key never
+    invalidates or modifies any other user's cached key entry.
+    """
+    from app.database.models import ProviderApiKey
+
+    owner_id = user_id or _SYSTEM_USER_ID
+    q = db.query(ProviderApiKey).filter(ProviderApiKey.is_active.is_(True))
+    if user_id is None:
+        q = q.filter(ProviderApiKey.created_by_user_id.is_(None))
+    else:
+        q = q.filter(ProviderApiKey.created_by_user_id == user_id)
+    if provider is not None:
+        q = q.filter(ProviderApiKey.provider == provider)
+
+    rows = q.order_by(ProviderApiKey.updated_at.desc(), ProviderApiKey.created_at.desc()).all()
+
+    with _CACHE_LOCK:
+        default_caps_map = {slug: list(cfg.get("capabilities", [])) for slug, cfg in _PROVIDER_CONFIGS.items()}
+        new_entries: dict[tuple[str, str], tuple[str, str, set[str]]] = {}
+        for row in rows:
+            cache_key = (owner_id, row.provider)
+            if cache_key in new_entries:
+                continue
+            secret = decrypt_secret(row.encrypted_key)
+            if secret:
+                default_caps = default_caps_map.get(row.provider, [])
+                caps = set(row.capabilities if row.capabilities else default_caps)
+                new_entries[cache_key] = (row.id, secret, caps)
+
+        if provider is not None:
+            cache_key = (owner_id, provider)
+            if cache_key in new_entries:
+                _DYNAMIC_KEYS[cache_key] = new_entries[cache_key]
+            else:
+                _DYNAMIC_KEYS.pop(cache_key, None)
+        else:
+            stale_keys = [k for k in _DYNAMIC_KEYS if k[0] == owner_id]
+            for k in stale_keys:
+                _DYNAMIC_KEYS.pop(k, None)
+            _DYNAMIC_KEYS.update(new_entries)
 
 
 def clear_dynamic_key_cache() -> None:
-    _DYNAMIC_KEYS.clear()
-    _PROVIDER_CONFIGS.clear()
+    with _CACHE_LOCK:
+        _DYNAMIC_KEYS.clear()
+        _PROVIDER_CONFIGS.clear()
 
 
 def get_cached_provider_config(provider: str) -> Optional[dict[str, Any]]:
-    return _PROVIDER_CONFIGS.get(provider)
+    with _CACHE_LOCK:
+        return _PROVIDER_CONFIGS.get(provider)
 
 
 def get_all_cached_provider_configs() -> dict[str, dict[str, Any]]:
-    return dict(_PROVIDER_CONFIGS)
+    with _CACHE_LOCK:
+        return dict(_PROVIDER_CONFIGS)
 
 
 def get_provider_base_url(provider: str) -> str:
-    cfg = _PROVIDER_CONFIGS.get(provider)
+    with _CACHE_LOCK:
+        cfg = _PROVIDER_CONFIGS.get(provider)
     return str((cfg or {}).get("base_url") or "").strip()
 
 
 def is_provider_enabled(provider: str) -> bool:
-    cfg = _PROVIDER_CONFIGS.get(provider)
+    with _CACHE_LOCK:
+        cfg = _PROVIDER_CONFIGS.get(provider)
     if cfg is None:
         return True  # Allow directly registered mock providers in isolated tests
     return bool(cfg.get("is_enabled", True))
 
 
-def get_effective_api_key(provider: str) -> str:
-    """Returns active dynamic DB key if present, otherwise falls back to optional env var."""
-    cached = _DYNAMIC_KEYS.get(provider)
+def get_effective_api_key(provider: str, user_id: Optional[str] = None) -> str:
+    """Returns the active dynamic DB key for `(user_id, provider)` or optional env var."""
+    cached = _lookup_cached_key(provider, user_id=user_id)
     if cached and cached[1].strip():
         return cached[1].strip()
     return _env_key_for_provider(provider)
 
 
-def get_effective_key_source(provider: str) -> str:
-    """Returns 'dynamic' | 'environment' | 'none'."""
-    if provider in _DYNAMIC_KEYS and _DYNAMIC_KEYS[provider][1].strip():
+def get_effective_key_source(provider: str, user_id: Optional[str] = None) -> str:
+    """Returns 'dynamic' | 'environment' | 'none' strictly scoped to the caller."""
+    cached = _lookup_cached_key(provider, user_id=user_id)
+    if cached and cached[1].strip():
         return "dynamic"
     if _env_key_for_provider(provider):
         return "environment"
@@ -137,15 +235,21 @@ def get_effective_key_source(provider: str) -> str:
 
 
 def active_dynamic_secret_values() -> list[str]:
-    return [secret for _, secret, _ in _DYNAMIC_KEYS.values() if secret and len(secret) >= 8]
+    with _CACHE_LOCK:
+        return [secret for _, secret, _ in _DYNAMIC_KEYS.values() if secret and len(secret) >= 8]
 
 
-def is_capability_allowed_for_provider(provider: str, capability: str) -> bool:
+def is_capability_allowed_for_provider(
+    provider: str,
+    capability: str,
+    user_id: Optional[str] = None,
+) -> bool:
     """Checks whether the active key or provider configuration permits the capability."""
-    cfg = _PROVIDER_CONFIGS.get(provider)
+    with _CACHE_LOCK:
+        cfg = _PROVIDER_CONFIGS.get(provider)
     if cfg is not None and not cfg.get("is_enabled", True):
         return False
-    cached = _DYNAMIC_KEYS.get(provider)
+    cached = _lookup_cached_key(provider, user_id=user_id)
     if cached is not None:
         return capability in cached[2]
     if _env_key_for_provider(provider):
@@ -155,11 +259,15 @@ def is_capability_allowed_for_provider(provider: str, capability: str) -> bool:
     return False
 
 
-def mark_dynamic_key_used(db: Session, provider: str) -> None:
-    """Updates last_used_at ONLY when an actual API request executes using a dynamic key."""
+def mark_dynamic_key_used(
+    db: Session,
+    provider: str,
+    user_id: Optional[str] = None,
+) -> None:
+    """Updates last_used_at ONLY for the calling user's active dynamic key."""
     from app.database.models import ProviderApiKey
 
-    cached = _DYNAMIC_KEYS.get(provider)
+    cached = _lookup_cached_key(provider, user_id=user_id)
     if cached is None:
         return
     key_id = cached[0]
@@ -169,22 +277,49 @@ def mark_dynamic_key_used(db: Session, provider: str) -> None:
         db.commit()
 
 
-def has_any_configured_capability(capability: str) -> bool:
-    """Dynamically checks if any enabled provider is configured for a given capability."""
-    for slug, cfg in _PROVIDER_CONFIGS.items():
+def has_any_configured_capability(
+    capability: str,
+    user_id: Optional[str] = None,
+    *,
+    include_any_user_presence: bool = False,
+) -> bool:
+    """Dynamically checks if any enabled provider is configured for a given capability.
+
+    When `include_any_user_presence=True` (used ONLY for the boolean health probe),
+    returns True if at least one active cached key exists with the capability without
+    ever decrypting or exposing any key value.
+    """
+    with _CACHE_LOCK:
+        configs = list(_PROVIDER_CONFIGS.items())
+        dynamic_snapshot = list(_DYNAMIC_KEYS.items()) if include_any_user_presence else []
+
+    for slug, cfg in configs:
         if not cfg.get("is_enabled", True):
             continue
         if capability not in (cfg.get("capabilities") or []):
             continue
         if not cfg.get("requires_api_key", True):
             return True
-        if get_effective_api_key(slug) and is_capability_allowed_for_provider(slug, capability):
+        if get_effective_api_key(slug, user_id=user_id) and is_capability_allowed_for_provider(
+            slug, capability, user_id=user_id
+        ):
             return True
+        if include_any_user_presence:
+            for (_, prov_slug), (_, secret, caps) in dynamic_snapshot:
+                if prov_slug == slug and secret.strip() and capability in caps:
+                    return True
     return False
 
 
-def has_any_configured_chat_provider() -> bool:
-    if has_any_configured_capability("chat"):
+def has_any_configured_chat_provider(user_id: Optional[str] = None) -> bool:
+    if has_any_configured_capability("chat", user_id=user_id):
         return True
     # Fallback when cache hasn't been populated yet (e.g., direct unit tests)
-    return any(bool(get_effective_api_key(slug)) for slug in _DYNAMIC_KEYS)
+    owner_id = _resolve_owner_id(user_id)
+    with _CACHE_LOCK:
+        if owner_id:
+            return any(
+                k[0] in (owner_id, _SYSTEM_USER_ID) and bool(v[1].strip())
+                for k, v in _DYNAMIC_KEYS.items()
+            )
+        return any(k[0] == _SYSTEM_USER_ID and bool(v[1].strip()) for k, v in _DYNAMIC_KEYS.items())

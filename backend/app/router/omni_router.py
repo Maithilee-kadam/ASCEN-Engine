@@ -28,6 +28,7 @@ from app.security.api_keys import (
     is_capability_allowed_for_provider,
     is_provider_enabled,
     mark_dynamic_key_used,
+    use_api_key_user,
 )
 
 # In-memory cooldown table: {key: (expires_at_epoch, reason)}
@@ -136,6 +137,7 @@ class OmniRouter:
         self,
         db: Session,
         capability: str,
+        user_id: Optional[str] = None,
     ) -> tuple[list[ModelConfiguration], bool, bool, bool]:
         """Returns (eligible_candidates, had_configured_provider, had_quota_exhausted, had_rate_limited)."""
         candidates = self._get_candidates(db, capability)
@@ -144,41 +146,42 @@ class OmniRouter:
         had_quota_exhausted = False
         had_rate_limited = False
 
-        for cfg in candidates:
-            if not is_provider_enabled(cfg.provider):
-                continue
-            provider = self.registry.get(cfg.provider)
-            if provider is None or not provider.is_configured():
-                continue
-            # Respect active key permissions/capabilities when a key is configured
-            if get_effective_key_source(cfg.provider) != "none" and not is_capability_allowed_for_provider(
-                cfg.provider, capability
-            ):
-                logger.info(
-                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: capability '{capability}' not permitted by key."
-                )
-                continue
-            had_configured = True
-            # Skip models/providers temporarily marked unavailable from HTTP 429 or daily quota exhaustion
-            cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
-            if cooldown is not None:
-                rem_sec, reason = cooldown
-                if reason == "daily_quota":
+        with use_api_key_user(user_id):
+            for cfg in candidates:
+                if not is_provider_enabled(cfg.provider):
+                    continue
+                provider = self.registry.get(cfg.provider)
+                if provider is None or not provider.is_configured():
+                    continue
+                # Respect active key permissions/capabilities when a key is configured
+                if get_effective_key_source(cfg.provider, user_id=user_id) != "none" and not is_capability_allowed_for_provider(
+                    cfg.provider, capability, user_id=user_id
+                ):
+                    logger.info(
+                        f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: capability '{capability}' not permitted by key."
+                    )
+                    continue
+                had_configured = True
+                # Skip models/providers temporarily marked unavailable from HTTP 429 or daily quota exhaustion
+                cooldown = get_active_cooldown(cfg.provider, cfg.model_id)
+                if cooldown is not None:
+                    rem_sec, reason = cooldown
+                    if reason == "daily_quota":
+                        had_quota_exhausted = True
+                    else:
+                        had_rate_limited = True
+                    logger.info(
+                        f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
+                        f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
+                    )
+                    continue
+                if not self.tracker.has_quota(db, cfg.provider, cfg.daily_limit):
                     had_quota_exhausted = True
-                else:
-                    had_rate_limited = True
-                logger.info(
-                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
-                    f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
-                )
-                continue
-            if not self.tracker.has_quota(db, cfg.provider, cfg.daily_limit):
-                had_quota_exhausted = True
-                logger.info(
-                    f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: daily free quota exhausted."
-                )
-                continue
-            eligible.append(cfg)
+                    logger.info(
+                        f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: daily free quota exhausted."
+                    )
+                    continue
+                eligible.append(cfg)
 
         return eligible, had_configured, had_quota_exhausted, had_rate_limited
 
@@ -221,14 +224,14 @@ class OmniRouter:
     ) -> ProviderChatResponse:
         settings = get_settings()
         eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(
-            db, capability
+            db, capability, user_id=user_id
         )
         # Deduplicate while preserving priority order. For reasoning/code, append
         # eligible 'chat' candidates whose keys permit 'chat' so that if all code-only
         # providers hit rate limits/daily quotas mid-request, failover continues seamlessly.
         seen_pairs: set[tuple[str, str]] = {(c.provider, c.model_id) for c in eligible}
         if capability in ("reasoning", "code"):
-            chat_eligible, c2, q2, r2 = self._select_eligible(db, "chat")
+            chat_eligible, c2, q2, r2 = self._select_eligible(db, "chat", user_id=user_id)
             had_configured = had_configured or c2
             had_quota_exhausted = had_quota_exhausted or q2
             had_rate_limited = had_rate_limited or r2
@@ -285,14 +288,15 @@ class OmniRouter:
                         )
                     )
                 try:
-                    response = await provider.generate_chat(
-                        messages=messages,
-                        model_id=cfg.model_id,
-                        timeout_seconds=cfg.timeout_seconds,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                    )
-                    mark_dynamic_key_used(db, cfg.provider)
+                    with use_api_key_user(user_id):
+                        response = await provider.generate_chat(
+                            messages=messages,
+                            model_id=cfg.model_id,
+                            timeout_seconds=cfg.timeout_seconds,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
+                    mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                     self.tracker.record(
                         db,
                         provider=cfg.provider,
@@ -385,7 +389,7 @@ class OmniRouter:
         height: int = 768,
         user_id: Optional[str] = None,
     ) -> ProviderImageResponse:
-        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "image_generation")
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "image_generation", user_id=user_id)
         if not eligible:
             self._raise_if_none("image_generation", had_configured, had_quota_exhausted, had_rate_limited)
 
@@ -397,14 +401,15 @@ class OmniRouter:
             if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
                 continue
             try:
-                res = await provider.generate_image(
-                    prompt=prompt,
-                    model_id=cfg.model_id,
-                    width=width,
-                    height=height,
-                    timeout_seconds=cfg.timeout_seconds,
-                )
-                mark_dynamic_key_used(db, cfg.provider)
+                with use_api_key_user(user_id):
+                    res = await provider.generate_image(
+                        prompt=prompt,
+                        model_id=cfg.model_id,
+                        width=width,
+                        height=height,
+                        timeout_seconds=cfg.timeout_seconds,
+                    )
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                 self.tracker.record(
                     db,
                     provider=cfg.provider,
@@ -528,7 +533,7 @@ class OmniRouter:
         from app.security.file_validation import validate_audio_bytes
 
         # Strictly select TTS-capable models only (never fall back to chat models).
-        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "tts")
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "tts", user_id=user_id)
         if not eligible:
             if had_quota_exhausted:
                 raise QuotaExhaustedError(
@@ -557,13 +562,14 @@ class OmniRouter:
                 continue
             t0 = time.perf_counter()
             try:
-                audio_bytes, mime_type = await provider.synthesize_speech(
-                    text=text,
-                    model_id=cfg.model_id,
-                    timeout_seconds=cfg.timeout_seconds,
-                    voice_name=voice,
-                    language=language,
-                )
+                with use_api_key_user(user_id):
+                    audio_bytes, mime_type = await provider.synthesize_speech(
+                        text=text,
+                        model_id=cfg.model_id,
+                        timeout_seconds=cfg.timeout_seconds,
+                        voice_name=voice,
+                        language=language,
+                    )
                 if not validate_audio_bytes(audio_bytes, mime_type):
                     raise ProviderError(
                         error_code="invalid_audio",
@@ -571,7 +577,7 @@ class OmniRouter:
                         retryable=False,
                     )
                 latency_ms = int((time.perf_counter() - t0) * 1000)
-                mark_dynamic_key_used(db, cfg.provider)
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                 self.tracker.record(
                     db,
                     provider=cfg.provider,
@@ -620,7 +626,7 @@ class OmniRouter:
         user_id: Optional[str] = None,
         language: Optional[str] = None,
     ) -> ProviderChatResponse:
-        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "stt")
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "stt", user_id=user_id)
         if not eligible:
             self._raise_if_none("stt", had_configured, had_quota_exhausted, had_rate_limited)
 
@@ -632,14 +638,15 @@ class OmniRouter:
             if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
                 continue
             try:
-                res = await provider.transcribe_audio(
-                    audio_bytes=audio_bytes,
-                    mime_type=mime_type,
-                    model_id=cfg.model_id,
-                    timeout_seconds=cfg.timeout_seconds,
-                    language=language,
-                )
-                mark_dynamic_key_used(db, cfg.provider)
+                with use_api_key_user(user_id):
+                    res = await provider.transcribe_audio(
+                        audio_bytes=audio_bytes,
+                        mime_type=mime_type,
+                        model_id=cfg.model_id,
+                        timeout_seconds=cfg.timeout_seconds,
+                        language=language,
+                    )
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                 self.tracker.record(
                     db,
                     provider=cfg.provider,
@@ -681,7 +688,7 @@ class OmniRouter:
         texts: list[str],
         user_id: Optional[str] = None,
     ) -> ProviderEmbeddingResponse:
-        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "embedding")
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "embedding", user_id=user_id)
         if not eligible:
             self._raise_if_none("embedding", had_configured, had_quota_exhausted, had_rate_limited)
 
@@ -693,12 +700,13 @@ class OmniRouter:
             if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
                 continue
             try:
-                res = await provider.create_embeddings(
-                    texts=texts,
-                    model_id=cfg.model_id,
-                    timeout_seconds=cfg.timeout_seconds,
-                )
-                mark_dynamic_key_used(db, cfg.provider)
+                with use_api_key_user(user_id):
+                    res = await provider.create_embeddings(
+                        texts=texts,
+                        model_id=cfg.model_id,
+                        timeout_seconds=cfg.timeout_seconds,
+                    )
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                 self.tracker.record(
                     db,
                     provider=cfg.provider,
@@ -742,7 +750,7 @@ class OmniRouter:
         top_n: int = 5,
         user_id: Optional[str] = None,
     ) -> ProviderRerankResponse:
-        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "rerank")
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(db, "rerank", user_id=user_id)
         if not eligible:
             self._raise_if_none("rerank", had_configured, had_quota_exhausted, had_rate_limited)
 
@@ -754,14 +762,15 @@ class OmniRouter:
             if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
                 continue
             try:
-                res = await provider.rerank(
-                    query=query,
-                    documents=documents,
-                    model_id=cfg.model_id,
-                    top_n=top_n,
-                    timeout_seconds=cfg.timeout_seconds,
-                )
-                mark_dynamic_key_used(db, cfg.provider)
+                with use_api_key_user(user_id):
+                    res = await provider.rerank(
+                        query=query,
+                        documents=documents,
+                        model_id=cfg.model_id,
+                        top_n=top_n,
+                        timeout_seconds=cfg.timeout_seconds,
+                    )
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                 self.tracker.record(
                     db,
                     provider=cfg.provider,

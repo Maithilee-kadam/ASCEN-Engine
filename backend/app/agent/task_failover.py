@@ -22,7 +22,7 @@ from app.router.omni_router import (
     mark_cooldown,
     omni_router,
 )
-from app.security.api_keys import mark_dynamic_key_used
+from app.security.api_keys import mark_dynamic_key_used, use_api_key_user
 from app.tasks.events import task_event_bus
 from app.tasks.manager import cancellation_registry, task_manager
 
@@ -280,12 +280,16 @@ class TaskFailoverEngine:
         self.router = router or omni_router
 
     def _select_candidates(
-        self, db: Session, capability: str
+        self, db: Session, capability: str, user_id: Optional[str] = None
     ) -> tuple[list[ModelConfiguration], bool, bool, bool]:
-        eligible, had_configured, had_quota, had_rate = self.router._select_eligible(db, capability)
+        eligible, had_configured, had_quota, had_rate = self.router._select_eligible(
+            db, capability, user_id=user_id
+        )
         seen: set[tuple[str, str]] = {(c.provider, c.model_id) for c in eligible}
         if capability in ("reasoning", "code"):
-            chat_eligible, c2, q2, r2 = self.router._select_eligible(db, "chat")
+            chat_eligible, c2, q2, r2 = self.router._select_eligible(
+                db, "chat", user_id=user_id
+            )
             had_configured = had_configured or c2
             had_quota = had_quota or q2
             had_rate = had_rate or r2
@@ -315,7 +319,9 @@ class TaskFailoverEngine:
         temperature: float = 0.5,
         output_validator: Optional[OutputValidator] = None,
     ) -> ProviderChatResponse:
-        eligible, had_configured, had_quota, had_rate = self._select_candidates(db, capability)
+        eligible, had_configured, had_quota, had_rate = self._select_candidates(
+            db, capability, user_id=user_id
+        )
         if not eligible:
             self.router._raise_if_none(capability, had_configured, had_quota, had_rate)
 
@@ -414,16 +420,17 @@ class TaskFailoverEngine:
                 )
 
             try:
-                response = await provider.generate_chat(
-                    messages=[
-                        ChatMessage(role="system", content=system_prompt),
-                        ChatMessage(role="user", content=effective_prompt),
-                    ],
-                    model_id=cfg.model_id,
-                    timeout_seconds=cfg.timeout_seconds,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
+                with use_api_key_user(user_id):
+                    response = await provider.generate_chat(
+                        messages=[
+                            ChatMessage(role="system", content=system_prompt),
+                            ChatMessage(role="user", content=effective_prompt),
+                        ],
+                        model_id=cfg.model_id,
+                        timeout_seconds=cfg.timeout_seconds,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
 
                 # Re-check cancellation after network call returns
                 if cancellation_registry.is_cancelled(task_obj.id) or (
@@ -445,7 +452,7 @@ class TaskFailoverEngine:
                         retryable=False,
                     )
 
-                mark_dynamic_key_used(db, cfg.provider)
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
                 self.router.tracker.record(
                     db,
                     provider=cfg.provider,

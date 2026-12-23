@@ -541,7 +541,7 @@ class AscenAgent:
             turn_model_status: Optional[dict[str, Any]] = None
             if last_chat_response is not None:
                 ctx_limit = await fetch_verified_context_limit(
-                    last_chat_response.provider, last_chat_response.model_id
+                    last_chat_response.provider, last_chat_response.model_id, user_id=user_id
                 )
                 has_both = (
                     last_chat_response.tokens_in is not None

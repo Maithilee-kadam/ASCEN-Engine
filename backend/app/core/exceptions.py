@@ -153,6 +153,15 @@ class AuthenticationError(AscenException):
         )
 
 
+class AuthorizationError(AscenException):
+    def __init__(self, message: str = "Administrator access is required for this action."):
+        super().__init__(
+            message=message,
+            status_code=403,
+            error_code="forbidden",
+        )
+
+
 class NotFoundError(AscenException):
     def __init__(self, message: str = "The requested resource was not found."):
         super().__init__(

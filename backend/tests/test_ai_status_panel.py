@@ -493,8 +493,13 @@ def test_colour_coded_model_availability_statuses(client, db_session, restore_pr
     restore_providers.register(MockAIProvider("huggingface", configured=False))
     restore_providers.register(MockAIProvider("cohere", configured=True))
 
+    from app.database.models import User
+
     headers, _ = register_and_login(client, "avail_qa@example.com")
     user_id = client.get("/api/v1/auth/me", headers=headers).json()["id"]
+    admin_user = db_session.query(User).filter(User.id == user_id).first()
+    admin_user.role = "admin"
+    db_session.commit()
 
     # 1. Available unused models -> YELLOW ("ready"), NOT green and NOT red!
     ov1 = client.get("/api/v1/api-keys", headers=headers).json()

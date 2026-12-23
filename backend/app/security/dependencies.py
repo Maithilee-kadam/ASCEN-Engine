@@ -1,7 +1,7 @@
 from typing import Optional
 from fastapi import Depends, Header
 from sqlalchemy.orm import Session
-from app.core.exceptions import AuthenticationError
+from app.core.exceptions import AuthenticationError, AuthorizationError
 from app.database.models import User
 from app.database.session import get_db
 from app.security.auth import decode_access_token, is_access_token_revoked
@@ -24,6 +24,12 @@ def get_current_user(
     if not user:
         raise AuthenticationError("Account not found or inactive.")
     return user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    if (current_user.role or "").lower() != "admin":
+        raise AuthorizationError("Administrator access is required to modify shared configurations.")
+    return current_user
 
 
 def get_user_from_token(token: str, db: Session) -> User:

@@ -22,6 +22,6 @@ def health_check(db: Session = Depends(get_db)):
         "status": "ok" if db_ok else "degraded",
         "service": settings.APP_NAME,
         "database": "connected" if db_ok else "unavailable",
-        "ai_configured": has_any_configured_capability("chat"),
+        "ai_configured": has_any_configured_capability("chat", include_any_user_presence=True),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }

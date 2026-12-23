@@ -219,10 +219,23 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
   const [verifying, setVerifying] = useState(false);
   const [approvedDeletes, setApprovedDeletes] = useState({});
   const [showReviewPanel, setShowReviewPanel] = useState(false);
+  const [sandboxStatus, setSandboxStatus] = useState(null);
+  const [sandboxError, setSandboxError] = useState(false);
 
   const folderInputRef = useRef(null);
   const zipInputRef = useRef(null);
   const chatEndRef = useRef(null);
+
+  const loadSandboxStatus = useCallback(async () => {
+    setSandboxError(false);
+    try {
+      const status = await api.sandboxStatus();
+      setSandboxStatus(status || null);
+    } catch {
+      setSandboxStatus(null);
+      setSandboxError(true);
+    }
+  }, []);
 
   const loadList = useCallback(async () => {
     setLoadingList(true);
@@ -238,7 +251,8 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
 
   useEffect(() => {
     loadList();
-  }, [loadList]);
+    loadSandboxStatus();
+  }, [loadList, loadSandboxStatus]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -582,6 +596,40 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
             </div>
           </div>
 
+          <div
+            role="status"
+            className={`rounded-2xl border p-4 flex items-start gap-3 text-xs ${
+              sandboxStatus?.available
+                ? 'border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                : 'border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            {sandboxStatus?.available ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-0.5">
+              <div className="font-semibold">
+                {sandboxStatus?.available
+                  ? `Docker sandbox available${sandboxStatus.server_version ? ` (v${sandboxStatus.server_version})` : ''}`
+                  : sandboxError
+                  ? 'Verification status unavailable'
+                  : 'Static-only verification'}
+              </div>
+              {sandboxStatus?.available ? (
+                <p>
+                  Isolated container checks are available when you run Verify (networking disabled by default).
+                </p>
+              ) : (
+                <p>
+                  Docker is unavailable on this host, so build, test, and runtime execution have not been performed inside Docker.
+                  {sandboxStatus?.reason ? ` ${sandboxStatus.reason}` : ''} Generated code is never executed directly on the host machine.
+                </p>
+              )}
+            </div>
+          </div>
+
           <div>
             <h2 className="mb-3 text-sm font-semibold text-slate-700 dark:text-slate-200">
               Open Existing Workspace
@@ -685,6 +733,29 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           </span>
           <span className="hidden sm:inline rounded-md bg-sky-50 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-sky-300">
             {activeWs.profile?.architecture || 'general'}
+          </span>
+          <span
+            title={
+              sandboxStatus?.available
+                ? 'Docker sandbox is available for isolated verification.'
+                : 'Docker is unavailable. Build, test, and runtime execution have not been performed inside Docker. Generated code is never executed on the host.'
+            }
+            className={`hidden md:inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+              sandboxStatus?.available
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300'
+            }`}
+          >
+            {sandboxStatus?.available ? (
+              <CheckCircle2 className="h-3 w-3" />
+            ) : (
+              <AlertTriangle className="h-3 w-3" />
+            )}
+            {sandboxStatus?.available
+              ? 'Docker available'
+              : sandboxError
+              ? 'Sandbox status unknown'
+              : 'Static-only verification'}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">

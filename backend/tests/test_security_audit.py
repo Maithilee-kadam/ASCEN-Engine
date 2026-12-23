@@ -13,8 +13,14 @@ from app.sandbox.project_verifier import ProjectVerifier
 from tests.conftest import register_and_login
 
 
-def test_ssrf_provider_base_url_rejected(client):
+def test_ssrf_provider_base_url_rejected(client, db_session):
+    from app.database.models import User
+
     headers, _ = register_and_login(client, "ssrf@example.com", "SSRF User")
+    user_id = client.get("/api/v1/auth/me", headers=headers).json()["id"]
+    user = db_session.query(User).filter(User.id == user_id).first()
+    user.role = "admin"
+    db_session.commit()
     bad_urls = [
         "http://api.example.com/v1",
         "https://localhost/v1",
@@ -90,7 +96,7 @@ def test_cross_user_api_key_isolation_and_base_url_hijack_blocked(client):
         headers=headers_b,
         json={"base_url": "https://attacker.example.com/v1"},
     )
-    assert hijack.status_code == 400
+    assert hijack.status_code == 403
 
 
 def test_svg_served_as_attachment_with_security_headers(client, db_session, tmp_path, monkeypatch):
