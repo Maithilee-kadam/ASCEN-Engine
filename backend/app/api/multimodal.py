@@ -2,7 +2,7 @@ import re
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
-from app.api.workspace import _validate_project_ref
+from app.api._refs import validate_project_ref as _validate_project_ref
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.database.models import FileRecord, User

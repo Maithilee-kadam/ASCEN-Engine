@@ -1,3 +1,5 @@
+import { createWorkspaceApi } from './workspaceApi';
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 const TOKEN_KEY = 'ascen_access_token';
 const REFRESH_TOKEN_KEY = 'ascen_refresh_token';
@@ -141,7 +143,8 @@ async function request(path, options = {}, _retried = false) {
           ? JSON.stringify(options.body)
           : undefined,
     });
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
     throw new Error('Cannot reach the server. Please make sure the backend is running.');
   }
 
@@ -149,6 +152,11 @@ async function request(path, options = {}, _retried = false) {
   if (res.status === 401 && !_retried && !NO_REFRESH_PATHS.has(path)) {
     const newToken = await refreshAccessToken();
     if (newToken) {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const retryHeaders = { ...(options.headers || {}), Authorization: `Bearer ${newToken}` };
       return request(path, { ...options, headers: retryHeaders }, true);
     }
@@ -252,6 +260,19 @@ export const api = {
       signal,
     }),
 
+  // Universal Multi-Language Code Execution
+  listCodeLanguages: () => request('/code-execution/languages'),
+  runCode: (payload) =>
+    request('/code-execution/run', { method: 'POST', body: payload }),
+  listCodeExecutionHistory: (conversationId, limit = 30) => {
+    const qs = new URLSearchParams();
+    if (conversationId) qs.set('conversation_id', conversationId);
+    qs.set('limit', String(limit));
+    return request(`/code-execution/history?${qs.toString()}`);
+  },
+  cancelCodeExecution: (executionId) =>
+    request(`/code-execution/${executionId}/cancel`, { method: 'POST' }),
+
   // Projects
   listProjects: () => request('/projects'),
   createProject: (payload) => request('/projects', { method: 'POST', body: payload }),
@@ -314,6 +335,10 @@ export const api = {
     request(`/files${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`),
   listConversationFiles: (conversationId) =>
     request(`/files/conversation/${encodeURIComponent(conversationId)}`),
+  getFileMetadata: (fileId) =>
+    request(`/files/${encodeURIComponent(fileId)}`),
+  previewFile: (fileId, { signal } = {}) =>
+    request(`/files/${encodeURIComponent(fileId)}/preview`, { signal }),
   generateFiles: (payload) =>
     request('/files/generate', { method: 'POST', body: payload }),
   packageConversationZip: (conversationId, filename = 'conversation_files.zip') =>
@@ -321,7 +346,10 @@ export const api = {
       `/files/conversation/${encodeURIComponent(conversationId)}/zip?filename=${encodeURIComponent(filename)}`,
       { method: 'POST' }
     ),
-  fetchFileBlob: async (downloadUrl, _retried = false) => {
+  fetchFileBlob: async (downloadUrl, options = {}, _retried = false) => {
+    const signal =
+      options && typeof options === 'object' ? options.signal : undefined;
+    const isRetried = typeof options === 'boolean' ? options : _retried;
     const token = getStoredToken();
     const headers = {};
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -332,15 +360,21 @@ export const api = {
 
     let res;
     try {
-      res = await fetch(fullUrl, { method: 'GET', headers });
-    } catch {
+      res = await fetch(fullUrl, { method: 'GET', headers, signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
       throw new Error('Cannot reach the server to load this file.');
     }
 
-    if (res.status === 401 && !_retried) {
+    if (res.status === 401 && !isRetried) {
       const newToken = await refreshAccessToken();
       if (newToken) {
-        return api.fetchFileBlob(downloadUrl, true);
+        if (signal?.aborted) {
+          const abortErr = new Error('The operation was aborted.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        return api.fetchFileBlob(downloadUrl, { signal }, true);
       }
     }
 
@@ -368,7 +402,7 @@ export const api = {
     return blob.type || !ct ? blob : new Blob([blob], { type: ct });
   },
   downloadFile: async (downloadUrl, filename = 'download', _retried = false) => {
-    const blob = await api.fetchFileBlob(downloadUrl, _retried);
+    const blob = await api.fetchFileBlob(downloadUrl, {}, _retried);
     const objectUrl = URL.createObjectURL(blob);
     try {
       const link = document.createElement('a');
@@ -475,146 +509,6 @@ export const api = {
       body: { question, max_frames: maxFrames },
     }),
 
-  // Code Workspace
-  listWorkspaces: (conversationId) =>
-    request(
-      `/workspaces${conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : ''}`
-    ),
-  uploadWorkspaceZip: (file, name = null) => {
-    const form = new FormData();
-    form.append('file', file);
-    if (name) form.append('name', name);
-    return request('/workspaces/upload-zip', { method: 'POST', body: form });
-  },
-  uploadWorkspaceFolder: (fileList, name = null, conversationId = null) => {
-    const form = new FormData();
-    const paths = [];
-    const skipDirs = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__']);
-    for (const f of fileList) {
-      const rel = f.webkitRelativePath || f.name;
-      const parts = rel.replace(/\\/g, '/').split('/');
-      if (parts.slice(0, -1).some((p) => skipDirs.has(p.toLowerCase()))) {
-        continue;
-      }
-      form.append('files', f, f.name);
-      paths.push(rel);
-    }
-    if (paths.length === 0) {
-      return Promise.reject(
-        new Error('No uploadable project files were found in the selected folder.')
-      );
-    }
-    form.append('paths', JSON.stringify(paths));
-    if (name) form.append('name', name);
-    if (conversationId) form.append('conversation_id', conversationId);
-    return request('/workspaces/upload-folder', { method: 'POST', body: form });
-  },
-  getWorkspace: (id) => request(`/workspaces/${id}`),
-  deleteWorkspace: (id) => request(`/workspaces/${id}`, { method: 'DELETE' }),
-  getWorkspaceFile: (id, filePath) =>
-    request(`/workspaces/${id}/file?path=${encodeURIComponent(filePath)}`),
-  saveWorkspaceFile: (id, payload) =>
-    request(`/workspaces/${id}/file`, { method: 'PUT', body: payload }),
-  renameWorkspaceFile: (id, oldPath, newPath) =>
-    request(`/workspaces/${id}/file/rename`, {
-      method: 'POST',
-      body: { old_path: oldPath, new_path: newPath },
-    }),
-  deleteWorkspaceFile: (id, filePath, confirmed = false) =>
-    request(`/workspaces/${id}/file/delete`, {
-      method: 'POST',
-      body: { path: filePath, confirmed },
-    }),
-  editWorkspace: (id, payload) =>
-    request(`/workspaces/${id}/edit`, { method: 'POST', body: payload }),
-  runWorkspaceAgent: (id, payload) =>
-    request(`/workspaces/${id}/agent/run`, { method: 'POST', body: payload }),
-  cancelWorkspaceAgent: (id, taskId) =>
-    request(`/workspaces/${id}/agent/${taskId}/cancel`, { method: 'POST' }),
-  resumeWorkspaceAgent: (id, taskId) =>
-    request(`/workspaces/${id}/agent/${taskId}/resume`, { method: 'POST' }),
-  getWorkspaceUsage: (id, taskId = null) =>
-    request(
-      `/workspaces/${id}/agent/usage${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ''}`
-    ),
-  applyWorkspaceChanges: (id, approvedDeletions = [], runVerification = true) =>
-    request(`/workspaces/${id}/changes/apply`, {
-      method: 'POST',
-      body: { approved_deletions: approvedDeletions, run_verification: runVerification },
-    }),
-  applyWorkspaceFileChange: (id, filePath, approvedDeletion = false, runVerification = true, expectedBaseHash = null) =>
-    request(`/workspaces/${id}/changes/apply-file`, {
-      method: 'POST',
-      body: {
-        path: filePath,
-        approved_deletion: approvedDeletion,
-        run_verification: runVerification,
-        ...(expectedBaseHash ? { expected_base_hash: expectedBaseHash } : {}),
-      },
-    }),
-  rejectWorkspaceFileChange: (id, filePath) =>
-    request(`/workspaces/${id}/changes/reject-file`, {
-      method: 'POST',
-      body: { path: filePath },
-    }),
-  rejectWorkspaceChanges: (id) =>
-    request(`/workspaces/${id}/changes/reject`, { method: 'POST' }),
-  undoWorkspaceChanges: (id) =>
-    request(`/workspaces/${id}/changes/undo`, { method: 'POST' }),
-  getWorkspaceSummary: (id) => request(`/workspaces/${id}/summary`),
-  getWorkspaceGitStatus: (id) => request(`/workspaces/${id}/git-status`),
-  getWorkspaceApiMap: (id) => request(`/workspaces/${id}/api-map`),
-  getWorkspaceRelated: (id, filePath) =>
-    request(`/workspaces/${id}/related?path=${encodeURIComponent(filePath)}`),
-  searchWorkspaceCode: (id, q, glob = '') =>
-    request(
-      `/workspaces/${id}/search?q=${encodeURIComponent(q)}${glob ? `&glob=${encodeURIComponent(glob)}` : ''}`
-    ),
-  uploadWorkspaceAdditionalFiles: (id, fileList, overwrite = false) => {
-    const form = new FormData();
-    const paths = [];
-    for (const f of fileList) {
-      form.append('files', f, f.name);
-      paths.push(f.webkitRelativePath || f.name);
-    }
-    form.append('paths', JSON.stringify(paths));
-    form.append('overwrite', String(Boolean(overwrite)));
-    return request(`/workspaces/${id}/files/upload`, { method: 'POST', body: form });
-  },
-  listWorkspaceAgentRuns: (id, limit = 20) =>
-    request(`/workspaces/${id}/agent/runs?limit=${encodeURIComponent(limit)}`),
-  clearWorkspaceChat: (id) =>
-    request(`/workspaces/${id}/chat/clear`, { method: 'POST' }),
-  runWorkspaceAiAction: (id, payload) =>
-    request(`/workspaces/${id}/ai-action`, { method: 'POST', body: payload }),
-  getTerminalRuntimes: (id) => request(`/workspaces/${id}/terminal/runtimes`),
-  getTerminalHistory: (id, limit = 20) =>
-    request(`/workspaces/${id}/terminal/history?limit=${encodeURIComponent(limit)}`),
-  runTerminalCommand: (id, payload) =>
-    request(`/workspaces/${id}/terminal/run`, { method: 'POST', body: payload }),
-  cancelTerminalCommand: (id, executionId) =>
-    request(`/workspaces/${id}/terminal/${executionId}/cancel`, { method: 'POST' }),
-  verifyWorkspace: (id, payloadOrAllowNetwork = false) => {
-    const body =
-      typeof payloadOrAllowNetwork === 'boolean'
-        ? { allow_network: payloadOrAllowNetwork }
-        : payloadOrAllowNetwork || {};
-    return request(`/workspaces/${id}/verify`, { method: 'POST', body });
-  },
-  analyzeWorkspaceUniversal: (id) => request(`/workspaces/${id}/universal/analyze`),
-  getUniversalRuntimes: (id) => request(`/workspaces/${id}/runtimes`),
-  pullRuntimeImage: (id, payload) =>
-    request(`/workspaces/${id}/runtimes/pull`, { method: 'POST', body: payload }),
-  listWorkspaceServices: (id) => request(`/workspaces/${id}/services`),
-  startWorkspaceService: (id, payload) =>
-    request(`/workspaces/${id}/services/start`, { method: 'POST', body: payload }),
-  stopWorkspaceService: (id, serviceId) =>
-    request(`/workspaces/${id}/services/${serviceId}/stop`, { method: 'POST' }),
-  restartWorkspaceService: (id, serviceId) =>
-    request(`/workspaces/${id}/services/${serviceId}/restart`, { method: 'POST' }),
-  getWorkspaceServiceLogs: (id, serviceId, tail = 150) =>
-    request(`/workspaces/${id}/services/${serviceId}/logs?tail=${encodeURIComponent(tail)}`),
-  checkWorkspaceServiceHealth: (id, serviceId) =>
-    request(`/workspaces/${id}/services/${serviceId}/health`),
-  downloadWorkspaceUrl: (id) => buildFileUrl(`/api/v1/workspaces/${id}/download`),
+  // Code Workspace (delegated to modular workspaceApi.js)
+  ...createWorkspaceApi({ request, buildFileUrl }),
 };

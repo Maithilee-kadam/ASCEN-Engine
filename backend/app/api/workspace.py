@@ -1,73 +1,65 @@
+"""Code Workspace API router aggregator & background agent runner.
+
+All non-agent routes live in focused sub-routers under ``app.api.workspace_routes``:
+- core: workspace CRUD, uploads, git-status, ZIP download
+- files: file read/write/rename/delete, search, multi-file upload
+- chats: workspace conversation history CRUD
+- intelligence: summary, API map, related files, universal analyze & blueprint
+- changes: synchronous edit, staged change apply/reject/undo
+- terminal: isolated Docker terminal runtimes, history, run, cancel
+- runtime: verify, runtimes, pull approvals, Docker service lifecycle
+- previews: live preview discovery, verification, session cookies, proxy
+
+The background agent runner and patchable module attributes (``_ACTIVE_WORKSPACE_RUNS``,
+``_run_workspace_agent_bg``, ``coding_agent_loop``, ``task_event_bus``, ``SessionLocal``)
+remain exported here so existing integrations and tests continue working seamlessly.
+"""
+
 import asyncio
-import hashlib
-import hmac
-import json
-from datetime import datetime, timedelta, timezone
+import re
 from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
+
 from app.agent.coding_loop import coding_agent_loop
-from app.agent.workspace_editor import workspace_editor
+from app.api._refs import (
+    validate_conversation_ref as _validate_conversation_ref,
+    validate_project_ref as _validate_project_ref,
+)
+from app.api.workspace_routes import (
+    changes as changes_routes,
+    chats as chats_routes,
+    core as core_routes,
+    files as files_routes,
+    intelligence as intelligence_routes,
+    previews as previews_routes,
+    runtime as runtime_routes,
+    terminal as terminal_routes,
+)
 from app.core.config import get_settings
-from app.core.exceptions import AscenException, AuthenticationError, NotFoundError, ValidationError
-from app.core.logging import logger
-from app.database.models import CodeWorkspace, Conversation, Project, RuntimePullApproval, Task, User, VerificationNetworkApproval
+from app.core.exceptions import AscenException, NotFoundError
+from app.core.logging import logger, redact_secrets
+from app.database.models import CodeWorkspace, Task, User
 from app.database.session import SessionLocal, get_db
 from app.router.quota import quota_tracker
 from app.sandbox.docker_runner import docker_runner
-from app.sandbox.runtime_registry import is_allowlisted_image, list_runtime_registry
+from app.sandbox.execution_planner import prepare_execution_plan
+from app.sandbox.preview_manager import preview_manager
 from app.sandbox.service_manager import service_manager
-from app.sandbox.universal_verifier import universal_verifier
+from app.schemas.blueprint import ProjectExecutionBlueprint
+from app.schemas.preview import PreviewInfo
+from app.schemas.workspace import (
+    WorkspaceAiActionRequest,
+    WorkspaceEditRequest,
+    WorkspaceSummaryResponse,
+)
+from app.security.dependencies import get_current_user
+from app.services.universal_analyzer import analyze_project_universal
+from app.services.workspace_service import sanitize_log_path, utcnow_iso, workspace_service
 from app.tasks.events import task_event_bus
 from app.tasks.manager import task_manager
-from app.schemas.workspace import (
-    RuntimePullRequest,
-    ServiceStartRequest,
-    WorkspaceActionResponse,
-    WorkspaceAiActionRequest,
-    WorkspaceApplyFileRequest,
-    WorkspaceApplyRequest,
-    WorkspaceDetailResponse,
-    WorkspaceEditRequest,
-    WorkspaceFileDeleteRequest,
-    WorkspaceFileRenameRequest,
-    WorkspaceFileResponse,
-    WorkspaceFileWriteRequest,
-    WorkspaceRejectFileRequest,
-    WorkspaceSummaryResponse,
-    WorkspaceTerminalRunRequest,
-    WorkspaceVerifyRequest,
-)
-from app.security.dependencies import get_current_user, get_user_from_token
-from app.services.terminal_service import terminal_service
-from app.services.universal_analyzer import analyze_project_universal
-from app.services.workspace_service import workspace_service
 
 router = APIRouter(prefix="/workspaces", tags=["Code Workspace"])
-
-# Tracks active background agent runs per workspace to avoid concurrent edit races
-_ACTIVE_WORKSPACE_RUNS: dict[str, str] = {}
-_BACKGROUND_TASKS: set[asyncio.Task] = set()
-
-
-def _validate_project_ref(db: Session, user_id: str, project_id: Optional[str]) -> None:
-    if not project_id:
-        return
-    proj = db.query(Project).filter(Project.id == project_id, Project.user_id == user_id).first()
-    if not proj:
-        raise NotFoundError("Referenced project not found.")
-
-
-def _validate_conversation_ref(db: Session, user_id: str, conversation_id: Optional[str]) -> None:
-    if not conversation_id:
-        return
-    conv = (
-        db.query(Conversation)
-        .filter(Conversation.id == conversation_id, Conversation.user_id == user_id)
-        .first()
-    )
-    if not conv:
-        raise NotFoundError("Referenced conversation not found.")
 
 
 @router.get("", response_model=list[WorkspaceSummaryResponse])
@@ -83,169 +75,307 @@ def list_workspaces(
     return [WorkspaceSummaryResponse(**workspace_service.serialize_summary(r)) for r in rows]
 
 
-@router.post("/upload-zip", response_model=WorkspaceDetailResponse, status_code=status.HTTP_201_CREATED)
-async def upload_workspace_zip(
-    file: UploadFile = File(...),
-    name: Optional[str] = Form(default=None),
-    project_id: Optional[str] = Form(default=None),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    _validate_project_ref(db, current_user.id, project_id)
-    try:
-        raw = await file.read()
-        ws = workspace_service.ingest_zip(
-            db,
-            user_id=current_user.id,
-            zip_bytes=raw,
-            filename=file.filename or "project.zip",
-            name=name,
-            project_id=project_id,
-        )
-        return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
-    finally:
-        await file.close()
+# Mount focused sub-routers under /api/v1/workspaces (preserving exact URL contracts)
+router.include_router(core_routes.router)
+router.include_router(files_routes.router)
+router.include_router(chats_routes.router)
+router.include_router(intelligence_routes.router)
+router.include_router(changes_routes.router)
+router.include_router(terminal_routes.router)
+router.include_router(runtime_routes.router)
+router.include_router(previews_routes.router)
+
+# Tracks active background agent runs per workspace to avoid concurrent edit races
+_ACTIVE_WORKSPACE_RUNS: dict[str, str] = {}
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+_RUN_PROJECT_RE = re.compile(r"^\s*(?:run|start|preview)\s+(?:this\s+)?project\b", re.IGNORECASE)
 
 
-@router.post("/upload-folder", response_model=WorkspaceDetailResponse, status_code=status.HTTP_201_CREATED)
-async def upload_workspace_folder(
-    files: list[UploadFile] = File(...),
-    paths: str = Form(default="[]"),
-    name: Optional[str] = Form(default=None),
-    project_id: Optional[str] = Form(default=None),
-    conversation_id: Optional[str] = Form(default=None),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    _validate_project_ref(db, current_user.id, project_id)
-    _validate_conversation_ref(db, current_user.id, conversation_id)
-    try:
-        rel_paths = json.loads(paths)
-        if not isinstance(rel_paths, list):
-            raise ValueError("paths must be a list")
-    except Exception:
-        raise ValidationError("Invalid relative paths metadata for folder upload.")
-
-    entries: list[tuple[str, bytes]] = []
-    try:
-        for idx, up in enumerate(files):
-            rel = str(rel_paths[idx]) if idx < len(rel_paths) else (up.filename or f"file_{idx}")
-            data = await up.read()
-            entries.append((rel, data))
-        ws = workspace_service.ingest_folder_entries(
-            db,
-            user_id=current_user.id,
-            entries=entries,
-            name=name,
-            project_id=project_id,
-            conversation_id=conversation_id,
-        )
-        return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
-    finally:
-        for up in files:
-            await up.close()
-
-
-@router.get("/{workspace_id}", response_model=WorkspaceDetailResponse)
-def get_workspace(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
-
-
-@router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_workspace(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    cleanup = await service_manager.cleanup_workspace_services(db, ws.id)
-    if cleanup.get("failed_containers"):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Could not stop one or more managed service containers; workspace deletion aborted to prevent orphan resources.",
-        )
-    workspace_service.delete_workspace(db, ws)
-    return None
-
-
-@router.get("/{workspace_id}/file", response_model=WorkspaceFileResponse)
-def read_workspace_file(
-    workspace_id: str,
-    path: str = Query(..., min_length=1, max_length=512),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return WorkspaceFileResponse(**workspace_service.read_single_file(ws, path))
-
-
-@router.put("/{workspace_id}/file", response_model=WorkspaceFileResponse)
-def save_workspace_file(
-    workspace_id: str,
-    payload: WorkspaceFileWriteRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    data = workspace_service.write_manual_file(
-        db,
-        ws,
-        payload.path,
-        payload.content,
-        summary=payload.summary,
-        expected_hash=payload.expected_hash,
+async def _handle_run_project_chat_intent(
+    db: Session,
+    *,
+    ws: CodeWorkspace,
+    user_id: str,
+    task_obj: Task,
+    chat_id: Optional[str],
+) -> None:
+    """Handles 'Run this project' in AI Agent Chat using Layer 1 -> Layer 2 -> Phase 3."""
+    files, _ = workspace_service.read_files_for_detection(ws)
+    avail = await docker_runner.detect_availability_async()
+    local_images = await docker_runner.list_local_images_async() if avail.get("available") else set()
+    report = analyze_project_universal(
+        files, project_name=ws.name, workspace_id=ws.id, local_images=local_images
     )
-    return WorkspaceFileResponse(**data)
+    bp = ProjectExecutionBlueprint(**report["execution_blueprint"])
+    plan = prepare_execution_plan(bp, files, local_images=local_images)
+    preview_res = await preview_manager.discover_and_verify_previews(db, ws, user_id)
 
+    preview_cards: list[dict] = [p.model_dump() for p in preview_res.previews]
+    existing_active = {
+        (s["service_name"], s["subdir"])
+        for s in service_manager.list_services(db, user_id=user_id, workspace_id=ws.id)
+        if s.get("status") in ("starting", "running")
+    }
 
-@router.get("/{workspace_id}/search")
-def search_workspace_code(
-    workspace_id: str,
-    q: str = Query(..., min_length=1, max_length=200),
-    glob: str = Query(default="", max_length=120),
-    max_matches: int = Query(default=60, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return workspace_service.search_code(ws, q, path_glob=glob, max_matches=max_matches)
+    pending_count = 0
+    errors_out: list[str] = list(plan.get("errors") or [])
+    if avail.get("available"):
+        for svc in plan.get("services") or []:
+            if not svc.get("executable") or not svc.get("preview_supported") or not svc.get("start_command"):
+                continue
+            key = (svc["service_name"], svc["app_root"])
+            if key in existing_active:
+                continue
+            deps = svc.get("dependencies") or {}
+            cmd = svc["start_command"]
+            if deps.get("install_command") and deps.get("requires_network_approval"):
+                cmd = f"{deps['install_command']} && {cmd}"
+            try:
+                pending = await service_manager.start_service(
+                    db,
+                    ws=ws,
+                    user_id=user_id,
+                    service_name=svc["service_name"],
+                    subdir=svc["app_root"],
+                    runtime=svc["runtime"],
+                    command=cmd,
+                    container_port=svc.get("container_port"),
+                    allow_inter_service_network=True,
+                    allow_outbound_network=True,
+                    allow_loopback_preview=True,
+                    extra_env=svc.get("safe_env") or {},
+                    approved=False,
+                )
+                pending_count += 1
+                root_obj = next((r for r in bp.application_roots if r.path == svc["app_root"]), None)
+                fw = root_obj.frameworks[0] if (root_obj and root_obj.frameworks) else None
+                preview_cards.append(PreviewInfo(
+                    service_id=pending["id"],
+                    workspace_id=ws.id,
+                    service_name=pending["service_name"],
+                    app_root=pending["subdir"],
+                    project_type=svc.get("project_type", "web"),
+                    runtime=pending["runtime"],
+                    framework=fw,
+                    status=pending["status"],
+                    health_status=pending.get("health_status", "unknown"),
+                    verified=False,
+                    preview_url=None,
+                    container_port=pending.get("container_port"),
+                    error_message="Approval required to start isolated Docker container.",
+                    command=pending["command"],
+                    command_hash=pending["command_hash"],
+                    allow_inter_service_network=True,
+                    allow_outbound_network=True,
+                    allow_loopback_preview=True,
+                    extra_env=svc.get("safe_env") or {},
+                ).model_dump())
+            except Exception as exc:
+                errors_out.append(f"{svc['service_name']}: {exc}")
 
+    verified_count = sum(1 for p in preview_cards if p.get("verified"))
+    lines: list[str] = [
+        f"**Project Analysis (`{bp.detected_project_type}`)**",
+        f"- **Startup order**: {', '.join(plan['startup_order']) or 'none'}",
+    ]
+    if verified_count:
+        lines.append(f"- **Verified Live Previews**: {verified_count} active service(s) verified.")
+    if pending_count:
+        lines.append(
+            f"- **Pending Container Approvals**: {pending_count} service(s) prepared in startup order. "
+            "Click **Approve & Run** on each service card below to start it in an isolated Docker container."
+        )
+    elif not verified_count and not avail.get("available"):
+        lines.append(
+            f"- **Execution Status**: Docker sandbox is unavailable (`{avail.get('reason', 'static_only')}`). "
+            "No live preview URL can be generated without an isolated Docker container."
+        )
+    if errors_out:
+        lines.append(f"- **Issues**: {'; '.join(errors_out[:5])}")
 
-@router.post("/{workspace_id}/files/upload")
-async def upload_additional_workspace_files(
-    workspace_id: str,
-    files: list[UploadFile] = File(...),
-    paths: str = Form(default="[]"),
-    overwrite: bool = Form(default=False),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    hist = list(ws.conversation_history_json or [])
+    hist.append({
+        "role": "assistant",
+        "content": "\n".join(lines),
+        "changed_files": [],
+        "previews": preview_cards,
+        "execution_plan": plan,
+        "status": "completed",
+        "task_id": task_obj.id,
+        "ts": utcnow_iso(),
+    })
+    ws.conversation_history_json = hist
+    workspace_service.sync_active_chat(db, ws, chat_id=chat_id, last_task_id=task_obj.id, commit=False)
+    db.commit()
+    await task_manager.update_status(db, task_obj, "completed", event_message="Project run & preview check completed.")
     try:
-        rel_paths = json.loads(paths) if paths else []
-        if not isinstance(rel_paths, list):
-            raise ValueError("paths must be a list")
+        await task_event_bus.broadcast(
+            user_id,
+            "agent_completed",
+            {
+                "workspace_id": ws.id,
+                "task_id": task_obj.id,
+                "chat_id": chat_id,
+                "status": "completed",
+                "summary": "Project run & preview check completed.",
+            },
+        )
     except Exception:
-        raise ValidationError("Invalid relative paths metadata for file upload.")
+        pass
 
-    entries: list[tuple[str, bytes]] = []
+
+def _safe_workspace_agent_error(exc: Exception) -> str:
+    """Builds a safe, user-facing error message without leaking secrets or full host paths."""
+    exc_type = type(exc).__name__
+    if isinstance(exc, OSError):
+        reason = redact_secrets(str(getattr(exc, "strerror", "") or "file system access failed"))
+        win_err = getattr(exc, "winerror", None)
+        code_suffix = f" [WinError {win_err}]" if win_err is not None else ""
+        return f"Workspace file access error ({exc_type}{code_suffix}): {reason}"
+    raw = redact_secrets(str(exc))
+    raw = re.sub(r"[A-Za-z]:\\[^\s\"'<>|]+", "<workspace-path>", raw)
+    raw = re.sub(r"/(?:home|Users|var|etc|opt|srv|app|tmp)/[^\s\"'<>|]+", "<path>", raw)
+    raw = " ".join(raw.split())[:220]
+    if raw:
+        return f"Coding agent error ({exc_type}): {raw}"
+    return f"An unexpected error occurred while running the coding agent ({exc_type})."
+
+
+async def _run_workspace_agent_bg(
+    *,
+    workspace_id: str,
+    user_id: str,
+    task_id: str,
+    instruction: str,
+    active_file: Optional[str],
+    attached_paths: list[str],
+    chat_id: Optional[str] = None,
+    resume: bool = False,
+) -> None:
+    db = SessionLocal()
+    operation = "load_workspace"
+    ws_files_dir = None
     try:
-        for idx, up in enumerate(files):
-            rel = str(rel_paths[idx]) if idx < len(rel_paths) else (up.filename or f"file_{idx}")
-            entries.append((rel, await up.read()))
-        result = workspace_service.add_files_to_workspace(db, ws, entries, overwrite=overwrite)
-        return {
-            **result,
-            "workspace": WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-        }
+        ws = workspace_service.get_user_workspace(db, user_id, workspace_id)
+        try:
+            ws_files_dir = workspace_service.get_files_dir(user_id, workspace_id)
+        except Exception:
+            ws_files_dir = None
+        task_obj = task_manager.get_task(db, user_id, task_id)
+        if not resume and _RUN_PROJECT_RE.match(instruction or ""):
+            operation = "run_project_intent"
+            await _handle_run_project_chat_intent(
+                db, ws=ws, user_id=user_id, task_obj=task_obj, chat_id=chat_id
+            )
+            return
+        operation = "coding_agent_loop"
+        await coding_agent_loop.run(
+            db,
+            ws=ws,
+            user_id=user_id,
+            instruction=instruction,
+            active_file=active_file,
+            attached_paths=attached_paths,
+            existing_task=task_obj,
+            chat_id=chat_id,
+        )
+    except AscenException:
+        pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        err_path = sanitize_log_path(getattr(exc, "filename", None), ws_files_dir) if isinstance(exc, OSError) else "<none>"
+        err_msg = _safe_workspace_agent_error(exc)
+        logger.exception(
+            "Unexpected workspace agent error "
+            f"[ws={workspace_id[:8]} task={task_id[:8]} op={operation} path={err_path}]: "
+            f"{type(exc).__name__}: {redact_secrets(err_msg)}"
+        )
+        safe_msg = err_msg
+        resumable = False
+        try:
+            db.rollback()
+            task_obj = (
+                db.query(Task)
+                .filter(Task.id == task_id, Task.user_id == user_id)
+                .first()
+            )
+            if task_obj is not None:
+                resumable = bool(task_obj.checkpoint_json) and (task_obj.context_json or {}).get("mode") == "iterative_coding_loop"
+                if task_obj.status not in ("completed", "failed", "cancelled"):
+                    await task_manager.update_status(
+                        db,
+                        task_obj,
+                        "failed",
+                        error_message=safe_msg,
+                        event_message=safe_msg,
+                    )
+            ws_row = (
+                db.query(CodeWorkspace)
+                .filter(CodeWorkspace.id == workspace_id, CodeWorkspace.user_id == user_id)
+                .first()
+            )
+            if ws_row is not None:
+                target_chat_id = chat_id or ws_row.active_chat_id
+                target_chat = None
+                if target_chat_id:
+                    try:
+                        target_chat = workspace_service.get_workspace_chat(db, ws_row, target_chat_id)
+                    except Exception:
+                        target_chat = None
+                if target_chat is None:
+                    target_chat = workspace_service.ensure_active_chat(db, ws_row)
+                hist = list(
+                    ws_row.conversation_history_json
+                    if ws_row.active_chat_id == target_chat.id
+                    else (target_chat.messages_json or [])
+                )
+                already_recorded = any(
+                    isinstance(m, dict) and m.get("role") == "assistant" and m.get("task_id") == task_id
+                    for m in hist[-5:]
+                )
+                if not already_recorded:
+                    hist.append({
+                        "role": "assistant",
+                        "content": safe_msg,
+                        "changed_files": [],
+                        "status": "error",
+                        "task_id": task_id,
+                        "ts": utcnow_iso(),
+                    })
+                    if ws_row.active_chat_id == target_chat.id:
+                        ws_row.conversation_history_json = list(hist)
+                    workspace_service.sync_active_chat(
+                        db,
+                        ws_row,
+                        chat_id=target_chat.id,
+                        messages=hist,
+                        last_task_id=task_id,
+                        commit=True,
+                    )
+        except Exception as db_exc:
+            logger.exception(
+                f"Failed to persist terminal failed status [ws={workspace_id[:8]} task={task_id[:8]} op={operation}]: "
+                f"{type(db_exc).__name__}: {redact_secrets(str(db_exc))}"
+            )
+        try:
+            err_payload = {
+                "workspace_id": workspace_id,
+                "task_id": task_id,
+                "error": "internal_error",
+                "message": safe_msg,
+                "resumable": resumable,
+            }
+            if chat_id:
+                err_payload["chat_id"] = chat_id
+            await task_event_bus.broadcast(user_id, "agent_error", err_payload)
+        except Exception:
+            pass
     finally:
-        for up in files:
-            await up.close()
+        if _ACTIVE_WORKSPACE_RUNS.get(workspace_id) == task_id:
+            _ACTIVE_WORKSPACE_RUNS.pop(workspace_id, None)
+        db.close()
 
 
 @router.get("/{workspace_id}/agent/runs")
@@ -287,156 +417,6 @@ def list_workspace_agent_runs(
     return {"workspace_id": ws.id, "runs": runs}
 
 
-@router.post("/{workspace_id}/chat/clear", response_model=WorkspaceDetailResponse)
-def clear_workspace_chat(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    from app.services.workspace_service import utcnow_iso
-
-    profile = ws.profile_json or {}
-    ws.conversation_history_json = [
-        {
-            "role": "assistant",
-            "content": (
-                f"Started a fresh conversation thread for **{ws.name}** "
-                f"({len(ws.file_manifest_json or [])} files indexed). "
-                f"{profile.get('summary', '')} What would you like to build or fix next?"
-            ).strip(),
-            "changed_files": [],
-            "status": "ready",
-            "ts": utcnow_iso(),
-        }
-    ]
-    db.commit()
-    db.refresh(ws)
-    return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
-
-
-@router.post("/{workspace_id}/file/rename", response_model=WorkspaceDetailResponse)
-def rename_workspace_file(
-    workspace_id: str,
-    payload: WorkspaceFileRenameRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    workspace_service.rename_file(db, ws, payload.old_path, payload.new_path)
-    return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
-
-
-@router.post("/{workspace_id}/file/delete", response_model=WorkspaceDetailResponse)
-def delete_workspace_file(
-    workspace_id: str,
-    payload: WorkspaceFileDeleteRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    workspace_service.delete_file(db, ws, payload.path, confirmed=payload.confirmed)
-    return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
-
-
-@router.post("/{workspace_id}/edit", response_model=WorkspaceActionResponse)
-async def ai_edit_workspace(
-    workspace_id: str,
-    payload: WorkspaceEditRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    staged, verification, task_id, analyzed = await workspace_editor.stage_ai_edit(
-        db,
-        ws=ws,
-        user_id=current_user.id,
-        instruction=payload.instruction,
-        active_file=payload.active_file,
-        attached_paths=payload.attached_paths,
-    )
-    return WorkspaceActionResponse(
-        status="staged",
-        message=staged["summary"],
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-        verification=verification,
-        task_id=task_id,
-        analyzed_files=analyzed,
-    )
-
-
-async def _run_workspace_agent_bg(
-    *,
-    workspace_id: str,
-    user_id: str,
-    task_id: str,
-    instruction: str,
-    active_file: Optional[str],
-    attached_paths: list[str],
-    resume: bool = False,
-) -> None:
-    db = SessionLocal()
-    try:
-        ws = workspace_service.get_user_workspace(db, user_id, workspace_id)
-        task_obj = task_manager.get_task(db, user_id, task_id)
-        await coding_agent_loop.run(
-            db,
-            ws=ws,
-            user_id=user_id,
-            instruction=instruction,
-            active_file=active_file,
-            attached_paths=attached_paths,
-            existing_task=task_obj,
-        )
-    except AscenException:
-        # CodingAgentLoop already persisted terminal status, checkpoint, and emitted agent_error.
-        pass
-    except asyncio.CancelledError:
-        # Preserve external/shutdown cancellation semantics after finally cleanup.
-        raise
-    except Exception as exc:
-        logger.error(
-            f"Unexpected workspace agent error [ws={workspace_id[:8]} task={task_id[:8]}]: {type(exc).__name__}"
-        )
-        safe_msg = "An unexpected error occurred while running the coding agent."
-        try:
-            db.rollback()
-            task_obj = (
-                db.query(Task)
-                .filter(Task.id == task_id, Task.user_id == user_id)
-                .first()
-            )
-            if task_obj is not None and task_obj.status not in ("completed", "failed", "cancelled"):
-                await task_manager.update_status(
-                    db,
-                    task_obj,
-                    "failed",
-                    error_message=safe_msg,
-                    event_message=safe_msg,
-                )
-        except Exception as db_exc:
-            logger.error(
-                f"Failed to persist terminal failed status [task={task_id[:8]}]: {type(db_exc).__name__}"
-            )
-        try:
-            await task_event_bus.broadcast(
-                user_id,
-                "agent_error",
-                {
-                    "workspace_id": workspace_id,
-                    "task_id": task_id,
-                    "error": "internal_error",
-                    "message": safe_msg,
-                },
-            )
-        except Exception:
-            pass
-    finally:
-        if _ACTIVE_WORKSPACE_RUNS.get(workspace_id) == task_id:
-            _ACTIVE_WORKSPACE_RUNS.pop(workspace_id, None)
-        db.close()
-
-
 @router.post("/{workspace_id}/agent/run", status_code=status.HTTP_202_ACCEPTED)
 async def run_workspace_agent(
     workspace_id: str,
@@ -451,7 +431,11 @@ async def run_workspace_agent(
             detail="An AI agent task is already running on this workspace. Wait or stop it first.",
         )
 
-    # Create task synchronously so we can return task_id immediately
+    if payload.chat_id:
+        active_chat = workspace_service.activate_workspace_chat(db, ws, payload.chat_id)
+    else:
+        active_chat = workspace_service.ensure_active_chat(db, ws)
+
     task = task_manager.create_task(
         db,
         user_id=current_user.id,
@@ -461,20 +445,20 @@ async def run_workspace_agent(
         priority=1,
         project_id=ws.project_id,
         conversation_id=ws.conversation_id,
-        context_json={"workspace_id": ws.id, "mode": "iterative_coding_loop"},
+        context_json={"workspace_id": ws.id, "chat_id": active_chat.id, "mode": "iterative_coding_loop"},
     )
-    # Record initial user message in workspace history once
-    from app.services.workspace_service import utcnow_iso
-
     hist = list(ws.conversation_history_json or [])
     hist.append({
         "role": "user",
         "content": payload.instruction.strip(),
+        "attached_paths": list(payload.attached_paths or []),
         "changed_files": [],
         "status": "sent",
+        "task_id": task.id,
         "ts": utcnow_iso(),
     })
     ws.conversation_history_json = hist
+    workspace_service.sync_active_chat(db, ws, chat_id=active_chat.id, last_task_id=task.id, commit=False)
     db.commit()
 
     _ACTIVE_WORKSPACE_RUNS[workspace_id] = task.id
@@ -486,12 +470,13 @@ async def run_workspace_agent(
             instruction=payload.instruction.strip(),
             active_file=payload.active_file,
             attached_paths=list(payload.attached_paths or []),
+            chat_id=active_chat.id,
             resume=False,
         )
     )
     _BACKGROUND_TASKS.add(bg)
     bg.add_done_callback(_BACKGROUND_TASKS.discard)
-    return {"workspace_id": ws.id, "task_id": task.id, "status": "running"}
+    return {"workspace_id": ws.id, "chat_id": active_chat.id, "task_id": task.id, "status": "running"}
 
 
 @router.post("/{workspace_id}/agent/{task_id}/cancel")
@@ -506,8 +491,6 @@ async def cancel_workspace_agent(
     if (task.context_json or {}).get("workspace_id") not in (None, ws.id):
         raise NotFoundError("Task does not belong to this workspace.")
     cancelled = await task_manager.cancel_task(db, current_user.id, task_id)
-    # Do NOT pop _ACTIVE_WORKSPACE_RUNS here; the background task's finally block
-    # releases the workspace slot only after cancellation cleanup and DB writes finish.
     return {"workspace_id": ws.id, "task_id": cancelled.id, "status": cancelled.status}
 
 
@@ -522,6 +505,16 @@ async def resume_workspace_agent(
     task = task_manager.get_task(db, current_user.id, task_id)
     if (task.context_json or {}).get("workspace_id") not in (None, ws.id):
         raise NotFoundError("Task does not belong to this workspace.")
+    if task.status not in ("cancelled", "failed"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Task cannot be resumed from status '{task.status}'.",
+        )
+    if (task.context_json or {}).get("mode") != "iterative_coding_loop":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Task does not support checkpoint resume.",
+        )
     if ws.id in _ACTIVE_WORKSPACE_RUNS:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -529,6 +522,7 @@ async def resume_workspace_agent(
         )
 
     instruction = (task.checkpoint_json or {}).get("original_request") or task.description or ""
+    chat_id = (task.context_json or {}).get("chat_id") or ws.active_chat_id
     _ACTIVE_WORKSPACE_RUNS[ws.id] = task.id
     bg = asyncio.create_task(
         _run_workspace_agent_bg(
@@ -538,6 +532,7 @@ async def resume_workspace_agent(
             instruction=instruction,
             active_file=None,
             attached_paths=[],
+            chat_id=chat_id,
             resume=True,
         )
     )
@@ -642,37 +637,6 @@ def _build_ai_action_instruction(payload: WorkspaceAiActionRequest) -> str:
     return f"{templates[payload.action]}{snippet}{err}{extra}"
 
 
-@router.get("/{workspace_id}/summary")
-def get_workspace_summary(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return workspace_service.get_project_summary(ws)
-
-
-@router.get("/{workspace_id}/api-map")
-def get_workspace_api_map(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return workspace_service.get_project_api_map(ws)
-
-
-@router.get("/{workspace_id}/related")
-def get_workspace_related_files(
-    workspace_id: str,
-    path: str = Query(..., min_length=1, max_length=512),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return workspace_service.get_related_files(ws, path)
-
-
 @router.post("/{workspace_id}/ai-action", status_code=status.HTTP_202_ACCEPTED)
 async def run_workspace_ai_action(
     workspace_id: str,
@@ -704,17 +668,19 @@ async def run_workspace_ai_action(
             "target_path": payload.path,
         },
     )
-    from app.services.workspace_service import utcnow_iso
-
+    active_chat = workspace_service.ensure_active_chat(db, ws)
     hist = list(ws.conversation_history_json or [])
     hist.append({
         "role": "user",
         "content": f"[{payload.action.replace('_', ' ').title()}] {payload.path or ws.name}",
+        "attached_paths": [payload.path] if payload.path else [],
         "changed_files": [],
         "status": "sent",
+        "task_id": task.id,
         "ts": utcnow_iso(),
     })
     ws.conversation_history_json = hist
+    workspace_service.sync_active_chat(db, ws, chat_id=active_chat.id, last_task_id=task.id, commit=False)
     db.commit()
 
     _ACTIVE_WORKSPACE_RUNS[workspace_id] = task.id
@@ -726,6 +692,7 @@ async def run_workspace_ai_action(
             instruction=instruction,
             active_file=payload.path,
             attached_paths=[payload.path] if payload.path else [],
+            chat_id=active_chat.id,
             resume=False,
         )
     )
@@ -737,554 +704,3 @@ async def run_workspace_ai_action(
         "action": payload.action,
         "status": "running",
     }
-
-
-@router.get("/{workspace_id}/terminal/runtimes")
-def list_terminal_runtimes(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return terminal_service.list_runtimes()
-
-
-@router.get("/{workspace_id}/terminal/history")
-def list_terminal_history(
-    workspace_id: str,
-    limit: int = Query(default=30, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return {
-        "workspace_id": ws.id,
-        "executions": terminal_service.list_history(
-            db, user_id=current_user.id, workspace_id=ws.id, limit=limit
-        ),
-    }
-
-
-@router.post("/{workspace_id}/terminal/run")
-async def run_terminal_command(
-    workspace_id: str,
-    payload: WorkspaceTerminalRunRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await terminal_service.execute_command(
-        db,
-        ws=ws,
-        user_id=current_user.id,
-        command=payload.command,
-        runtime=payload.runtime,
-        timeout_seconds=payload.timeout_seconds,
-        allow_network=payload.allow_network,
-        approved=payload.approved,
-        approval_execution_id=payload.approval_execution_id,
-        command_hash=payload.command_hash,
-        task_id=payload.task_id,
-    )
-
-
-@router.post("/{workspace_id}/terminal/{execution_id}/cancel")
-async def cancel_terminal_command(
-    workspace_id: str,
-    execution_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await terminal_service.cancel_execution(
-        db,
-        user_id=current_user.id,
-        workspace_id=ws.id,
-        execution_id=execution_id,
-    )
-
-
-@router.post("/{workspace_id}/changes/apply-file", response_model=WorkspaceActionResponse)
-async def apply_single_workspace_change(
-    workspace_id: str,
-    payload: WorkspaceApplyFileRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    applied_path = workspace_service.apply_single_staged_file(
-        db,
-        ws,
-        rel_path=payload.path,
-        approved_deletion=payload.approved_deletion,
-        expected_base_hash=payload.expected_base_hash,
-    )
-    verification = None
-    if payload.run_verification:
-        files = workspace_service.read_all_files(ws)
-        verification = await universal_verifier.verify(
-            user_id=current_user.id,
-            files=files,
-            project_name=ws.name,
-            workspace_dir=None,
-            allow_network=False,
-        )
-        ws.last_verification_json = verification
-        db.commit()
-        db.refresh(ws)
-    return WorkspaceActionResponse(
-        status="applied",
-        message=f"Applied staged change for {applied_path}.",
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-        verification=verification,
-    )
-
-
-@router.post("/{workspace_id}/changes/reject-file", response_model=WorkspaceActionResponse)
-def reject_single_workspace_change(
-    workspace_id: str,
-    payload: WorkspaceRejectFileRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    rejected_path = workspace_service.reject_single_staged_file(
-        db,
-        ws,
-        rel_path=payload.path,
-    )
-    return WorkspaceActionResponse(
-        status="rejected",
-        message=f"Rejected staged change for {rejected_path}. Original file remains intact.",
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-    )
-
-
-@router.post("/{workspace_id}/changes/apply", response_model=WorkspaceActionResponse)
-async def apply_workspace_changes(
-    workspace_id: str,
-    payload: WorkspaceApplyRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    applied, skipped = workspace_service.apply_staged_changes(
-        db, ws, approved_deletions=payload.approved_deletions
-    )
-    verification = None
-    if payload.run_verification:
-        files = workspace_service.read_all_files(ws)
-        verification = await universal_verifier.verify(
-            user_id=current_user.id,
-            files=files,
-            project_name=ws.name,
-            workspace_dir=None,
-            allow_network=False,
-        )
-        ws.last_verification_json = verification
-        db.commit()
-        db.refresh(ws)
-
-    msg = f"Applied {len(applied)} change(s)."
-    if skipped:
-        msg += f" Skipped {len(skipped)} unapproved deletion(s)."
-    return WorkspaceActionResponse(
-        status="applied",
-        message=msg,
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-        verification=verification,
-    )
-
-
-@router.post("/{workspace_id}/changes/reject", response_model=WorkspaceActionResponse)
-def reject_workspace_changes(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    workspace_service.reject_staged_changes(db, ws)
-    return WorkspaceActionResponse(
-        status="rejected",
-        message="Pending changes rejected. Original files remain intact.",
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-    )
-
-
-@router.post("/{workspace_id}/changes/undo", response_model=WorkspaceActionResponse)
-async def undo_workspace_changes(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    restored = workspace_service.undo_last_change(db, ws)
-    files = workspace_service.read_all_files(ws)
-    verification = await universal_verifier.verify(
-        user_id=current_user.id,
-        files=files,
-        project_name=ws.name,
-        workspace_dir=None,
-        allow_network=False,
-    )
-    ws.last_verification_json = verification
-    db.commit()
-    db.refresh(ws)
-    return WorkspaceActionResponse(
-        status="undone",
-        message=f"Restored {len(restored)} file(s) from version history.",
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-        verification=verification,
-    )
-
-
-@router.post("/{workspace_id}/verify")
-async def verify_workspace(
-    workspace_id: str,
-    payload: WorkspaceVerifyRequest = WorkspaceVerifyRequest(),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    files = workspace_service.read_all_files(ws)
-    verification_approval: Optional[VerificationNetworkApproval] = None
-
-    # H2: Network-enabled verification ALWAYS requires two-step server-persisted single-use approval
-    if payload.allow_network:
-        files_digest = hashlib.sha256(
-            json.dumps(sorted(files.items()), ensure_ascii=False).encode("utf-8")
-        ).hexdigest()[:24]
-        expected_hash = hashlib.sha256(
-            f"{current_user.id}|{ws.id}|verify_outbound|{files_digest}".encode("utf-8")
-        ).hexdigest()[:32]
-        if not payload.approved:
-            req = VerificationNetworkApproval(
-                workspace_id=ws.id,
-                user_id=current_user.id,
-                allow_outbound_network=True,
-                request_hash=expected_hash,
-                status="awaiting_approval",
-            )
-            db.add(req)
-            db.commit()
-            db.refresh(req)
-            created_utc = req.created_at.replace(tzinfo=timezone.utc) if req.created_at.tzinfo is None else req.created_at
-            return {
-                "id": req.id,
-                "workspace_id": ws.id,
-                "status": "awaiting_approval",
-                "allow_outbound_network": True,
-                "request_hash": expected_hash,
-                "expires_at": (created_utc + timedelta(seconds=300)).isoformat(),
-                "message": "Explicit server-verified approval is required for outbound network verification.",
-            }
-        if not payload.approval_id or not payload.request_hash:
-            raise ValidationError("approval_id and request_hash are required for network-enabled verification.")
-        row = (
-            db.query(VerificationNetworkApproval)
-            .filter(
-                VerificationNetworkApproval.id == payload.approval_id,
-                VerificationNetworkApproval.user_id == current_user.id,
-                VerificationNetworkApproval.workspace_id == ws.id,
-            )
-            .first()
-        )
-        if not row:
-            raise NotFoundError("Pending network verification approval not found for this user and workspace.")
-        if row.status != "awaiting_approval":
-            raise ValidationError(f"Network verification approval cannot be used (current status: {row.status}).")
-        created_utc = row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at
-        if (datetime.now(timezone.utc) - created_utc) > timedelta(seconds=300):
-            row.status = "cancelled"
-            row.error_message = "Approval expired."
-            row.completed_at = datetime.now(timezone.utc)
-            db.commit()
-            raise ValidationError("Network verification approval has expired.")
-        if (
-            not hmac.compare_digest(payload.request_hash.strip(), row.request_hash)
-            or not hmac.compare_digest(expected_hash, row.request_hash)
-        ):
-            raise ValidationError("Network verification approval failed: workspace files or hash changed.")
-        claimed = (
-            db.query(VerificationNetworkApproval)
-            .filter(
-                VerificationNetworkApproval.id == row.id,
-                VerificationNetworkApproval.user_id == current_user.id,
-                VerificationNetworkApproval.workspace_id == ws.id,
-                VerificationNetworkApproval.status == "awaiting_approval",
-            )
-            .update({"status": "running", "approved_at": datetime.now(timezone.utc)}, synchronize_session=False)
-        )
-        db.commit()
-        if claimed != 1:
-            raise ValidationError("Network verification approval has already been used.")
-        verification_approval = row
-
-    ws_dir = None
-    avail = await universal_verifier.runner.detect_availability_async()
-    if avail.get("available"):
-        ws_dir = workspace_service.get_files_dir(current_user.id, ws.id)
-    verification = await universal_verifier.verify(
-        user_id=current_user.id,
-        files=files,
-        project_name=ws.name,
-        workspace_dir=ws_dir,
-        allow_network=payload.allow_network,
-    )
-    if verification_approval is not None:
-        verification_approval.status = "completed" if verification.get("passed") else "failed"
-        verification_approval.completed_at = datetime.now(timezone.utc)
-    ws.last_verification_json = verification
-    db.commit()
-    db.refresh(ws)
-    return WorkspaceActionResponse(
-        status="verified",
-        message=f"Verification finished: {verification.get('overall_status', 'COMPLETED')}.",
-        workspace=WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws)),
-        verification=verification,
-    )
-
-
-@router.get("/{workspace_id}/universal/analyze")
-async def analyze_workspace_universal(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    files = workspace_service.read_all_files(ws)
-    avail = await docker_runner.detect_availability_async()
-    local_images = await docker_runner.list_local_images_async() if avail.get("available") else set()
-    return analyze_project_universal(files, project_name=ws.name, local_images=local_images)
-
-
-@router.get("/{workspace_id}/runtimes")
-async def list_universal_runtimes(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    avail = await docker_runner.detect_availability_async()
-    local_images = await docker_runner.list_local_images_async() if avail.get("available") else None
-    return {
-        "docker": avail,
-        "runtimes": list_runtime_registry(local_images),
-    }
-
-
-@router.post("/{workspace_id}/runtimes/pull")
-async def pull_runtime_image(
-    workspace_id: str,
-    payload: RuntimePullRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    clean_img = payload.image.strip()
-    if not is_allowlisted_image(clean_img):
-        raise ValidationError(
-            f"Image '{clean_img}' is not in the approved ASCEN Engine runtime registry."
-        )
-    expected_hash = hashlib.sha256(f"{ws.id}|{current_user.id}|{clean_img}".encode("utf-8")).hexdigest()[:24]
-
-    if not payload.approved:
-        row = RuntimePullApproval(
-            workspace_id=ws.id,
-            user_id=current_user.id,
-            image=clean_img,
-            request_hash=expected_hash,
-            status="awaiting_approval",
-        )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-        expires = (row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at) + timedelta(seconds=300)
-        return {
-            "id": row.id,
-            "workspace_id": ws.id,
-            "image": clean_img,
-            "status": "awaiting_approval",
-            "request_hash": expected_hash,
-            "expires_at": expires.isoformat(),
-        }
-
-    if not payload.approval_id or not payload.request_hash:
-        raise ValidationError("approval_id and request_hash are required to pull an image.")
-    row = (
-        db.query(RuntimePullApproval)
-        .filter(
-            RuntimePullApproval.id == payload.approval_id,
-            RuntimePullApproval.user_id == current_user.id,
-            RuntimePullApproval.workspace_id == ws.id,
-        )
-        .first()
-    )
-    if not row:
-        raise NotFoundError("Pending image-pull approval not found for this user and workspace.")
-    if row.status != "awaiting_approval":
-        raise ValidationError(f"Image-pull approval cannot be used (current status: {row.status}).")
-    created_utc = row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at
-    if (datetime.now(timezone.utc) - created_utc) > timedelta(seconds=300):
-        row.status = "cancelled"
-        row.error_message = "Approval expired."
-        row.completed_at = datetime.now(timezone.utc)
-        db.commit()
-        raise ValidationError("Image-pull approval has expired.")
-    if (
-        not hmac.compare_digest(payload.request_hash.strip(), row.request_hash)
-        or not hmac.compare_digest(expected_hash, row.request_hash)
-        or row.image != clean_img
-    ):
-        raise ValidationError("Image-pull approval verification failed.")
-
-    claimed = (
-        db.query(RuntimePullApproval)
-        .filter(
-            RuntimePullApproval.id == row.id,
-            RuntimePullApproval.user_id == current_user.id,
-            RuntimePullApproval.workspace_id == ws.id,
-            RuntimePullApproval.status == "awaiting_approval",
-        )
-        .update({"status": "pulling"}, synchronize_session=False)
-    )
-    db.commit()
-    if claimed != 1:
-        raise ValidationError("Image-pull approval has already been used.")
-    res = await docker_runner.pull_allowlisted_image(clean_img)
-    row.status = res.get("status", "failed")
-    row.error_message = res.get("error_message")
-    row.completed_at = datetime.now(timezone.utc)
-    db.commit()
-    return {"id": row.id, "workspace_id": ws.id, **res}
-
-
-@router.get("/{workspace_id}/services")
-def list_workspace_services(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return {
-        "workspace_id": ws.id,
-        "services": service_manager.list_services(db, user_id=current_user.id, workspace_id=ws.id),
-    }
-
-
-@router.post("/{workspace_id}/services/start")
-async def start_workspace_service(
-    workspace_id: str,
-    payload: ServiceStartRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await service_manager.start_service(
-        db,
-        ws=ws,
-        user_id=current_user.id,
-        service_name=payload.service_name,
-        subdir=payload.subdir,
-        runtime=payload.runtime,
-        command=payload.command,
-        container_port=payload.container_port,
-        allow_inter_service_network=payload.allow_inter_service_network,
-        allow_outbound_network=payload.allow_outbound_network,
-        allow_loopback_preview=payload.allow_loopback_preview,
-        approved=payload.approved,
-        approval_service_id=payload.approval_service_id,
-        command_hash=payload.command_hash,
-    )
-
-
-@router.post("/{workspace_id}/services/{service_id}/stop")
-async def stop_workspace_service(
-    workspace_id: str,
-    service_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await service_manager.stop_service(
-        db, user_id=current_user.id, workspace_id=ws.id, service_id=service_id
-    )
-
-
-@router.post("/{workspace_id}/services/{service_id}/restart")
-async def restart_workspace_service(
-    workspace_id: str,
-    service_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await service_manager.restart_service(
-        db, user_id=current_user.id, workspace_id=ws.id, service_id=service_id
-    )
-
-
-@router.get("/{workspace_id}/services/{service_id}/logs")
-async def get_workspace_service_logs(
-    workspace_id: str,
-    service_id: str,
-    tail: int = Query(default=150, ge=10, le=500),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await service_manager.get_logs(
-        db, user_id=current_user.id, workspace_id=ws.id, service_id=service_id, tail=tail
-    )
-
-
-@router.get("/{workspace_id}/services/{service_id}/health")
-async def check_workspace_service_health(
-    workspace_id: str,
-    service_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await service_manager.check_health(
-        db, user_id=current_user.id, workspace_id=ws.id, service_id=service_id
-    )
-
-
-@router.get("/{workspace_id}/git-status")
-def get_workspace_git_status(
-    workspace_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return workspace_service.get_workspace_git_status(ws)
-
-
-@router.get("/{workspace_id}/download")
-def download_workspace_zip(
-    workspace_id: str,
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
-):
-    jwt_token = None
-    if authorization and authorization.lower().startswith("bearer "):
-        jwt_token = authorization.split(" ", 1)[1].strip()
-    elif token:
-        jwt_token = token
-    if not jwt_token:
-        raise AuthenticationError("Authentication required to download workspace.")
-    user = get_user_from_token(jwt_token, db)
-    ws = workspace_service.get_user_workspace(db, user.id, workspace_id)
-    zip_name, zip_bytes = workspace_service.export_zip(ws)
-    return Response(
-        content=zip_bytes,
-        media_type="application/zip",
-        headers={
-            "Content-Disposition": f'attachment; filename="{zip_name}"',
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "sandbox",
-            "Cache-Control": "no-store",
-        },
-    )

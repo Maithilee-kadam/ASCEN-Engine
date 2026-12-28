@@ -1,3 +1,4 @@
+import copy
 import difflib
 import hashlib
 import io
@@ -13,7 +14,8 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationError
-from app.database.models import CodeWorkspace, WorkspaceFileVersion
+from app.core.logging import logger
+from app.database.models import CodeWorkspace, WorkspaceConversation, WorkspaceFileVersion
 from app.sandbox.universal_verifier import detect_project_profile
 from app.services.project_intelligence import (
     build_api_map,
@@ -21,398 +23,58 @@ from app.services.project_intelligence import (
     search_files_literal,
     slice_file_lines,
 )
-
-MAX_WORKSPACE_FILES = 400
-MAX_SINGLE_FILE_BYTES = 1 * 1024 * 1024  # 1 MB per text source file
-MAX_TOTAL_WORKSPACE_BYTES = 15 * 1024 * 1024  # 15 MB total text workspace
-
-EXCLUDED_DIRS = {
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    ".venv",
-    "venv",
-    "env",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".next",
-    ".nuxt",
-    ".turbo",
-    "dist",
-    "build",
-    "target",
-    "out",
-    "coverage",
-    ".cache",
-    ".gradle",
-    ".idea",
-    ".vscode",
-    "bin",
-    "obj",
-}
-
-BLOCKED_EXTENSIONS = {
-    ".exe", ".dll", ".so", ".dylib", ".bin", ".msi", ".bat", ".cmd",
-    ".ps1", ".com", ".scr", ".vbs", ".p12", ".pfx", ".pem", ".key",
-    ".jks", ".keystore", ".kdbx", ".db", ".sqlite", ".sqlite3",
-    ".zip", ".tar", ".gz", ".7z", ".rar", ".jar", ".war", ".class",
-    ".pyc", ".pyo", ".pyd", ".whl", ".iso", ".dmg",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".mp3", ".mp4",
-    ".wav", ".avi", ".mov", ".pdf", ".woff", ".woff2", ".ttf", ".eot",
-}
-
-ALLOWED_TEXT_EXTENSIONS = {
-    ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
-    ".java", ".kt", ".kts", ".go", ".rs", ".rb", ".php", ".c", ".h",
-    ".cpp", ".cc", ".hpp", ".cs", ".sql", ".html", ".htm", ".css",
-    ".scss", ".sass", ".less", ".svg", ".json", ".yaml", ".yml",
-    ".toml", ".ini", ".cfg", ".conf", ".xml", ".md", ".txt", ".csv",
-    ".sh", ".gradle", ".properties", ".gitignore", ".dockerignore",
-    ".env.example", ".editorconfig", ".eslintrc", ".prettierrc",
-}
-
-ALLOWED_EXTENSIONLESS = {
-    "dockerfile", "makefile", "procfile", "gemfile", "rakefile",
-    "license", "readme", "changelog", "gradlew", "cmakelists.txt",
-}
-
-SECRET_FILE_RE = re.compile(
-    r"(^|/)\.env($|\.(?!example$|sample$|template$).+)|"
-    r"credentials\.json$|secrets?\.(json|ya?ml|toml|txt|py)$|"
-    r"id_(rsa|ed25519|ecdsa|dsa)$|"
-    r"service[-_]?account.*\.json$",
-    re.IGNORECASE,
+from app.services.workspace.constants import (
+    ALLOWED_EXTENSIONLESS,
+    ALLOWED_TEXT_EXTENSIONS,
+    BLOCKED_EXTENSIONS,
+    CONFIG_NAMES,
+    ENTRY_POINT_NAMES,
+    EXCLUDED_DIRS,
+    EXT_LANGUAGE_MAP,
+    LARGE_DIFF_BYTES_THRESHOLD,
+    LARGE_DIFF_LINES_THRESHOLD,
+    MAX_SINGLE_FILE_BYTES,
+    MAX_TOTAL_WORKSPACE_BYTES,
+    MAX_WORKSPACE_FILES,
+    SECRET_FILE_RE,
+    _SECRET_VALUE_PATTERNS,
 )
-
-# Secret redaction rules for both upload warning and outgoing AI context
-_SECRET_VALUE_PATTERNS = [
-    re.compile(r"sk-or-v1-[A-Za-z0-9\-_]{16,}"),
-    re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
-    re.compile(r"AIza[A-Za-z0-9\-_]{20,}"),
-    re.compile(r"AQ\.[A-Za-z0-9\-_]{16,}"),
-    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bco-[A-Za-z0-9\-_]{16,}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-    re.compile(r"\beyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b"),
-]
-
-EXT_LANGUAGE_MAP = {
-    ".py": "python", ".pyi": "python",
-    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
-    ".ts": "typescript", ".tsx": "typescript",
-    ".java": "java", ".kt": "kotlin", ".kts": "kotlin",
-    ".go": "go", ".rs": "rust", ".rb": "ruby", ".php": "php",
-    ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
-    ".cs": "csharp", ".sql": "sql",
-    ".html": "xml", ".htm": "xml", ".xml": "xml", ".svg": "xml",
-    ".css": "css", ".scss": "scss", ".sass": "scss", ".less": "less",
-    ".json": "json", ".yaml": "yaml", ".yml": "yaml",
-    ".toml": "ini", ".ini": "ini", ".cfg": "ini", ".properties": "properties",
-    ".md": "markdown", ".txt": "plaintext", ".csv": "plaintext", ".sh": "bash",
-}
-
-ENTRY_POINT_NAMES = {
-    "main.py", "app.py", "server.py", "manage.py", "wsgi.py", "asgi.py",
-    "index.js", "server.js", "app.js", "main.js", "main.jsx", "app.jsx",
-    "index.ts", "server.ts", "main.ts", "main.tsx", "app.tsx",
-    "index.html", "application.java", "main.go", "main.rs",
-}
-
-CONFIG_NAMES = {
-    "package.json", "requirements.txt", "pyproject.toml", "pipfile",
-    "pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "cargo.toml",
-    "composer.json", "tsconfig.json", "vite.config.js", "vite.config.ts",
-    "dockerfile", "docker-compose.yml", "docker-compose.yaml",
-    "application.properties", "application.yml", "application.yaml",
-    ".env.example", "readme.md",
-}
-
-
-def utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def redact_file_secrets(text: str) -> tuple[str, int]:
-    """Redacts known credential patterns before sending project snippets to any AI model."""
-    out = text or ""
-    hits = 0
-    for rx in _SECRET_VALUE_PATTERNS:
-        out, n = rx.subn("[REDACTED_SECRET]", out)
-        hits += n
-    return out, hits
-
-
-def detect_language(rel_path: str) -> str:
-    name_low = Path(rel_path).name.lower()
-    if name_low == "dockerfile":
-        return "dockerfile"
-    if name_low.endswith(".env.example"):
-        return "ini"
-    return EXT_LANGUAGE_MAP.get(Path(rel_path).suffix.lower(), "plaintext")
-
-
-def sanitize_workspace_rel_path(raw_path: str) -> str:
-    """Normalizes and strictly validates a relative workspace path (blocks traversal/drive/absolute)."""
-    if not raw_path or not isinstance(raw_path, str):
-        raise ValidationError("Invalid empty file path.")
-    if "\x00" in raw_path:
-        raise ValidationError("File path contains invalid null byte.")
-    normalized = raw_path.replace("\\", "/").strip()
-    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
-        raise ValidationError("Absolute file paths are not allowed.")
-    parts = [p for p in normalized.split("/") if p and p != "."]
-    if not parts or any(p == ".." for p in parts):
-        raise ValidationError("Path traversal is not allowed.")
-    for p in parts:
-        if len(p) > 160:
-            raise ValidationError("Filename segment is too long.")
-    return "/".join(parts)
-
-
-def check_exclusion_reason(rel_path: str, size_bytes: int) -> Optional[str]:
-    """Returns a clear exclusion reason string if a file should be excluded, else None."""
-    norm = rel_path.replace("\\", "/")
-    parts = [p for p in norm.split("/") if p]
-    if not parts:
-        return "Invalid empty path"
-    lower_parts = [p.lower() for p in parts]
-    filename = parts[-1]
-    fn_low = filename.lower()
-
-    # Directory exclusions
-    for p_low in lower_parts[:-1]:
-        if p_low in EXCLUDED_DIRS:
-            return f"Excluded directory ({p_low})"
-
-    # Secret files (.env, private keys, credentials)
-    if SECRET_FILE_RE.search(norm) or fn_low.endswith((".pem", ".key", ".pfx", ".p12", ".jks", ".keystore")):
-        return "Sensitive secret/credential file excluded for security"
-
-    # Special safe extensionless files
-    if fn_low in ALLOWED_EXTENSIONLESS or fn_low.endswith(".env.example"):
-        if size_bytes > MAX_SINGLE_FILE_BYTES:
-            return f"File exceeds {MAX_SINGLE_FILE_BYTES // 1024} KB text limit"
-        return None
-
-    # Check extension
-    ext = Path(fn_low).suffix
-    if ext in BLOCKED_EXTENSIONS:
-        return f"Binary, archive, executable, or restricted file type ({ext})"
-    if ext and ext not in ALLOWED_TEXT_EXTENSIONS:
-        return f"Unsupported or non-text file type ({ext})"
-    if not ext and fn_low not in ALLOWED_EXTENSIONLESS:
-        return "Unknown extensionless file excluded"
-    if size_bytes > MAX_SINGLE_FILE_BYTES:
-        return f"File exceeds {MAX_SINGLE_FILE_BYTES // 1024} KB limit"
-    return None
-
-
-def is_binary_bytes(data: bytes) -> bool:
-    if not data:
-        return False
-    return b"\x00" in data[:4096]
-
-
-def strip_common_root_prefix(paths: list[str]) -> str:
-    norm = [p.replace("\\", "/").lstrip("./") for p in paths if p.strip()]
-    roots = {p.split("/", 1)[0] for p in norm if "/" in p}
-    if len(roots) == 1:
-        root = next(iter(roots))
-        if all(p.startswith(root + "/") for p in norm):
-            return root + "/"
-    return ""
-
-
-def make_unified_diff(path: str, original: Optional[str], updated: Optional[str]) -> str:
-    orig_lines = (original or "").splitlines(keepends=True)
-    upd_lines = (updated or "").splitlines(keepends=True)
-    diff = difflib.unified_diff(
-        orig_lines,
-        upd_lines,
-        fromfile=f"a/{path}" if original is not None else "/dev/null",
-        tofile=f"b/{path}" if updated is not None else "/dev/null",
-        n=3,
-    )
-    return "".join(diff)
-
-
-LARGE_DIFF_LINES_THRESHOLD = 2000
-LARGE_DIFF_BYTES_THRESHOLD = 150_000
-
-
-def compute_diff_stats(
-    original: Optional[str],
-    updated: Optional[str],
-    *,
-    action: str = "update",
-    is_binary: bool = False,
-) -> dict[str, Any]:
-    """Computes exact Git-style line addition/deletion counts (never counts unchanged lines)."""
-    if is_binary:
-        return {"additions": 0, "deletions": 0, "is_binary": True, "is_large": False}
-    orig_str = "" if original is None else str(original)
-    upd_str = "" if updated is None else str(updated)
-    if "\x00" in orig_str or "\x00" in upd_str:
-        return {"additions": 0, "deletions": 0, "is_binary": True, "is_large": False}
-    if action == "create":
-        adds = len(upd_str.splitlines()) if upd_str else 0
-        return {
-            "additions": adds,
-            "deletions": 0,
-            "is_binary": False,
-            "is_large": adds > LARGE_DIFF_LINES_THRESHOLD or len(upd_str.encode("utf-8", errors="ignore")) > LARGE_DIFF_BYTES_THRESHOLD,
-        }
-    if action == "delete":
-        dels = len(orig_str.splitlines()) if orig_str else 0
-        return {
-            "additions": 0,
-            "deletions": dels,
-            "is_binary": False,
-            "is_large": dels > LARGE_DIFF_LINES_THRESHOLD or len(orig_str.encode("utf-8", errors="ignore")) > LARGE_DIFF_BYTES_THRESHOLD,
-        }
-    diff_lines = difflib.unified_diff(
-        orig_str.splitlines(),
-        upd_str.splitlines(),
-        n=0,
-        lineterm="",
-    )
-    additions = 0
-    deletions = 0
-    for ln in diff_lines:
-        if ln.startswith("+++") or ln.startswith("---") or ln.startswith("@@"):
-            continue
-        if ln.startswith("+"):
-            additions += 1
-        elif ln.startswith("-"):
-            deletions += 1
-    total_bytes = len(orig_str.encode("utf-8", errors="ignore")) + len(upd_str.encode("utf-8", errors="ignore"))
-    is_large = (additions + deletions) > LARGE_DIFF_LINES_THRESHOLD or total_bytes > LARGE_DIFF_BYTES_THRESHOLD
-    return {
-        "additions": additions,
-        "deletions": deletions,
-        "is_binary": False,
-        "is_large": is_large,
-    }
-
-
-def compute_staged_diff_summary(staged_json: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregates exact per-file and total diff statistics across all pending staged edits."""
-    if not staged_json or staged_json.get("status") != "pending":
-        return {
-            "total_files": 0,
-            "added_files": 0,
-            "modified_files": 0,
-            "deleted_files": 0,
-            "renamed_files": 0,
-            "total_additions": 0,
-            "total_deletions": 0,
-            "files": [],
-        }
-    added_files = 0
-    modified_files = 0
-    deleted_files = 0
-    renamed_files = 0
-    total_additions = 0
-    total_deletions = 0
-    files_out: list[dict[str, Any]] = []
-    for ed in staged_json.get("edits") or []:
-        path = str(ed.get("path") or "")
-        action = str(ed.get("action") or "update").lower()
-        if action == "create":
-            added_files += 1
-        elif action == "delete":
-            deleted_files += 1
-        elif action == "rename":
-            renamed_files += 1
-        else:
-            modified_files += 1
-        orig = ed.get("original_content")
-        upd = ed.get("updated_content")
-        stats = compute_diff_stats(orig, upd, action=action, is_binary=bool(ed.get("is_binary")))
-        total_additions += stats["additions"]
-        total_deletions += stats["deletions"]
-        base_hash = ed.get("base_hash")
-        if not base_hash and orig is not None:
-            base_hash = hashlib.sha256(str(orig).encode("utf-8")).hexdigest()[:32]
-        files_out.append({
-            "path": path,
-            "old_path": ed.get("old_path"),
-            "action": action,
-            "summary": ed.get("summary", ""),
-            "additions": stats["additions"],
-            "deletions": stats["deletions"],
-            "is_binary": stats["is_binary"],
-            "is_large": stats["is_large"],
-            "base_hash": base_hash,
-        })
-    return {
-        "total_files": len(files_out),
-        "added_files": added_files,
-        "modified_files": modified_files,
-        "deleted_files": deleted_files,
-        "renamed_files": renamed_files,
-        "total_additions": total_additions,
-        "total_deletions": total_deletions,
-        "files": files_out,
-    }
-
-
-def classify_file_role(rel_path: str) -> str:
-    low = rel_path.lower()
-    name = Path(low).name
-    if name in CONFIG_NAMES or name.endswith((".csproj", "config.js", "config.ts")):
-        return "config"
-    if name in ENTRY_POINT_NAMES:
-        return "entry"
-    if "test" in low or name.startswith("test_") or name.endswith((".test.js", ".test.jsx", ".spec.ts", ".spec.js")):
-        return "test"
-    if name.endswith(".md") or "docs/" in low or "documentation/" in low:
-        return "doc"
-    if any(k in low for k in ("model", "schema", "entity", "repository", "migration", ".sql")):
-        return "data"
-    if any(k in low for k in ("route", "router", "controller", "api/", "endpoint", "views.py")):
-        return "api"
-    if any(k in low for k in ("component", "pages/", "src/", "ui/", "templates/", ".jsx", ".tsx", ".css", ".html")):
-        return "frontend"
-    if any(k in low for k in ("service", "util", "helper", "core/", "lib/")):
-        return "service"
-    return "source"
+from app.services.workspace.diffing import (
+    check_exclusion_reason,
+    classify_file_role,
+    compute_diff_stats,
+    compute_staged_diff_summary,
+    detect_language,
+    is_binary_bytes,
+    make_unified_diff,
+    redact_file_secrets,
+    strip_common_root_prefix,
+    utcnow_iso,
+)
+from app.services.workspace.fs_store import (
+    get_files_dir as _fs_get_files_dir,
+    get_workspace_root as _fs_get_workspace_root,
+    is_reparse_or_symlink_safe,
+    is_symlink_or_reparse_point,
+    resolve_workspace_file as _fs_resolve_workspace_file,
+    safe_lstat,
+    safe_read_bytes,
+    sanitize_log_path,
+    sanitize_workspace_rel_path,
+)
 
 
 class WorkspaceService:
     """Secure, persistent workspace storage, project indexing, diffing, and versioning service."""
 
     def get_workspace_root(self, user_id: str, workspace_id: str) -> Path:
-        settings = get_settings()
-        safe_user = os.path.basename(user_id or "")
-        safe_ws = os.path.basename(workspace_id or "")
-        if not safe_user or safe_user != user_id or ".." in user_id:
-            raise ValidationError("Invalid user workspace scope.")
-        if not safe_ws or safe_ws != workspace_id or ".." in workspace_id:
-            raise ValidationError("Invalid workspace identifier.")
-        base = settings.storage_path.resolve()
-        ws_root = (base / safe_user / "workspaces" / safe_ws).resolve()
-        try:
-            ws_root.relative_to(base)
-        except ValueError:
-            raise ValidationError("Workspace path escapes storage root.")
-        return ws_root
+        return _fs_get_workspace_root(user_id, workspace_id)
 
     def get_files_dir(self, user_id: str, workspace_id: str) -> Path:
-        return self.get_workspace_root(user_id, workspace_id) / "files"
+        return _fs_get_files_dir(user_id, workspace_id)
 
     def resolve_workspace_file(self, user_id: str, workspace_id: str, rel_path: str) -> tuple[str, Path]:
-        clean_rel = sanitize_workspace_rel_path(rel_path)
-        files_dir = self.get_files_dir(user_id, workspace_id).resolve()
-        target = (files_dir / clean_rel).resolve()
-        try:
-            target.relative_to(files_dir)
-        except ValueError:
-            raise ValidationError("Access outside workspace directory is denied.")
-        return clean_rel, target
+        return _fs_resolve_workspace_file(user_id, workspace_id, rel_path)
 
     def get_user_workspace(self, db: Session, user_id: str, workspace_id: str) -> CodeWorkspace:
         ws = (
@@ -437,20 +99,197 @@ class WorkspaceService:
             .first()
         )
 
+    @staticmethod
+    def _is_reparse_or_symlink(path: Path) -> bool:
+        """Returns True for symlinks, NTFS reparse points (incl. WSL/Docker LX symlinks), or un-lstat-able paths."""
+        return is_reparse_or_symlink_safe(path)
+
     def read_all_files(self, ws: CodeWorkspace) -> dict[str, str]:
         files_dir = self.get_files_dir(ws.user_id, ws.id)
         if not files_dir.exists():
             return {}
+        try:
+            root_resolved = files_dir.resolve()
+        except OSError as exc:
+            logger.warning(
+                "Could not resolve workspace files directory "
+                f"[ws={ws.id[:8]}]: {type(exc).__name__} "
+                f"({getattr(exc, 'winerror', None) or getattr(exc, 'errno', None) or 'n/a'})"
+            )
+            return {}
         out: dict[str, str] = {}
-        for item in sorted(files_dir.rglob("*")):
-            if not item.is_file() or item.is_symlink():
-                continue
-            rel = item.relative_to(files_dir).as_posix()
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        for root, dirs, filenames in os.walk(files_dir, topdown=True, followlinks=False):
+            root_path = Path(root)
+            safe_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d.lower() in EXCLUDED_DIRS:
+                    continue
+                dp = root_path / d
+                if self._is_reparse_or_symlink(dp):
+                    continue
+                try:
+                    dp.resolve().relative_to(root_resolved)
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        "Skipped inaccessible workspace directory "
+                        f"[ws={ws.id[:8]} path={sanitize_log_path(dp, files_dir)}]: "
+                        f"{type(exc).__name__} ({getattr(exc, 'winerror', None) or getattr(exc, 'errno', None) or 'n/a'})"
+                    )
+                    continue
+                safe_dirs.append(d)
+            dirs[:] = safe_dirs
+
+            for fname in sorted(filenames):
+                fpath = root_path / fname
+                try:
+                    st = safe_lstat(fpath)
+                except OSError as exc:
+                    logger.warning(
+                        "Skipped unreadable workspace entry "
+                        f"[ws={ws.id[:8]} path={sanitize_log_path(fpath, files_dir)}]: "
+                        f"{type(exc).__name__} ({getattr(exc, 'winerror', None) or getattr(exc, 'errno', None) or 'n/a'})"
+                    )
+                    continue
+                if (
+                    stat.S_ISLNK(st.st_mode)
+                    or not stat.S_ISREG(st.st_mode)
+                    or (getattr(st, "st_file_attributes", 0) & reparse_flag)
+                ):
+                    continue
+                try:
+                    resolved = fpath.resolve()
+                    resolved.relative_to(root_resolved)
+                    rel = fpath.relative_to(files_dir).as_posix()
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        "Skipped unsafe/unresolvable workspace file "
+                        f"[ws={ws.id[:8]} path={sanitize_log_path(fpath, files_dir)}]: "
+                        f"{type(exc).__name__}"
+                    )
+                    continue
+                if SECRET_FILE_RE.search(rel):
+                    continue
+                try:
+                    raw = safe_read_bytes(resolved)
+                    if b"\x00" in raw[:1024]:
+                        continue
+                    out[rel] = raw.decode("utf-8", errors="replace")
+                except OSError as exc:
+                    logger.warning(
+                        "Failed reading workspace file "
+                        f"[ws={ws.id[:8]} path={sanitize_log_path(fpath, files_dir)}]: "
+                        f"{type(exc).__name__} ({getattr(exc, 'winerror', None) or getattr(exc, 'errno', None) or 'n/a'})"
+                    )
+                    continue
+                except Exception as exc:
+                    logger.warning(
+                        "Failed decoding workspace file "
+                        f"[ws={ws.id[:8]} path={sanitize_log_path(fpath, files_dir)}]: "
+                        f"{type(exc).__name__}"
+                    )
+                    continue
+        return dict(sorted(out.items()))
+
+    def read_files_for_detection(
+        self,
+        ws: CodeWorkspace,
+        *,
+        max_files: int = 2000,
+        max_file_bytes: int = 512 * 1024,
+        max_depth: int = 12,
+    ) -> tuple[dict[str, str], dict[str, Any]]:
+        """Safely scans workspace files for Layer 1 detection without executing code or reading secrets."""
+        from app.services.project_detectors import (
+            IGNORED_DIRS,
+            is_ignored_path,
+            is_secret_path,
+        )
+
+        files_dir = self.get_files_dir(ws.user_id, ws.id)
+        meta: dict[str, Any] = {
+            "skipped_secrets": [],
+            "skipped_oversized": [],
+            "skipped_symlinks": 0,
+            "skipped_depth": 0,
+            "skipped_binary": 0,
+            "truncated_by_limit": False,
+        }
+        if not files_dir.exists():
+            return {}, meta
+
+        root_resolved = files_dir.resolve()
+        out: dict[str, str] = {}
+        for root, dirs, filenames in os.walk(files_dir, topdown=True, followlinks=False):
+            root_path = Path(root)
             try:
-                out[rel] = item.read_text(encoding="utf-8", errors="replace")
-            except Exception:
+                rel_dir = root_path.relative_to(files_dir)
+                depth = len(rel_dir.parts)
+            except ValueError:
+                dirs[:] = []
                 continue
-        return out
+
+            if depth >= max_depth:
+                meta["skipped_depth"] += len(filenames)
+                dirs[:] = []
+                continue
+
+            # Prune ignored and symlinked directories before descending
+            safe_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d.lower() in IGNORED_DIRS:
+                    continue
+                dp = root_path / d
+                if self._is_reparse_or_symlink(dp):
+                    meta["skipped_symlinks"] += 1
+                    continue
+                try:
+                    dp.resolve().relative_to(root_resolved)
+                except (OSError, ValueError):
+                    meta["skipped_symlinks"] += 1
+                    continue
+                safe_dirs.append(d)
+            dirs[:] = safe_dirs
+
+            for fname in sorted(filenames):
+                if len(out) >= max_files:
+                    meta["truncated_by_limit"] = True
+                    dirs[:] = []
+                    break
+                fpath = root_path / fname
+                if self._is_reparse_or_symlink(fpath):
+                    meta["skipped_symlinks"] += 1
+                    continue
+                try:
+                    resolved = fpath.resolve()
+                    resolved.relative_to(root_resolved)
+                except (OSError, ValueError):
+                    meta["skipped_symlinks"] += 1
+                    continue
+
+                rel = fpath.relative_to(files_dir).as_posix()
+                if is_secret_path(rel):
+                    meta["skipped_secrets"].append(rel)
+                    continue
+                if is_ignored_path(rel):
+                    meta["skipped_binary"] += 1
+                    continue
+                try:
+                    size = safe_lstat(fpath).st_size
+                except OSError:
+                    continue
+                if size > max_file_bytes:
+                    meta["skipped_oversized"].append(rel)
+                    continue
+                try:
+                    raw = safe_read_bytes(fpath)
+                    if b"\x00" in raw[:1024]:
+                        meta["skipped_binary"] += 1
+                        continue
+                    out[rel] = raw.decode("utf-8", errors="replace")
+                except Exception:
+                    continue
+        return out, meta
 
     def build_project_index(self, files: dict[str, str], name: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Builds structured file manifest + dynamic architecture profile without calling an LLM."""
@@ -592,6 +431,7 @@ class WorkspaceService:
         ]
         db.commit()
         db.refresh(ws)
+        self.ensure_active_chat(db, ws)
         return ws
 
     def ingest_zip(
@@ -894,9 +734,16 @@ class WorkspaceService:
         reason = check_exclusion_reason(clean_rel, 0)
         if reason:
             raise ValidationError(f"Access denied for '{clean_rel}': {reason}")
-        if not target.exists() or not target.is_file() or target.is_symlink():
+        if self._is_reparse_or_symlink(target):
             raise NotFoundError(f"File '{clean_rel}' not found in workspace.")
-        raw = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            if not target.exists() or not target.is_file():
+                raise NotFoundError(f"File '{clean_rel}' not found in workspace.")
+            raw = target.read_text(encoding="utf-8", errors="replace")
+        except NotFoundError:
+            raise
+        except OSError:
+            raise ValidationError(f"File '{clean_rel}' could not be accessed.")
         redacted, hits = redact_file_secrets(raw)
         char_cap = int(max_chars if max_chars is not None else get_settings().AGENT_MAX_TOOL_OUTPUT_CHARS)
         sliced = slice_file_lines(redacted, start_line=start_line, end_line=end_line, max_chars=char_cap)
@@ -1092,7 +939,16 @@ class WorkspaceService:
         staged_map = self._staged_edits_map(ws)
         staged_entry = staged_map.get(clean_rel)
 
-        if target.exists() and target.is_file():
+        try:
+            if is_symlink_or_reparse_point(target):
+                raise ValidationError(f"Symlink access is denied for '{clean_rel}'.")
+            file_exists = target.is_file()
+        except FileNotFoundError:
+            file_exists = False
+        except OSError:
+            raise ValidationError(f"File '{clean_rel}' could not be accessed.")
+
+        if file_exists:
             content = target.read_text(encoding="utf-8", errors="replace")
         elif staged_entry and staged_entry.get("action") == "create":
             content = ""
@@ -1393,6 +1249,7 @@ class WorkspaceService:
             }
         )
         ws.conversation_history_json = hist
+        self.sync_active_chat(db, ws, commit=False)
         db.commit()
         self._reindex(db, ws)
         return applied, skipped_deletions
@@ -1413,6 +1270,7 @@ class WorkspaceService:
             }
         )
         ws.conversation_history_json = hist
+        self.sync_active_chat(db, ws, commit=False)
         db.commit()
         db.refresh(ws)
 
@@ -1508,6 +1366,7 @@ class WorkspaceService:
             "ts": utcnow_iso(),
         })
         ws.conversation_history_json = hist
+        self.sync_active_chat(db, ws, commit=False)
         db.commit()
         self._reindex(db, ws)
         return clean_rel
@@ -1543,6 +1402,7 @@ class WorkspaceService:
             "ts": utcnow_iso(),
         })
         ws.conversation_history_json = hist
+        self.sync_active_chat(db, ws, commit=False)
         db.commit()
         db.refresh(ws)
         return clean_target
@@ -1594,6 +1454,7 @@ class WorkspaceService:
             }
         )
         ws.conversation_history_json = hist
+        self.sync_active_chat(db, ws, commit=False)
         db.commit()
         self._reindex(db, ws)
         return restored
@@ -1632,7 +1493,286 @@ class WorkspaceService:
             "updated_at": ws.updated_at,
         }
 
+    def _initial_greeting_message(self, ws: CodeWorkspace) -> dict[str, Any]:
+        profile = ws.profile_json or {}
+        return {
+            "role": "assistant",
+            "content": (
+                f"Started a fresh conversation thread for **{ws.name}** "
+                f"({len(ws.file_manifest_json or [])} files indexed). "
+                f"{profile.get('summary', '')} What would you like to build or fix next?"
+            ).strip(),
+            "changed_files": [],
+            "status": "ready",
+            "ts": utcnow_iso(),
+        }
+
+    def _auto_chat_title(self, messages: list[dict[str, Any]], fallback: str = "New Chat") -> str:
+        for msg in messages or []:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                clean = " ".join(str(msg.get("content") or "").strip().split())
+                if clean:
+                    return (clean[:56] + "...") if len(clean) > 59 else clean
+        return fallback
+
+    def ensure_active_chat(self, db: Session, ws: CodeWorkspace) -> WorkspaceConversation:
+        if ws.active_chat_id:
+            existing = (
+                db.query(WorkspaceConversation)
+                .filter(
+                    WorkspaceConversation.id == ws.active_chat_id,
+                    WorkspaceConversation.workspace_id == ws.id,
+                    WorkspaceConversation.user_id == ws.user_id,
+                )
+                .first()
+            )
+            if existing is not None:
+                return existing
+
+        latest = (
+            db.query(WorkspaceConversation)
+            .filter(
+                WorkspaceConversation.workspace_id == ws.id,
+                WorkspaceConversation.user_id == ws.user_id,
+            )
+            .order_by(WorkspaceConversation.updated_at.desc())
+            .first()
+        )
+        if latest is not None:
+            ws.active_chat_id = latest.id
+            ws.conversation_history_json = list(latest.messages_json or [])
+            ws.staged_changes_json = (
+                copy.deepcopy(latest.staged_changes_json) if latest.staged_changes_json else None
+            )
+            db.commit()
+            db.refresh(ws)
+            return latest
+
+        initial_msgs = list(ws.conversation_history_json or [])
+        if not initial_msgs:
+            initial_msgs = [self._initial_greeting_message(ws)]
+        chat = WorkspaceConversation(
+            workspace_id=ws.id,
+            user_id=ws.user_id,
+            title=self._auto_chat_title(initial_msgs, fallback="New Chat"),
+            messages_json=initial_msgs,
+            staged_changes_json=(
+                copy.deepcopy(ws.staged_changes_json) if ws.staged_changes_json else None
+            ),
+        )
+        db.add(chat)
+        db.flush()
+        ws.active_chat_id = chat.id
+        ws.conversation_history_json = initial_msgs
+        db.commit()
+        db.refresh(chat)
+        db.refresh(ws)
+        return chat
+
+    def sync_active_chat(
+        self,
+        db: Session,
+        ws: CodeWorkspace,
+        *,
+        chat_id: Optional[str] = None,
+        messages: Optional[list[dict[str, Any]]] = None,
+        staged_changes: Optional[dict[str, Any]] = None,
+        update_staged: bool = False,
+        last_task_id: Optional[str] = None,
+        commit: bool = True,
+    ) -> WorkspaceConversation:
+        target_id = chat_id or ws.active_chat_id
+        chat = None
+        if target_id:
+            chat = (
+                db.query(WorkspaceConversation)
+                .filter(
+                    WorkspaceConversation.id == target_id,
+                    WorkspaceConversation.workspace_id == ws.id,
+                    WorkspaceConversation.user_id == ws.user_id,
+                )
+                .first()
+            )
+        if chat is None:
+            chat = self.ensure_active_chat(db, ws)
+
+        if messages is not None:
+            chat.messages_json = list(messages)
+        elif chat.id == ws.active_chat_id:
+            chat.messages_json = list(ws.conversation_history_json or [])
+
+        if update_staged:
+            chat.staged_changes_json = copy.deepcopy(staged_changes) if staged_changes else None
+        elif chat.id == ws.active_chat_id:
+            chat.staged_changes_json = (
+                copy.deepcopy(ws.staged_changes_json) if ws.staged_changes_json else None
+            )
+
+        if last_task_id:
+            chat.last_task_id = last_task_id
+
+        if chat.title in ("New Chat", "Initial Chat", "New Conversation"):
+            auto = self._auto_chat_title(chat.messages_json or [], fallback=chat.title)
+            if auto != chat.title:
+                chat.title = auto
+
+        chat.updated_at = datetime.now(timezone.utc)
+        if commit:
+            db.commit()
+            db.refresh(chat)
+        return chat
+
+    def serialize_chat_summary(self, chat: WorkspaceConversation) -> dict[str, Any]:
+        staged = chat.staged_changes_json or {}
+        return {
+            "id": chat.id,
+            "workspace_id": chat.workspace_id,
+            "title": chat.title,
+            "message_count": len(chat.messages_json or []),
+            "has_staged_changes": staged.get("status") == "pending",
+            "last_task_id": chat.last_task_id,
+            "created_at": chat.created_at,
+            "updated_at": chat.updated_at,
+        }
+
+    def list_workspace_chats(
+        self, db: Session, ws: CodeWorkspace, query: Optional[str] = None
+    ) -> list[WorkspaceConversation]:
+        self.ensure_active_chat(db, ws)
+        rows = (
+            db.query(WorkspaceConversation)
+            .filter(
+                WorkspaceConversation.workspace_id == ws.id,
+                WorkspaceConversation.user_id == ws.user_id,
+            )
+            .order_by(WorkspaceConversation.updated_at.desc())
+            .all()
+        )
+        q = (query or "").strip().lower()
+        if not q:
+            return rows
+        matched: list[WorkspaceConversation] = []
+        for row in rows:
+            if q in (row.title or "").lower():
+                matched.append(row)
+                continue
+            if any(q in str(m.get("content") or "").lower() for m in (row.messages_json or [])):
+                matched.append(row)
+        return matched
+
+    def get_workspace_chat(
+        self, db: Session, ws: CodeWorkspace, chat_id: str
+    ) -> WorkspaceConversation:
+        chat = (
+            db.query(WorkspaceConversation)
+            .filter(
+                WorkspaceConversation.id == chat_id,
+                WorkspaceConversation.workspace_id == ws.id,
+                WorkspaceConversation.user_id == ws.user_id,
+            )
+            .first()
+        )
+        if not chat:
+            raise NotFoundError("Workspace conversation not found.")
+        return chat
+
+    def create_workspace_chat(
+        self, db: Session, ws: CodeWorkspace, *, title: Optional[str] = None
+    ) -> WorkspaceConversation:
+        if ws.active_chat_id:
+            self.sync_active_chat(db, ws, commit=False)
+        initial_msgs = [self._initial_greeting_message(ws)]
+        clean_title = (title or "").strip()[:200] or "New Chat"
+        chat = WorkspaceConversation(
+            workspace_id=ws.id,
+            user_id=ws.user_id,
+            title=clean_title,
+            messages_json=initial_msgs,
+            staged_changes_json=None,
+        )
+        db.add(chat)
+        db.flush()
+        ws.active_chat_id = chat.id
+        ws.conversation_history_json = list(initial_msgs)
+        ws.staged_changes_json = None
+        db.commit()
+        db.refresh(chat)
+        db.refresh(ws)
+        return chat
+
+    def activate_workspace_chat(
+        self, db: Session, ws: CodeWorkspace, chat_id: str
+    ) -> WorkspaceConversation:
+        if ws.active_chat_id and ws.active_chat_id != chat_id:
+            self.sync_active_chat(db, ws, commit=False)
+        target = self.get_workspace_chat(db, ws, chat_id)
+        ws.active_chat_id = target.id
+        ws.conversation_history_json = list(target.messages_json or [])
+        ws.staged_changes_json = (
+            copy.deepcopy(target.staged_changes_json) if target.staged_changes_json else None
+        )
+        db.commit()
+        db.refresh(target)
+        db.refresh(ws)
+        return target
+
+    def rename_workspace_chat(
+        self, db: Session, ws: CodeWorkspace, chat_id: str, title: str
+    ) -> WorkspaceConversation:
+        chat = self.get_workspace_chat(db, ws, chat_id)
+        clean = (title or "").strip()[:200]
+        if not clean:
+            raise ValidationError("Conversation title cannot be empty.")
+        chat.title = clean
+        db.commit()
+        db.refresh(chat)
+        return chat
+
+    def delete_workspace_chat(
+        self, db: Session, ws: CodeWorkspace, chat_id: str
+    ) -> None:
+        chat = self.get_workspace_chat(db, ws, chat_id)
+        was_active = ws.active_chat_id == chat.id
+        db.delete(chat)
+        db.flush()
+        if was_active:
+            ws.active_chat_id = None
+            next_chat = (
+                db.query(WorkspaceConversation)
+                .filter(
+                    WorkspaceConversation.workspace_id == ws.id,
+                    WorkspaceConversation.user_id == ws.user_id,
+                )
+                .order_by(WorkspaceConversation.updated_at.desc())
+                .first()
+            )
+            if next_chat is not None:
+                ws.active_chat_id = next_chat.id
+                ws.conversation_history_json = list(next_chat.messages_json or [])
+                ws.staged_changes_json = (
+                    copy.deepcopy(next_chat.staged_changes_json)
+                    if next_chat.staged_changes_json
+                    else None
+                )
+            else:
+                initial_msgs = [self._initial_greeting_message(ws)]
+                fresh = WorkspaceConversation(
+                    workspace_id=ws.id,
+                    user_id=ws.user_id,
+                    title="New Chat",
+                    messages_json=initial_msgs,
+                    staged_changes_json=None,
+                )
+                db.add(fresh)
+                db.flush()
+                ws.active_chat_id = fresh.id
+                ws.conversation_history_json = initial_msgs
+                ws.staged_changes_json = None
+        db.commit()
+        db.refresh(ws)
+
     def serialize_detail(self, db: Session, ws: CodeWorkspace) -> dict[str, Any]:
+        self.ensure_active_chat(db, ws)
         staged_map = self._staged_edits_map(ws)
         files_out: list[dict[str, Any]] = []
         seen_paths: set[str] = set()
@@ -1669,6 +1809,7 @@ class WorkspaceService:
             "description": ws.description,
             "project_id": ws.project_id,
             "conversation_id": ws.conversation_id,
+            "active_chat_id": ws.active_chat_id,
             "profile": ws.profile_json or {},
             "files": files_out,
             "excluded_files": ws.excluded_files_json or [],
