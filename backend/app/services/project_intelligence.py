@@ -1228,7 +1228,12 @@ def check_staged_integration(
                         related_fe or rev,
                     )
             elif is_component:
-                if not is_reachable:
+                rel_low = rel.replace("\\", "/").lower()
+                is_starter_ui_lib = any(
+                    seg in rel_low
+                    for seg in ("/components/gluestack/", "/components/reactbits/", "/components/ui/")
+                )
+                if not is_reachable and not is_starter_ui_lib:
                     _emit(
                         rel,
                         "unwired_component",

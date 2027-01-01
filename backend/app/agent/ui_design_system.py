@@ -375,8 +375,24 @@ export function FormControlLabel({ children, htmlFor, className = '', ...props }
   return <label htmlFor={htmlFor} className={`gs-label ${className}`.trim()} {...props}>{children}</label>;
 }
 
+export function FormControlLabelText({ children, className = '', ...props }) {
+  return <span className={className} {...props}>{children}</span>;
+}
+
+export function FormControlHelper({ children, className = '', ...props }) {
+  return <div className={`gs-helper-text ${className}`.trim()} {...props}>{children}</div>;
+}
+
+export function FormControlHelperText({ children, className = '', ...props }) {
+  return <span className={className} {...props}>{children}</span>;
+}
+
 export function FormControlError({ children, className = '', ...props }) {
   return <div className={`gs-error-text ${className}`.trim()} {...props}>{children}</div>;
+}
+
+export function FormControlErrorText({ children, className = '', ...props }) {
+  return <span className={className} {...props}>{children}</span>;
 }
 
 export function Button({ children, variant = 'solid', onPress, onClick, type = 'button', className = '', ...props }) {
@@ -404,13 +420,22 @@ export function InputField({ className = '', onChangeText, onChange, ...props })
   return <input className={`input-field ${className}`.trim()} onChange={handleChange} {...props} />;
 }
 
-export function Progress({ value = 0, className = '', style = {}, ...props }) {
+const _ProgressContext = React.createContext(0);
+
+export function Progress({ value = 0, children, className = '', style = {}, ...props }) {
   const pct = Math.max(0, Math.min(100, Number(value) || 0));
   return (
-    <div role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} className={`gs-progress ${className}`.trim()} style={style} {...props}>
-      <div className="gs-progress-fill" style={{ width: `${pct}%` }} />
-    </div>
+    <_ProgressContext.Provider value={pct}>
+      <div role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} className={`gs-progress ${className}`.trim()} style={style} {...props}>
+        {children || <div className="gs-progress-fill" style={{ width: `${pct}%` }} />}
+      </div>
+    </_ProgressContext.Provider>
   );
+}
+
+export function ProgressFilledTrack({ className = '', style = {}, ...props }) {
+  const pct = React.useContext(_ProgressContext);
+  return <div className={`gs-progress-fill ${className}`.trim()} style={{ width: `${pct}%`, ...style }} {...props} />;
 }
 
 export function Spinner({ className = '', style = {}, ...props }) {
@@ -973,9 +998,9 @@ def build_ui_enhancement_rules(
         else:
             lines.append(
                 "- **gluestack-ui design system:** On React Native/Expo use `@gluestack-ui/themed` (`Box`, `VStack`, `HStack`, `Heading`, `Text`, `Button`, `Input`, `Card`, `Badge`). "
-                "On React/Vite web, do NOT import `@gluestack-ui/themed` (it requires React Native); instead import the pre-wired web-compatible gluestack-ui primitives from `src/components/gluestack` (`Box`, `VStack`, `HStack`, `Heading`, `Text`, `Button`, `ButtonText`, `Input`, `InputField`, `FormControl`, `FormControlLabel`, `Card`, `Badge`, `Alert`, `Progress`, `Spinner` — matching "
-                f"{GLUESTACK_DOCS_URL}) "
-                "using the single active styling system (Tailwind OR complete plain CSS)."
+                "On React/Vite web, do NOT import `@gluestack-ui/themed` (it requires React Native); instead import ONLY from the pre-wired web-compatible exports in `src/components/gluestack/index.jsx` (`Box`, `VStack`, `HStack`, `Center`, `Divider`, `Grid`, `Heading`, `Text`, `Card`, `Badge`, `BadgeText`, `Alert`, `AlertText`, `FormControl`, `FormControlLabel`, `FormControlLabelText`, `FormControlHelper`, `FormControlHelperText`, `FormControlError`, `FormControlErrorText`, `Button`, `ButtonText`, `Input`, `InputField`, `Progress`, `ProgressFilledTrack`, `Spinner` — inspired by "
+                f"{GLUESTACK_DOCS_URL}). Do NOT import unlisted gluestack sub-components (such as `ModalBackdrop`, `Toast`, `SelectTrigger`, `SliderTrack`) unless you define and export them in `src/components/gluestack/index.jsx`, "
+                "and stick to the single active styling system (Tailwind OR complete plain CSS)."
             )
         lines.append(
             "- Ensure every interactive control has clear accessible labels, focus/pressed states, loading spinners, "

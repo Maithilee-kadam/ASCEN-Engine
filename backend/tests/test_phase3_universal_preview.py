@@ -169,6 +169,8 @@ def test_valid_preview_routing_and_health_verification(client, db_session):
         vdata = ver.json()
         assert vdata["verified"] is True
         assert vdata["preview_url"] == f"/api/v1/workspaces/{ws_id}/preview/{svc.id}/"
+        assert vdata["host_port"] == 45999
+        assert vdata["direct_url"] == "http://127.0.0.1:45999/"
         assert vdata["health_status"] == "healthy"
 
         # Proxy request routes strictly to 127.0.0.1:45999 and strips sensitive headers/redirects
@@ -507,3 +509,55 @@ def test_unified_live_port_preview_serves_service_and_pty_fallback(client, db_se
         )
         assert r_peer.status_code == 200
         assert mock_client.request.call_args.kwargs["url"] == "http://127.0.0.1:53304/"
+
+
+def test_verify_preview_health_flags_fatal_vite_export_error_despite_http_200(client, db_session):
+    headers, ws_id = _register_and_upload(client, "p3viteerr@example.com", {
+        "frontend/package.json": json.dumps({"scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}),
+        "frontend/src/main.jsx": "import App from './App';",
+    })
+    ws = db_session.query(CodeWorkspace).filter(CodeWorkspace.id == ws_id).first()
+    svc = _seed_running_service(
+        db_session, ws_id=ws.id, user_id=ws.user_id, service_name="frontend", subdir="frontend",
+        runtime="node", host_port=45444, container_port=3000,
+    )
+
+    ok_resp = MagicMock(status_code=200)
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=ok_resp)
+
+    vite_logs = (
+        "VITE v5.4.21 ready in 580 ms\n"
+        "\x1b[31m✘ [ERROR] No matching export in \"src/components/gluestack/index.jsx\" "
+        "for import \"ProgressFilledTrack\"\x1b[0m\n"
+    )
+    with patch.object(service_manager, "check_health", new=AsyncMock(return_value={"status": "running", "health_status": "healthy"})), \
+         patch.object(service_manager, "get_logs", new=AsyncMock(return_value={"id": svc.id, "status": "running", "logs": vite_logs})), \
+         patch("app.sandbox.preview_manager.httpx.AsyncClient", return_value=mock_client):
+        ver = client.post(f"/api/v1/workspaces/{ws_id}/previews/{svc.id}/verify", headers=headers)
+
+    assert ver.status_code == 200, ver.text
+    vdata = ver.json()
+    assert vdata["verified"] is False
+    assert vdata["preview_url"] is None
+    assert vdata["health_status"] == "unhealthy"
+    assert "ProgressFilledTrack" in (vdata["error_message"] or "")
+    assert "\x1b[" not in (vdata["error_message"] or "")
+
+
+def test_ensure_preview_router_basename_matches_singular_and_plural_preview():
+    import re
+    from app.sandbox.universal_verifier import ensure_preview_router_basename
+
+    updated, changed = ensure_preview_router_basename({
+        "frontend/src/main.jsx": "export const r = <BrowserRouter><App /></BrowserRouter>;\n"
+    })
+    assert changed == ["frontend/src/main.jsx"]
+    m = re.search(r"match\((/.+/)\)", updated["frontend/src/main.jsx"])
+    assert m, updated["frontend/src/main.jsx"]
+    py_pat = m.group(1).strip("/").replace("\\/", "/")
+    assert re.match(py_pat, "/api/v1/workspaces/ws123/live/3000/")
+    assert re.match(py_pat, "/api/v1/workspaces/ws123/preview/svc123/")
+    assert re.match(py_pat, "/api/v1/workspaces/ws123/previews/svc123/")

@@ -614,13 +614,16 @@ export default function InteractiveTerminal({
   const handleOpenLivePort = useCallback(
     async (p) => {
       if (!workspaceId || !p?.containerPort) return;
+      if (p.url) {
+        window.open(p.url, '_blank', 'noopener,noreferrer');
+        return;
+      }
       const unifiedUrl = `/api/v1/workspaces/${workspaceId}/live/${p.containerPort}/`;
       try {
         await api.createLivePortSession(workspaceId, p.containerPort);
         window.open(unifiedUrl, '_blank', 'noopener,noreferrer');
       } catch {
-        // Fallback to direct forwarded port only if live session endpoint is unreachable
-        if (p.url) window.open(p.url, '_blank', 'noopener,noreferrer');
+        // Live session endpoint unreachable and no direct forwarded port available
       }
     },
     [workspaceId]
@@ -796,7 +799,8 @@ export default function InteractiveTerminal({
           )}
           {activeSession &&
             Object.values(activeSession.detectedPorts || {}).map((p) => {
-              const unifiedUrl = `/api/v1/workspaces/${workspaceId}/live/${p.containerPort}/`;
+              const targetUrl =
+                p.url || `/api/v1/workspaces/${workspaceId}/live/${p.containerPort}/`;
               return (
                 <button
                   key={p.containerPort}
@@ -804,8 +808,8 @@ export default function InteractiveTerminal({
                   onClick={() => handleOpenLivePort(p)}
                   title={
                     p.needsHostFlag
-                      ? `Server bound to localhost only inside container — run with --host 0.0.0.0 (e.g. npm run dev -- --host 0.0.0.0) before opening ${unifiedUrl}`
-                      : `Open unified workspace preview → ${unifiedUrl}`
+                      ? `Server bound to localhost only inside container — run with --host 0.0.0.0 (e.g. npm run dev -- --host 0.0.0.0) before opening ${targetUrl}`
+                      : `Open preview → ${targetUrl}`
                   }
                   className={`ml-1 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono shrink-0 ${
                     p.needsHostFlag
@@ -813,7 +817,7 @@ export default function InteractiveTerminal({
                       : 'border-emerald-700/70 bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300'
                   }`}
                 >
-                  <span>{p.needsHostFlag ? `:${p.containerPort} (add --host)` : `:${p.containerPort}`}</span>
+                  <span>{p.needsHostFlag ? `:${p.containerPort} (add --host)` : p.hostPort ? `:${p.hostPort}` : `:${p.containerPort}`}</span>
                   <ExternalLink className="h-2.5 w-2.5" />
                 </button>
               );

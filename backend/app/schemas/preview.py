@@ -16,7 +16,9 @@ class PreviewInfo(BaseModel):
     health_status: str = "unknown"
     verified: bool = False
     preview_url: Optional[str] = None
+    direct_url: Optional[str] = None
     container_port: Optional[int] = None
+    host_port: Optional[int] = None
     http_status: Optional[int] = None
     last_health_check_at: Optional[str] = None
     error_message: Optional[str] = None

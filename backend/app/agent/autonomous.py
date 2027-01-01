@@ -1653,7 +1653,7 @@ class AutonomousAgentEngine:
             if step_key == "build_backend"
             else ("frontend" if step_key == "build_frontend" else "project")
         )
-        stack_rules = get_stack_rules(stack_hint, side)
+        stack_rules = get_stack_rules(stack_hint, side, goal=cleaned_goal)
         existing_cp = task_obj.checkpoint_json if isinstance(task_obj.checkpoint_json, dict) else {}
         completed_batches: list[str] = list(
             dict.fromkeys(str(k) for k in (existing_cp.get("completed_batches") or []) if k)
@@ -1673,10 +1673,15 @@ class AutonomousAgentEngine:
             mdl = last_rec.get("model_id") or existing_cp.get("model_id")
             if prov == "unknown" or mdl == "unknown":
                 prov, mdl = None, None
-            # Lightweight coding models under-generate on 6-file batches; cap to 3 files
-            # (and unknown first batches cap to 3 so silent lite fallbacks never start at 6).
+            configured_coding = (get_settings().GEMINI_CODING_MODEL or "").strip()
+            # Lightweight coding models under-generate on 6-file batches; cap to 3 files.
+            # When the configured primary coding model is full-capacity (e.g. gemini-2.5-flash),
+            # start at up to 6 files/batch to cut round trips roughly in half.
             cap: Optional[int] = None
-            if not mdl or is_lightweight_coding_model(mdl):
+            if mdl:
+                if is_lightweight_coding_model(mdl):
+                    cap = 3
+            elif not configured_coding or is_lightweight_coding_model(configured_coding):
                 cap = 3
             return compute_adaptive_batch_size(
                 provider=prov,
@@ -1725,7 +1730,9 @@ class AutonomousAgentEngine:
                     completed_batches.append(batch["key"])
                 continue
 
-            # Recalculate adaptive batch size before each batch; if reduced, split ONLY remaining pending targets
+            # Recalculate adaptive batch size before each batch; if reduced, split ONLY remaining pending targets.
+            # If capacity increased on a full-strength model, coalesce consecutive same-layer pending batches
+            # to eliminate unnecessary round trips.
             active_max_files = _active_batch_limit()
             if len(pending_targets) > active_max_files:
                 head_targets = pending_targets[:active_max_files]
@@ -1747,6 +1754,34 @@ class AutonomousAgentEngine:
                         "target_files": tail_targets,
                     },
                 )
+            elif len(pending_targets) < active_max_files and batch.get("layers"):
+                cur_layers = list(batch.get("layers") or [])
+                while batch_idx < len(batch_queue) and len(pending_targets) < active_max_files:
+                    nxt = batch_queue[batch_idx]
+                    if list(nxt.get("layers") or []) != cur_layers:
+                        break
+                    nxt_pending = [
+                        p for p in (nxt.get("target_files") or [])
+                        if p not in staging.files or p in pending_resume_trunc
+                    ]
+                    if not nxt_pending:
+                        batch_queue.pop(batch_idx)
+                        if nxt.get("key") and nxt["key"] not in completed_batches:
+                            completed_batches.append(nxt["key"])
+                        continue
+                    room = active_max_files - len(pending_targets)
+                    if len(nxt_pending) <= room:
+                        pending_targets.extend(nxt_pending)
+                        b_targets = list(pending_targets)
+                        batch_queue.pop(batch_idx)
+                    else:
+                        pending_targets.extend(nxt_pending[:room])
+                        b_targets = list(pending_targets)
+                        batch_queue[batch_idx] = {
+                            **nxt,
+                            "target_files": nxt_pending[room:],
+                        }
+                        break
 
             if len(batches) > 1 or b_targets:
                 prompt_for_batch = build_batch_prompt(
@@ -1773,6 +1808,11 @@ class AutonomousAgentEngine:
             batch_invalid: list[str] = []
             batch_quality_issues: list[dict[str, Any]] = []
             before_keys = set(staging.files.keys())
+            effective_batch_tokens = (
+                max(token_budget, 12000)
+                if cap == "code" and len(pending_targets) >= 4 and active_max_files >= 4
+                else token_budget
+            )
             try:
                 resp = await self.failover.execute_step_with_failover(
                     db=db,
@@ -1787,7 +1827,7 @@ class AutonomousAgentEngine:
                     completed_subtasks=list(completed_keys),
                     remaining_work=remaining_keys,
                     staging=staging,
-                    max_tokens=token_budget,
+                    max_tokens=effective_batch_tokens,
                     output_validator=(lambda txt: default_output_validator(txt, expect_files=True)),
                     failover_on_truncation=False,
                     budget_limits=step_limits,
@@ -2307,7 +2347,7 @@ class AutonomousAgentEngine:
                     completed_subtasks=list(completed_keys),
                     remaining_work=["save_verify_project"],
                     staging=staging,
-                    max_tokens=8000,
+                    max_tokens=12000,
                     output_validator=lambda txt: default_output_validator(txt, expect_files=True),
                     budget_limits=repair_limits,
                     expected_files=len(repair_expected_targets),

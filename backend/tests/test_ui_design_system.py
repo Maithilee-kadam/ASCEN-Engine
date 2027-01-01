@@ -287,8 +287,13 @@ def test_web_gluestack_rules_forbid_rn_import_and_require_rendering_components()
         {"frontend": "react-vite"},
     )
     gs = out["frontend/src/components/gluestack/index.jsx"]
-    for symbol in ("Box", "VStack", "HStack", "Heading", "Text", "Button", "InputField", "FormControl", "Card", "Badge", "Alert", "Progress", "Spinner"):
+    for symbol in (
+        "Box", "VStack", "HStack", "Heading", "Text", "Button", "InputField",
+        "FormControl", "FormControlLabelText", "FormControlHelper", "FormControlHelperText",
+        "FormControlErrorText", "Card", "Badge", "Alert", "Progress", "ProgressFilledTrack", "Spinner",
+    ):
         assert f"export function {symbol}" in gs
+    assert "Do NOT import unlisted gluestack sub-components" in rules
     assert ".gs-vstack" in out["frontend/src/index.css"]
 
 

@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     VALIDATE_GEMINI_ON_CREATE: bool = True
 
     # Agent Token & Turn Budgets
-    AGENT_MAX_TASK_TOKENS: int = 120000
+    AGENT_MAX_TASK_TOKENS: int = 240000
     AGENT_MAX_TURNS_PER_TASK: int = 24
     AGENT_MAX_USER_DAILY_TOKENS: int = 50000000
     AGENT_ESTIMATED_CHARS_PER_TOKEN: int = 4

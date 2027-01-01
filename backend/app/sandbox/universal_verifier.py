@@ -405,7 +405,7 @@ def ensure_single_react_router(files: dict[str, str]) -> tuple[dict[str, str], l
 def ensure_preview_router_basename(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
     """Deterministically adds a dynamic preview-proxy ``basename`` to ``<BrowserRouter>``
     so React Router apps do not strip ``/api/v1/workspaces/<id>/live/<port>`` or
-    ``/api/v1/workspaces/<id>/previews/<svc_id>`` on client-side redirects.
+    ``/api/v1/workspaces/<id>/preview/<svc_id>`` on client-side redirects.
 
     Safe and zero-impact when run standalone (``basename`` evaluates to ``undefined``).
     """
@@ -413,7 +413,7 @@ def ensure_preview_router_basename(files: dict[str, str]) -> tuple[dict[str, str
     changed: list[str] = []
     basename_expr = (
         "(typeof window !== 'undefined' ? "
-        "(window.location.pathname.match(/^(\\/api\\/v1\\/workspaces\\/[^/]+\\/(?:live\\/\\d+|previews\\/[^/]+))/) || [])[1] "
+        "(window.location.pathname.match(/^(\\/api\\/v1\\/workspaces\\/[^/]+\\/(?:live\\/\\d+|previews?\\/[^/]+))/) || [])[1] "
         ": undefined)"
     )
     for path in sorted(updated):

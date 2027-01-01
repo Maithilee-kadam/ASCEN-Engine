@@ -55,6 +55,30 @@ _INLINE_SCRIPT_RE = re.compile(
 _VITE_SETUP_WS_RE = re.compile(
     r"""(function\s+setupWebSocket\s*\([^)]*\)\s*\{)""",
 )
+_FATAL_FRONTEND_LOG_PATTERNS = (
+    re.compile(r"\[ERROR\]\s+No matching export in [^\n]+", re.IGNORECASE),
+    re.compile(r"Failed to resolve import [^\n]+", re.IGNORECASE),
+    re.compile(r"Pre-transform error:[^\n]+", re.IGNORECASE),
+    re.compile(r"Internal server error:[^\n]+", re.IGNORECASE),
+    re.compile(r"Cannot find module [^\n]+", re.IGNORECASE),
+    re.compile(r"Failed to scan for dependencies[^\n]*", re.IGNORECASE),
+)
+
+
+def _extract_fatal_frontend_log_error(logs_text: str) -> Optional[str]:
+    """Detects fatal Vite/esbuild bundler errors in container logs that leave index.html returning 200 OK."""
+    text = (logs_text or "").strip()
+    if not text:
+        return None
+    # Strip ANSI color sequences so regexes match cleanly
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    # Prefer the most specific [ERROR] line over generic wrapper headers
+    for pat in _FATAL_FRONTEND_LOG_PATTERNS:
+        matches = pat.findall(clean)
+        if matches:
+            snippet = " ".join(str(matches[-1]).split())
+            return redact_secrets(snippet)[:280]
+    return None
 
 
 def _rewrite_preview_payload(
@@ -593,6 +617,37 @@ class PreviewManager:
                     resp = await client.get(target_url)
                     http_status = int(resp.status_code)
                     if http_status < 500:
+                        if row.runtime in ("node", "javascript") or proj_type == "frontend":
+                            try:
+                                log_res = await service_manager.get_logs(
+                                    db, user_id=user_id, workspace_id=ws_id, service_id=svc_id, tail=80
+                                )
+                                fe_err = _extract_fatal_frontend_log_error(str((log_res or {}).get("logs") or ""))
+                            except Exception:
+                                fe_err = None
+                            if fe_err:
+                                msg = f"Frontend build/module error: {fe_err}"
+                                row.health_status = "unhealthy"
+                                row.error_message = redact_secrets(msg)[:300]
+                                db.commit()
+                                return PreviewInfo(
+                                    service_id=row.id,
+                                    workspace_id=row.workspace_id,
+                                    service_name=row.service_name,
+                                    app_root=row.subdir,
+                                    project_type=proj_type,
+                                    runtime=row.runtime,
+                                    framework=fw,
+                                    status="running",
+                                    health_status="unhealthy",
+                                    verified=False,
+                                    preview_url=None,
+                                    container_port=row.container_port,
+                                    http_status=http_status,
+                                    last_health_check_at=_utcnow_iso(),
+                                    error_message=row.error_message,
+                                    **meta_kwargs,
+                                )
                         row.health_status = "healthy"
                         row.error_message = None
                         db.commit()
@@ -608,7 +663,9 @@ class PreviewManager:
                             health_status="healthy",
                             verified=True,
                             preview_url=self._build_preview_url(ws_id, row.id),
+                            direct_url=f"http://127.0.0.1:{int(row.host_port)}/" if row.host_port else None,
                             container_port=row.container_port,
+                            host_port=int(row.host_port) if row.host_port else None,
                             http_status=http_status,
                             last_health_check_at=_utcnow_iso(),
                             **meta_kwargs,

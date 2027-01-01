@@ -21,7 +21,9 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
   const isFailed = state?.status === 'failed';
   const isStopped = state?.status === 'stopped' || state?.status === 'cancelled';
   const isAwaitingApproval = state?.status === 'awaiting_approval' && Boolean(state?.command_hash);
-  const isVerified = Boolean(state?.verified && isRunning && state?.preview_url);
+  const isVerified = Boolean(
+    state?.verified && isRunning && (state?.direct_url || state?.host_port || state?.preview_url)
+  );
 
   const fetchLogs = useCallback(async (serviceId) => {
     if (!workspaceId || !serviceId) return;
@@ -51,9 +53,16 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
         status: match.status || prev.status,
         health_status: match.health_status || prev.health_status,
         error_message: match.error_message ?? (match.status === 'running' ? null : prev.error_message),
-        verified: match.status === 'running' ? Boolean(prev.verified && prev.preview_url) : false,
+        verified: match.status === 'running' ? Boolean(prev.verified && (prev.direct_url || prev.host_port || prev.preview_url)) : false,
         preview_url: match.status === 'running' ? prev.preview_url : null,
+        direct_url:
+          match.status === 'running' && match.host_port
+            ? `http://127.0.0.1:${match.host_port}/`
+            : match.status === 'running'
+              ? prev.direct_url || null
+              : null,
         container_port: match.container_port || prev.container_port,
+        host_port: match.status === 'running' ? (match.host_port || prev.host_port || null) : null,
         command: match.command || prev.command,
         command_hash: match.command_hash || prev.command_hash,
         allow_inter_service_network:
@@ -77,6 +86,8 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
           setState((prev) => ({
             ...prev,
             ...verified,
+            host_port: verified.verified ? (verified.host_port ?? prev.host_port ?? null) : null,
+            direct_url: verified.verified ? (verified.direct_url ?? prev.direct_url ?? null) : null,
             command: verified.command || prev.command,
             command_hash: verified.command_hash || prev.command_hash,
             extra_env:
@@ -134,6 +145,8 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
           health_status: started.health_status || 'unhealthy',
           verified: false,
           preview_url: null,
+          direct_url: null,
+          host_port: null,
           error_message: started.error_message || 'Container failed to start.',
         }));
         setShowLogs(true);
@@ -182,6 +195,8 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
         command_hash: pending.command_hash || prev.command_hash,
         verified: false,
         preview_url: null,
+        direct_url: null,
+        host_port: null,
         error_message: "Fresh approval ready — click 'Approve & Run' to start this service.",
       }));
     } catch (err) {
@@ -191,19 +206,22 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
     }
   };
 
-  const displayPreviewUrl =
-    isVerified && state.container_port && workspaceId
-      ? `/api/v1/workspaces/${workspaceId}/live/${state.container_port}/`
-      : state.preview_url;
+  const directPreviewUrl =
+    isVerified && state.host_port
+      ? `http://127.0.0.1:${state.host_port}/`
+      : isVerified && state.direct_url
+        ? state.direct_url
+        : null;
+
+  const displayPreviewUrl = directPreviewUrl || state.preview_url;
 
   const handleOpenPreview = async () => {
-    if (!workspaceId || !state.service_id || !state.preview_url || busy) return;
+    if (!workspaceId || !state.service_id || !displayPreviewUrl || busy) return;
     setBusy('open');
     setActionError('');
     try {
-      if (state.container_port) {
-        await api.createLivePortSession(workspaceId, state.container_port);
-        window.open(displayPreviewUrl, '_blank', 'noopener,noreferrer');
+      if (directPreviewUrl) {
+        window.open(directPreviewUrl, '_blank', 'noopener,noreferrer');
       } else {
         await api.createPreviewSession(workspaceId, state.service_id);
         window.open(state.preview_url, '_blank', 'noopener,noreferrer');
@@ -227,6 +245,8 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
         health_status: res.health_status || 'stopped',
         verified: false,
         preview_url: null,
+        direct_url: null,
+        host_port: null,
         error_message: res.error_message || 'Stopped by user.',
       }));
     } catch (err) {
@@ -249,6 +269,8 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
           health_status: restarted.health_status || 'unhealthy',
           verified: false,
           preview_url: null,
+          direct_url: null,
+          host_port: null,
           error_message: restarted.error_message || 'Service failed to restart.',
         }));
         setShowLogs(true);
