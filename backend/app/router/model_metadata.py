@@ -160,6 +160,8 @@ def empty_conversation_status(conversation_id: Optional[str] = None) -> dict[str
         "status": "idle",
         "usage_source": "empty",
         "failover_history": [],
+        "daily_tokens_used": None,
+        "daily_tokens_limit": None,
     }
 
 
@@ -357,6 +359,11 @@ async def compute_conversation_token_status(
         remaining_context = max(context_limit - latest_context_consumed, 0)
         usage_pct = round(min((latest_context_consumed / context_limit) * 100.0, 100.0), 4)
 
+    from app.router.quota import quota_tracker
+
+    daily_used = quota_tracker.get_user_daily_tokens(db, user_id)
+    daily_limit = int(get_settings().AGENT_MAX_USER_DAILY_TOKENS)
+
     return {
         "conversation_id": conversation_id,
         "provider": active_provider,
@@ -374,6 +381,8 @@ async def compute_conversation_token_status(
         "status": "active",
         "usage_source": usage_source,
         "failover_history": latest_failover_history,
+        "daily_tokens_used": daily_used,
+        "daily_tokens_limit": daily_limit,
     }
 
 
@@ -589,7 +598,12 @@ async def enrich_model_configs_with_usage(
                             if cd_reason == "daily_quota"
                             else "Rate limit cooldown"
                         )
-                    elif not quota_tracker.has_quota(db, m.provider, m.daily_limit):
+                    elif not quota_tracker.has_quota(
+                        db,
+                        m.provider,
+                        m.daily_limit,
+                        model_id=m.model_id,
+                    ):
                         avail_status = "unavailable"
                         avail_reason = "Daily quota exhausted"
                     else:

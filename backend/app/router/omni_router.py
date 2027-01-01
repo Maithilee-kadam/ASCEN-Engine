@@ -1,7 +1,7 @@
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import (
@@ -23,6 +23,7 @@ from app.integrations.base import (
     ProviderRerankResponse,
     ToolDefinition,
 )
+from app.integrations.provider_catalog import is_non_text_generation_model
 from app.integrations.registry import ProviderRegistry, provider_registry
 from app.router.quota import QuotaTracker, quota_tracker
 from app.router.token_budget import (
@@ -161,6 +162,12 @@ class OmniRouter:
 
         with use_api_key_user(user_id):
             for cfg in candidates:
+                if capability in ("chat", "code", "reasoning", "vision") and is_non_text_generation_model(cfg.model_id):
+                    logger.info(
+                        f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: "
+                        f"incompatible non-text model for capability='{capability}'."
+                    )
+                    continue
                 if not is_provider_enabled(cfg.provider):
                     continue
                 provider = self.registry.get(cfg.provider)
@@ -188,7 +195,12 @@ class OmniRouter:
                         f"cooldown active ({int(rem_sec)}s remaining, reason={reason})."
                     )
                     continue
-                if not self.tracker.has_quota(db, cfg.provider, cfg.daily_limit):
+                if not self.tracker.has_quota(
+                    db,
+                    cfg.provider,
+                    cfg.daily_limit,
+                    model_id=cfg.model_id,
+                ):
                     had_quota_exhausted = True
                     logger.info(
                         f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: daily free quota exhausted."
@@ -368,6 +380,14 @@ class OmniRouter:
                                 is_daily_quota=exc.is_daily_quota,
                                 scope_provider=exc.scope_provider,
                             )
+                        elif exc.error_code in ("unsupported_model", "model_not_found"):
+                            mark_cooldown(
+                                cfg.provider,
+                                cfg.model_id,
+                                3600.0,
+                                is_daily_quota=False,
+                                scope_provider=False,
+                            )
                         self.tracker.record(
                             db,
                             provider=cfg.provider,
@@ -417,6 +437,159 @@ class OmniRouter:
 
             raise AllProvidersFailedError(
                 internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
+            )
+        finally:
+            self.budget.release_reservation(reservation)
+
+    async def route_chat_stream(
+        self,
+        db: Session,
+        messages: list[ChatMessage],
+        capability: str = "chat",
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: int = 1500,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Streams a chat turn via OmniRouter with failover before the first chunk.
+
+        - Preserves P0 non-text filtering, cooldowns, ALLOW_PAID_FALLBACK=False, and budgets.
+        - If a provider fails BEFORE emitting text, fails over seamlessly to the next free backup.
+        - If a provider fails AFTER emitting text, stops and yields a safe `partial_error` event
+          instead of stitching two different models' half-answers together.
+        - Providers without native streaming fall back automatically via `BaseAIProvider.stream_chat()`.
+        """
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(
+            db, capability, user_id=user_id
+        )
+        seen_pairs: set[tuple[str, str]] = {(c.provider, c.model_id) for c in eligible}
+        if capability in ("reasoning", "code"):
+            chat_eligible, c2, q2, r2 = self._select_eligible(db, "chat", user_id=user_id)
+            had_configured = had_configured or c2
+            had_quota_exhausted = had_quota_exhausted or q2
+            had_rate_limited = had_rate_limited or r2
+            for cfg_chat in chat_eligible:
+                pair = (cfg_chat.provider, cfg_chat.model_id)
+                if pair not in seen_pairs:
+                    eligible.append(cfg_chat)
+                    seen_pairs.add(pair)
+        if not eligible:
+            self._raise_if_none(
+                capability, had_configured, had_quota_exhausted, had_rate_limited
+            )
+
+        est_input = estimate_input_tokens(messages)
+        reservation = self.budget.check_and_reserve(
+            db,
+            user_id=user_id,
+            task_id=task_id,
+            estimated_input_tokens=est_input,
+            requested_max_output_tokens=max_tokens,
+            reserve_turn=True,
+        )
+        effective_max_tokens = reservation.effective_max_output_tokens or max_tokens
+        last_error: Optional[Exception] = None
+
+        try:
+            for idx, cfg in enumerate(eligible):
+                provider = self.registry.get(cfg.provider)
+                if provider is None or get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                    continue
+                was_fallback = idx > 0
+                emitted_any = False
+                final_response: Optional[ProviderChatResponse] = None
+                try:
+                    with use_api_key_user(user_id):
+                        async for evt in provider.stream_chat(
+                            messages=messages,
+                            model_id=cfg.model_id,
+                            timeout_seconds=cfg.timeout_seconds,
+                            temperature=temperature,
+                            max_tokens=effective_max_tokens,
+                        ):
+                            etype = evt.get("type")
+                            if etype == "chunk" and evt.get("text"):
+                                emitted_any = True
+                                yield {"type": "chunk", "text": str(evt["text"])}
+                            elif etype == "done" and evt.get("response") is not None:
+                                final_response = evt["response"]
+                    if final_response is not None:
+                        mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
+                        self.budget.reconcile_and_release(
+                            reservation,
+                            lambda: self.tracker.record(
+                                db,
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                capability=capability,
+                                tier=cfg.tier,
+                                user_id=user_id,
+                                conversation_id=conversation_id,
+                                task_id=task_id,
+                                tokens_in=final_response.tokens_in,
+                                tokens_out=final_response.tokens_out,
+                                tokens_thinking=final_response.tokens_thinking,
+                                tokens_cached=final_response.tokens_cached,
+                                latency_ms=final_response.latency_ms,
+                                success=True,
+                                was_fallback=was_fallback,
+                            ),
+                        )
+                        yield {"type": "done", "response": final_response}
+                        return
+                except BudgetExceededError:
+                    raise
+                except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                    last_error = exc
+                    if isinstance(exc, ProviderRateLimitError):
+                        mark_cooldown(
+                            cfg.provider,
+                            cfg.model_id,
+                            exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                            is_daily_quota=exc.is_daily_quota,
+                            scope_provider=exc.scope_provider,
+                        )
+                    elif exc.error_code in ("unsupported_model", "model_not_found"):
+                        mark_cooldown(
+                            cfg.provider,
+                            cfg.model_id,
+                            3600.0,
+                            is_daily_quota=False,
+                            scope_provider=False,
+                        )
+                    self.tracker.record(
+                        db,
+                        provider=cfg.provider,
+                        model_id=cfg.model_id,
+                        capability=capability,
+                        tier=cfg.tier,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        task_id=task_id,
+                        tokens_in=0,
+                        tokens_out=0,
+                        tokens_thinking=0,
+                        tokens_cached=0,
+                        success=False,
+                        error_code=exc.error_code,
+                        was_fallback=was_fallback,
+                    )
+                    logger.warning(
+                        f"OmniRouter stream failover [{cfg.provider}/{cfg.model_id}] "
+                        f"emitted={emitted_any}: {exc.internal_detail}"
+                    )
+                    if emitted_any:
+                        yield {
+                            "type": "partial_error",
+                            "message": exc.message,
+                            "error_code": exc.error_code,
+                        }
+                        return
+                    continue
+
+            raise AllProvidersFailedError(
+                internal_detail=f"All streaming candidates failed for {capability}. Last: {last_error}"
             )
         finally:
             self.budget.release_reservation(reservation)
@@ -572,8 +745,11 @@ class OmniRouter:
                             is_daily_quota=exc.is_daily_quota,
                             scope_provider=exc.scope_provider,
                         )
-                    elif exc.error_code == "tools_not_supported":
-                        saw_tools_unsupported = True
+                    elif exc.error_code in ("tools_not_supported", "unsupported_model", "model_not_found"):
+                        if exc.error_code == "tools_not_supported":
+                            saw_tools_unsupported = True
+                        else:
+                            saw_other_error = True
                         mark_cooldown(cfg.provider, cfg.model_id, 3600.0, is_daily_quota=False, scope_provider=False)
                     else:
                         saw_other_error = True
@@ -593,6 +769,10 @@ class OmniRouter:
                         success=False,
                         error_code=exc.error_code,
                         was_fallback=was_fallback,
+                    )
+                    logger.warning(
+                        f"OmniRouter tool failover trigger [{cfg.provider}/{cfg.model_id}] "
+                        f"attempt={attempt_num}: {exc.internal_detail}"
                     )
                     if on_attempt:
                         await on_attempt(
@@ -682,6 +862,167 @@ class OmniRouter:
                 )
                 logger.warning(f"Image failover [{cfg.provider}/{cfg.model_id}]: {exc.internal_detail}")
         raise AllProvidersFailedError(internal_detail=f"Image generation failed: {last_error}")
+
+    async def route_image_edit(
+        self,
+        db: Session,
+        prompt: str,
+        reference_image_bytes: bytes,
+        reference_mime_type: str,
+        *,
+        width: int = 768,
+        height: int = 768,
+        strength: float = 0.55,
+        allow_community_provider: bool = False,
+        user_id: Optional[str] = None,
+    ) -> ProviderImageResponse:
+        """Routes reference-photo transformation strictly to providers with `supports_image_edit=True`.
+
+        Guarantees:
+        - NEVER falls back silently to text-to-image models (e.g., FLUX.1 Schnell, Pollinations).
+        - NEVER sends a user's personal photo to community workers (e.g., AI Horde)
+          unless `allow_community_provider=True` is explicitly provided.
+        - Enforces ALLOW_PAID_FALLBACK=False and tracks usage honestly.
+        """
+        eligible, had_configured, had_quota_exhausted, had_rate_limited = self._select_eligible(
+            db, "image_generation", user_id=user_id
+        )
+        edit_candidates: list[tuple[ModelConfiguration, object]] = []
+        skipped_for_consent = False
+        for cfg in eligible:
+            prov = self.registry.get(cfg.provider)
+            if prov is None or not getattr(prov, "supports_image_edit", False):
+                continue
+            if getattr(prov, "requires_community_consent", False) and not allow_community_provider:
+                skipped_for_consent = True
+                continue
+            edit_candidates.append((cfg, prov))
+
+        if not edit_candidates:
+            if skipped_for_consent:
+                if had_quota_exhausted:
+                    msg = (
+                        "Cloudflare Workers AI reached its daily free quota (10,000 neurons). "
+                        "Try again after the daily UTC reset (00:00 UTC), add another free key in API Keys, "
+                        "or enable AI Horde community backup consent."
+                    )
+                elif had_rate_limited:
+                    msg = (
+                        "Cloudflare Workers AI is temporarily rate-limited (HTTP 429). "
+                        "Wait a moment and try again, or enable AI Horde community backup consent."
+                    )
+                else:
+                    msg = (
+                        "No private free reference-image provider is currently available. "
+                        "To use the free AI Horde community backup, please explicitly enable community worker consent."
+                    )
+                raise ProviderError(
+                    message=msg,
+                    status_code=503,
+                    error_code="community_consent_required",
+                    internal_detail="All available image_edit providers require explicit community consent.",
+                    retryable=False,
+                )
+            if had_quota_exhausted:
+                raise QuotaExhaustedError(
+                    internal_detail="All free-tier quotas exhausted for image_edit."
+                )
+            if had_rate_limited:
+                raise AllProvidersFailedError(
+                    message="Reference-image transformation services are temporarily rate-limited. Please try again shortly.",
+                    internal_detail="All compatible image_edit providers are on cooldown.",
+                )
+            raise ConfigurationError(
+                message=(
+                    "No compatible free reference-image transformation provider is configured. "
+                    "Regular text-to-image generation cannot be used as a fallback for photo transformation."
+                ),
+                internal_detail="No configured provider has supports_image_edit=True.",
+            )
+
+        last_error: Optional[Exception] = None
+        for idx, (cfg, provider) in enumerate(edit_candidates):
+            if get_active_cooldown(cfg.provider, cfg.model_id) is not None:
+                continue
+            try:
+                with use_api_key_user(user_id):
+                    res = await provider.edit_image(
+                        prompt=prompt,
+                        reference_image_bytes=reference_image_bytes,
+                        reference_mime_type=reference_mime_type,
+                        model_id=cfg.model_id,
+                        width=width,
+                        height=height,
+                        strength=strength,
+                        timeout_seconds=max(float(cfg.timeout_seconds or 90.0), 90.0),
+                    )
+                mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=res.model_id,
+                    capability="image_edit",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    latency_ms=res.latency_ms,
+                    success=True,
+                    was_fallback=idx > 0,
+                )
+                return res
+            except ProviderError as exc:
+                last_error = exc
+                if isinstance(exc, ProviderRateLimitError):
+                    mark_cooldown(
+                        cfg.provider,
+                        cfg.model_id,
+                        exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                        is_daily_quota=exc.is_daily_quota,
+                        scope_provider=exc.scope_provider,
+                    )
+                self.tracker.record(
+                    db,
+                    provider=cfg.provider,
+                    model_id=cfg.model_id,
+                    capability="image_edit",
+                    tier=cfg.tier,
+                    user_id=user_id,
+                    success=False,
+                    error_code=exc.error_code,
+                    was_fallback=idx > 0,
+                )
+                logger.warning(f"Image edit failover [{cfg.provider}/{cfg.model_id}]: {exc.internal_detail}")
+
+        if skipped_for_consent:
+            is_daily_limit = isinstance(last_error, ProviderRateLimitError) and last_error.is_daily_quota
+            is_rate_limit = isinstance(last_error, ProviderRateLimitError) and not last_error.is_daily_quota
+            if is_daily_limit:
+                msg = (
+                    "Cloudflare Workers AI reached its daily free quota (10,000 neurons). "
+                    "No new image was generated. Try again after 00:00 UTC, add another free key in API Keys, "
+                    "or enable AI Horde community backup consent."
+                )
+            elif is_rate_limit:
+                msg = (
+                    "Cloudflare Workers AI is temporarily rate-limited (HTTP 429). "
+                    "No new image was generated. Please wait a moment and try again, "
+                    "or enable AI Horde community backup consent."
+                )
+            else:
+                msg = (
+                    "Primary private image transformation failed. No new image was generated. "
+                    "Enable community worker consent to allow the free AI Horde backup, or try again shortly."
+                )
+            raise ProviderError(
+                message=msg,
+                status_code=503,
+                error_code="community_consent_required",
+                internal_detail=f"Primary image_edit failed ({last_error}); backup requires consent.",
+                retryable=False,
+            )
+        raise AllProvidersFailedError(
+            message="Reference-photo transformation failed across available free compatible providers. Please try again shortly.",
+            internal_detail=f"Image edit failed: {last_error}",
+        )
 
     def _raise_tts_failure(
         self,

@@ -10,7 +10,19 @@ from typing import Any, Optional
 from app.services.file_generation_service import GENERATED_FILE_FORMATS, GeneratedFileSpec
 
 _ACTION_VERB_RE = re.compile(
-    r"\b(generate|create|make|build|export|convert|save|produce|prepare|write|package|bundle|turn|compile|download)\b",
+    r"\b(generate|create|make|build|export|convert|save|produce|prepare|write|package|bundle|turn|compile|download|give|get|send|provide|want|need|output|render)\b",
+    re.IGNORECASE,
+)
+
+# Terse / verbless file-export requests such as "pdf for this file", "this file as pdf",
+# "main.py to pdf", "pdf of README.md", "pdf please", "zip for this project".
+_TERSE_FILE_EXPORT_RE = re.compile(
+    r"(?:^\s*(?:please\s+)?(?:a\s+|the\s+)?(?:pdf|zip|docx|xlsx|pptx|csv)\s+(?:for|of|from)\s+\S+)|"
+    r"(?:\b(?:this|that|the|above|previous|last|generated|[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)"
+    r"(?:\s+(?:file|code|program|script|project|doc(?:ument)?|readme|workspace))?"
+    r"\s+(?:as|to|into|in)\s+(?:a\s+|the\s+)?(?:pdf|zip|docx|xlsx|pptx|csv)\b)|"
+    r"(?:^\s*(?:please\s+)?(?:a\s+|the\s+)?(?:pdf|zip)\s*(?:please|file|version|copy|export)?\s*[.!?]?\s*$)|"
+    r"(?:\b(?:give|get|send|share|provide|want|need)\s+(?:me\s+)?(?:a\s+|the\s+)?(?:pdf|zip|docx|xlsx|pptx|csv)\b)",
     re.IGNORECASE,
 )
 
@@ -19,6 +31,17 @@ _PURE_QUESTION_RE = re.compile(
     r"^\s*(?:what\s+is|what\s+are|why\s+|when\s+|who\s+|where\s+|how\s+(?:do|can|does|to|would)\s+|"
     r"explain\s+|describe\s+|compare\s+|difference\s+between|tell\s+me\s+about)\b",
     re.IGNORECASE,
+)
+
+# Explicit generation command appended to an explanatory prompt, e.g.:
+# "Explain Machine Learning with headings and examples. Generate a PDF."
+# "Explain RAG architecture and make a DOCX."
+# "Compare SQL vs NoSQL. Export to XLSX."
+_EXPLICIT_GEN_CLAUSE_RE = re.compile(
+    r"(?:\band\s+|then\s+|also\s+|[.;,]\s+|\n\s*)(?:please\s+)?(?:can\s+you\s+)?"
+    r"(?:save|export|generate|create|make|build|produce|prepare|download|convert|package|bundle|turn|output|render)\b"
+    r".{0,55}\b(?:files?|pdf|docx|word\s+doc(?:ument)?|xlsx|excel|spreadsheet|workbook|pptx|powerpoint|presentation|slides?|zip|archive|csv|markdown|md|txt|text\s+file)\b",
+    re.IGNORECASE | re.DOTALL,
 )
 
 _CONVERSATION_ZIP_RE = re.compile(
@@ -91,12 +114,8 @@ def detect_file_generation_request(
     if not text:
         return None
 
-    # Never hijack pure conceptual questions unless they explicitly ask to save/create/convert a file
-    if _PURE_QUESTION_RE.search(text) and not re.search(
-        r"\b(?:and\s+)?(?:save|export|generate|create|download|convert)\b.{0,30}\b(?:file|pdf|docx|xlsx|pptx|zip|csv)\b",
-        text,
-        re.IGNORECASE,
-    ):
+    # Never hijack pure conceptual questions unless they explicitly ask to generate/export/save/create a file
+    if _PURE_QUESTION_RE.search(text) and not _EXPLICIT_GEN_CLAUSE_RE.search(text):
         return None
 
     # Direct conversation-ZIP shortcut
@@ -114,9 +133,11 @@ def detect_file_generation_request(
         if not any(pat.search(text) for ext, pat in _FORMAT_PATTERNS if ext in _STRONG_DOC_FORMATS):
             return None
 
-    # Must contain a creation/conversion/packaging verb (or "downloadable <format>")
-    has_verb = bool(_ACTION_VERB_RE.search(text)) or bool(
-        re.search(r"\bdownload(?:able)?\b", text, re.IGNORECASE)
+    # Must contain a creation/conversion/packaging verb, "downloadable <format>", or terse export phrasing
+    has_verb = (
+        bool(_ACTION_VERB_RE.search(text))
+        or bool(re.search(r"\bdownload(?:able)?\b", text, re.IGNORECASE))
+        or bool(_TERSE_FILE_EXPORT_RE.search(text))
     )
     if not has_verb:
         return None
@@ -197,7 +218,9 @@ def build_file_generation_system_prompt(intent: FileGenerationIntent) -> str:
     if ".pdf" in intent.formats or ".docx" in intent.formats:
         fmt_instructions.append(
             "- For `.pdf` / `.docx`: include `filename`, `title`, `subtitle`, and `content` "
-            "(rich well-structured Markdown with `#`/`##` headings, bullet points, tables, and clear sections)."
+            "(rich well-structured Markdown with `#`/`##`/`###` headings, subheadings, paragraphs, "
+            "bullet points, numbered lists, Markdown tables, fenced code blocks, concrete examples, "
+            "and a clear conclusion section when appropriate)."
         )
     if ".xlsx" in intent.formats:
         rows_note = f" Include all {intent.row_count_hint} realistic rows." if intent.row_count_hint else ""
@@ -210,7 +233,8 @@ def build_file_generation_system_prompt(intent: FileGenerationIntent) -> str:
         slide_note = f" Create around {intent.slide_count_hint} slides." if intent.slide_count_hint else " Create 6-8 informative slides."
         fmt_instructions.append(
             "- For `.pptx`: include `filename`, `title`, `subtitle`, and `slides` array where each slide has "
-            "`title`, optional `subtitle`, and `bullets` (3-6 concise bullet points)." + slide_note
+            "`title`, optional `subtitle`, `bullets` (3-6 concise bullet points), optional `table` (array of rows), "
+            "or optional `code` block. Include a clear conclusion/summary slide." + slide_note
         )
     if ".csv" in intent.formats:
         rows_note = f" Include all {intent.row_count_hint} rows." if intent.row_count_hint else ""
@@ -235,13 +259,19 @@ def build_file_generation_system_prompt(intent: FileGenerationIntent) -> str:
         explicit_hint = f"\nUse exact requested filename(s) when appropriate: {', '.join(intent.requested_filenames)}."
 
     return (
-        "You are ASCEN Engine's file generation subsystem. "
+        "You are ASCEN Engine's document & file generation subsystem. "
         "Your ONLY job right now is to return a valid JSON object describing the exact file(s) to generate. "
         "The backend will create the REAL downloadable files from your JSON and attach them to the chat response. "
         "DO NOT claim to have written files to disk yourself. DO NOT output prose outside the JSON.\n\n"
+        "Content quality & truthfulness rules:\n"
+        "- Preserve the user's original intent, requirements, structure, and important information.\n"
+        "- Write thorough, well-organized, professionally formatted content (do not stub or truncate requested sections).\n"
+        "- NEVER fabricate facts, citations, references, statistics, benchmarks, or external sources.\n"
+        "- Use headings, subheadings, bullet points, numbered lists, tables, code blocks, examples, and conclusions where requested or helpful.\n"
+        "- If multiple formats are requested, include one entry in `files` per requested format.\n\n"
         "Required JSON schema:\n"
         "{\n"
-        '  "summary": "Brief 1-2 sentence description of what was generated.",\n'
+        '  "summary": "Brief 1-2 sentence confirmation describing the generated document(s).",\n'
         '  "files": [\n'
         '    { "filename": "example.pdf", "title": "...", "subtitle": "...", "content": "..." }\n'
         "  ]\n"
@@ -261,20 +291,23 @@ def _extract_json_object(raw_text: str) -> Optional[dict[str, Any]]:
     fence = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", text, re.DOTALL | re.IGNORECASE)
     if fence:
         text = fence.group(1).strip()
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        pass
+    for strict in (True, False):
+        try:
+            obj = json.loads(text, strict=strict)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
     # Fallback: locate outermost {...} block
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
-        try:
-            obj = json.loads(text[start : end + 1])
-            return obj if isinstance(obj, dict) else None
-        except Exception:
-            return None
+        snippet = text[start : end + 1]
+        for strict in (True, False):
+            try:
+                obj = json.loads(snippet, strict=strict)
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                pass
     return None
 
 

@@ -35,7 +35,7 @@ def test_auth_lifecycle(client):
 
 
 def test_unauthorized_and_invalid_tokens(client):
-    for path in ["/api/v1/auth/me", "/api/v1/projects", "/api/v1/conversations", "/api/v1/tasks"]:
+    for path in ["/api/v1/auth/me", "/api/v1/conversations", "/api/v1/tasks"]:
         assert client.get(path).status_code == 401
         assert client.get(path, headers={"Authorization": "Bearer invalid.jwt.token"}).status_code == 401
 
@@ -43,16 +43,6 @@ def test_unauthorized_and_invalid_tokens(client):
 def test_user_data_isolation(client):
     headers_a, _ = register_and_login(client, "alice@example.com", "Alice")
     headers_b, _ = register_and_login(client, "bob@example.com", "Bob")
-
-    proj = client.post(
-        "/api/v1/projects",
-        headers=headers_a,
-        json={"name": "Alice Secret Project"},
-    ).json()
-
-    # Bob cannot read or delete Alice's project
-    assert client.get(f"/api/v1/projects/{proj['id']}", headers=headers_b).status_code == 404
-    assert client.delete(f"/api/v1/projects/{proj['id']}", headers=headers_b).status_code == 404
 
     conv = client.post(
         "/api/v1/conversations",

@@ -1,4 +1,10 @@
 import { createWorkspaceApi } from './workspaceApi';
+import {
+  createRequestId,
+  logApiError,
+  logApiRequest,
+  logApiResponse,
+} from '../utils/networkLogger';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 const TOKEN_KEY = 'ascen_access_token';
@@ -82,17 +88,28 @@ export async function refreshAccessToken() {
   }
 
   refreshPromise = (async () => {
+    const requestId = createRequestId();
+    const url = `${API_BASE}/auth/refresh`;
+    const startedAt = performance.now();
+    logApiRequest({ requestId, method: 'POST', url, body: { refresh_token: refreshToken } });
     try {
-      const res = await fetch(`${API_BASE}/auth/refresh`, {
+      const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Request-ID': requestId,
+        },
         body: JSON.stringify({ refresh_token: refreshToken }),
       });
+      const durationMs = Math.round(performance.now() - startedAt);
+      const serverRequestId = res.headers.get('x-request-id');
       if (!res.ok) {
+        logApiResponse({ requestId, serverRequestId, method: 'POST', url, status: res.status, durationMs });
         notifySessionExpired();
         return null;
       }
       const data = await res.json();
+      logApiResponse({ requestId, serverRequestId, method: 'POST', url, status: res.status, durationMs, data });
       if (!data?.access_token) {
         notifySessionExpired();
         return null;
@@ -102,7 +119,14 @@ export async function refreshAccessToken() {
         new CustomEvent('ascen:token-refreshed', { detail: { token: data.access_token } })
       );
       return data.access_token;
-    } catch {
+    } catch (err) {
+      logApiError({
+        requestId,
+        method: 'POST',
+        url,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: err,
+      });
       // Transient network failure should not wipe valid tokens unexpectedly
       return null;
     } finally {
@@ -122,7 +146,10 @@ export function buildFileUrl(relativeUrl) {
 
 async function request(path, options = {}, _retried = false) {
   const token = getStoredToken();
-  const headers = { ...(options.headers || {}) };
+  const requestId = createRequestId();
+  const method = (options.method || 'GET').toUpperCase();
+  const url = `${API_BASE}${path}`;
+  const headers = { ...(options.headers || {}), 'X-Request-ID': requestId };
 
   if (token && !headers.Authorization) {
     headers.Authorization = `Bearer ${token}`;
@@ -131,9 +158,12 @@ async function request(path, options = {}, _retried = false) {
     headers['Content-Type'] = 'application/json';
   }
 
+  const startedAt = performance.now();
+  logApiRequest({ requestId, method, url, body: options.body });
+
   let res;
   try {
-    res = await fetch(`${API_BASE}${path}`, {
+    res = await fetch(url, {
       ...options,
       headers,
       body:
@@ -144,12 +174,31 @@ async function request(path, options = {}, _retried = false) {
           : undefined,
     });
   } catch (err) {
+    logApiError({
+      requestId,
+      method,
+      url,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: err,
+    });
     if (err?.name === 'AbortError') throw err;
     throw new Error('Cannot reach the server. Please make sure the backend is running.');
   }
 
+  const durationMs = Math.round(performance.now() - startedAt);
+  const serverRequestId = res.headers.get('x-request-id');
+
   // Single-flight transparent refresh on 401 (never loops; skips auth endpoints)
   if (res.status === 401 && !_retried && !NO_REFRESH_PATHS.has(path)) {
+    logApiResponse({
+      requestId,
+      serverRequestId,
+      method,
+      url,
+      status: res.status,
+      durationMs,
+      retried: false,
+    });
     const newToken = await refreshAccessToken();
     if (newToken) {
       if (options.signal?.aborted) {
@@ -163,6 +212,15 @@ async function request(path, options = {}, _retried = false) {
   }
 
   if (res.status === 204) {
+    logApiResponse({
+      requestId,
+      serverRequestId,
+      method,
+      url,
+      status: res.status,
+      durationMs,
+      retried: _retried,
+    });
     return null;
   }
 
@@ -171,6 +229,17 @@ async function request(path, options = {}, _retried = false) {
   if (contentType.includes('application/json')) {
     data = await res.json();
   }
+
+  logApiResponse({
+    requestId,
+    serverRequestId,
+    method,
+    url,
+    status: res.status,
+    durationMs,
+    data,
+    retried: _retried,
+  });
 
   if (!res.ok) {
     const msg =
@@ -185,6 +254,104 @@ async function request(path, options = {}, _retried = false) {
   }
 
   return data;
+}
+
+async function streamSsePost(url, payload, { signal, onEvent } = {}) {
+  const makeHeaders = () => {
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      'X-Request-ID': createRequestId(),
+    };
+    const token = getStoredToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  };
+
+  let res = await fetch(url, {
+    method: 'POST',
+    headers: makeHeaders(),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (res.status === 401) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: makeHeaders(),
+        body: JSON.stringify(payload),
+        signal,
+      });
+    }
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+    let serverMsg = '';
+    if (contentType.includes('application/json')) {
+      try {
+        const errBody = await res.json();
+        serverMsg = errBody?.message || errBody?.detail || '';
+      } catch {
+        serverMsg = '';
+      }
+    }
+    const err = new Error(serverMsg || `Streaming unavailable (HTTP ${res.status}).`);
+    err.status = res.status;
+    err.canFallback =
+      res.status === 404 ||
+      res.status === 405 ||
+      res.status === 501 ||
+      (res.ok && !contentType.includes('text/event-stream'));
+    throw err;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let lastDone = null;
+  let sawError = false;
+
+  const dispatchBlock = (rawBlock) => {
+    const block = rawBlock.trim();
+    if (!block) return;
+    let eventName = 'message';
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(dataLines.join('\n'));
+    } catch {
+      return;
+    }
+    if (eventName === 'done') lastDone = parsed;
+    if (eventName === 'error') sawError = true;
+    if (typeof onEvent === 'function') {
+      onEvent(eventName, parsed);
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || '';
+      for (const p of parts) dispatchBlock(p);
+    }
+    if (buffer.trim()) dispatchBlock(buffer);
+  } finally {
+    reader.releaseLock();
+  }
+  return { done: lastDone, hadError: sawError };
 }
 
 export const api = {
@@ -232,9 +399,23 @@ export const api = {
     request(`/api-keys/models/${id}`, { method: 'PATCH', body: payload }),
   deleteModel: (id) => request(`/api-keys/models/${id}`, { method: 'DELETE' }),
 
+  // External MCP (Model Context Protocol) Servers
+  listMcpServers: () => request('/mcp/servers'),
+  listMcpTools: () => request('/mcp/tools'),
+  createMcpServer: (payload) =>
+    request('/mcp/servers', { method: 'POST', body: payload }),
+  updateMcpServer: (id, payload) =>
+    request(`/mcp/servers/${id}`, { method: 'PATCH', body: payload }),
+  syncMcpServer: (id) =>
+    request(`/mcp/servers/${id}/sync`, { method: 'POST' }),
+  deleteMcpServer: (id) =>
+    request(`/mcp/servers/${id}`, { method: 'DELETE' }),
+
   // Autonomous Agent Goals
   listAgentTools: () => request('/agent/tools'),
   sandboxStatus: () => request('/agent/sandbox/status'),
+  previewBlueprint: (prompt) =>
+    request('/agent/blueprint-preview', { method: 'POST', body: { prompt } }),
   runGoal: (payload) => request('/agent/goals', { method: 'POST', body: payload }),
   getGoal: (id) => request(`/agent/goals/${id}`),
   verifyGoal: (id, payload = {}) =>
@@ -243,8 +424,7 @@ export const api = {
   cancelGoal: (id) => request(`/agent/goals/${id}/cancel`, { method: 'POST' }),
 
   // Conversations & Chat
-  listConversations: (projectId) =>
-    request(`/conversations${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`),
+  listConversations: () => request('/conversations'),
   createConversation: (payload) =>
     request('/conversations', { method: 'POST', body: payload }),
   getConversation: (id) => request(`/conversations/${id}`),
@@ -259,11 +439,44 @@ export const api = {
       body: payload,
       signal,
     }),
+  streamMessage: async (conversationId, payload, { signal, onEvent } = {}) =>
+    streamSsePost(`${API_BASE}/conversations/${conversationId}/messages/stream`, payload, {
+      signal,
+      onEvent,
+    }),
+  editMessage: (conversationId, messageId, payload, signal) =>
+    request(`/conversations/${conversationId}/messages/${messageId}/edit`, {
+      method: 'POST',
+      body: payload,
+      signal,
+    }),
+  streamEditMessage: async (conversationId, messageId, payload, { signal, onEvent } = {}) =>
+    streamSsePost(
+      `${API_BASE}/conversations/${conversationId}/messages/${messageId}/edit/stream`,
+      payload,
+      { signal, onEvent }
+    ),
+  listMessageVersions: (conversationId, messageId) =>
+    request(`/conversations/${conversationId}/messages/${messageId}/versions`),
+  activateMessageVersion: (conversationId, messageId) =>
+    request(`/conversations/${conversationId}/messages/${messageId}/activate`, {
+      method: 'POST',
+    }),
 
   // Universal Multi-Language Code Execution
   listCodeLanguages: () => request('/code-execution/languages'),
   runCode: (payload) =>
     request('/code-execution/run', { method: 'POST', body: payload }),
+  streamRunCode: async (payload, { signal, onEvent } = {}) =>
+    streamSsePost(`${API_BASE}/code-execution/run/stream`, payload, {
+      signal,
+      onEvent,
+    }),
+  sendCodeStdin: (executionId, input) =>
+    request(`/code-execution/${executionId}/stdin`, {
+      method: 'POST',
+      body: { input: input ?? '' },
+    }),
   listCodeExecutionHistory: (conversationId, limit = 30) => {
     const qs = new URLSearchParams();
     if (conversationId) qs.set('conversation_id', conversationId);
@@ -273,18 +486,10 @@ export const api = {
   cancelCodeExecution: (executionId) =>
     request(`/code-execution/${executionId}/cancel`, { method: 'POST' }),
 
-  // Projects
-  listProjects: () => request('/projects'),
-  createProject: (payload) => request('/projects', { method: 'POST', body: payload }),
-  updateProject: (id, payload) =>
-    request(`/projects/${id}`, { method: 'PATCH', body: payload }),
-  deleteProject: (id) => request(`/projects/${id}`, { method: 'DELETE' }),
-
   // Tasks
   listTasks: (params = {}) => {
     const qs = new URLSearchParams();
     if (params.status_filter) qs.set('status_filter', params.status_filter);
-    if (params.project_id) qs.set('project_id', params.project_id);
     if (params.include_subtasks) qs.set('include_subtasks', 'true');
     const query = qs.toString();
     return request(`/tasks${query ? `?${query}` : ''}`);
@@ -325,14 +530,12 @@ export const api = {
     request(`/data/${fileId}/ask`, { method: 'POST', body: { question } }),
 
   // Files
-  uploadFile: (file, projectId = null) => {
+  uploadFile: (file) => {
     const form = new FormData();
     form.append('file', file);
-    if (projectId) form.append('project_id', projectId);
     return request('/files/upload', { method: 'POST', body: form });
   },
-  listFiles: (projectId) =>
-    request(`/files${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`),
+  listFiles: () => request('/files'),
   listConversationFiles: (conversationId) =>
     request(`/files/conversation/${encodeURIComponent(conversationId)}`),
   getFileMetadata: (fileId) =>
@@ -351,20 +554,43 @@ export const api = {
       options && typeof options === 'object' ? options.signal : undefined;
     const isRetried = typeof options === 'boolean' ? options : _retried;
     const token = getStoredToken();
-    const headers = {};
+    const requestId = createRequestId();
+    const headers = { 'X-Request-ID': requestId };
     if (token) headers.Authorization = `Bearer ${token}`;
 
     const fullUrl = downloadUrl.includes('download=')
       ? downloadUrl
       : `${downloadUrl}${downloadUrl.includes('?') ? '&' : '?'}download=1`;
 
+    const startedAt = performance.now();
+    logApiRequest({ requestId, method: 'GET', url: fullUrl });
+
     let res;
     try {
       res = await fetch(fullUrl, { method: 'GET', headers, signal });
     } catch (err) {
+      logApiError({
+        requestId,
+        method: 'GET',
+        url: fullUrl,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: err,
+      });
       if (err?.name === 'AbortError') throw err;
       throw new Error('Cannot reach the server to load this file.');
     }
+
+    const durationMs = Math.round(performance.now() - startedAt);
+    const serverRequestId = res.headers.get('x-request-id');
+    logApiResponse({
+      requestId,
+      serverRequestId,
+      method: 'GET',
+      url: fullUrl,
+      status: res.status,
+      durationMs,
+      retried: isRetried,
+    });
 
     if (res.status === 401 && !isRetried) {
       const newToken = await refreshAccessToken();
@@ -433,25 +659,49 @@ export const api = {
   },
   synthesizeSpeech: async (text, { language = 'auto', voice = null, signal } = {}, _retried = false) => {
     const token = getStoredToken();
-    const headers = { 'Content-Type': 'application/json' };
+    const requestId = createRequestId();
+    const headers = { 'Content-Type': 'application/json', 'X-Request-ID': requestId };
     if (token) headers.Authorization = `Bearer ${token}`;
 
     const body = { text };
     if (language && language !== 'auto') body.language = language;
     if (voice) body.voice = voice;
 
+    const url = `${API_BASE}/multimodal/speech/synthesize`;
+    const startedAt = performance.now();
+    logApiRequest({ requestId, method: 'POST', url, body });
+
     let res;
     try {
-      res = await fetch(`${API_BASE}/multimodal/speech/synthesize`, {
+      res = await fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
         signal,
       });
     } catch (err) {
+      logApiError({
+        requestId,
+        method: 'POST',
+        url,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: err,
+      });
       if (err?.name === 'AbortError') throw err;
       throw new Error('Cannot reach the server. Please make sure the backend is running.');
     }
+
+    const durationMs = Math.round(performance.now() - startedAt);
+    const serverRequestId = res.headers.get('x-request-id');
+    logApiResponse({
+      requestId,
+      serverRequestId,
+      method: 'POST',
+      url,
+      status: res.status,
+      durationMs,
+      retried: _retried,
+    });
 
     if (res.status === 401 && !_retried) {
       const newToken = await refreshAccessToken();
@@ -489,13 +739,15 @@ export const api = {
   },
   generateImage: (payload) =>
     request('/multimodal/image/generate', { method: 'POST', body: payload }),
+  getImagePresets: () => request('/multimodal/image/presets'),
+  transformImage: (payload) =>
+    request('/multimodal/image/transform', { method: 'POST', body: payload }),
   extractOcr: (fileId) =>
     request('/multimodal/ocr/extract', { method: 'POST', body: { file_id: fileId } }),
   multimodalCapabilities: () => request('/multimodal/capabilities'),
-  uploadVideo: (file, projectId = null) => {
+  uploadVideo: (file) => {
     const form = new FormData();
     form.append('file', file);
-    if (projectId) form.append('project_id', projectId);
     return request('/multimodal/video/upload', { method: 'POST', body: form });
   },
   summarizeVideo: (fileId, maxFrames = null) =>

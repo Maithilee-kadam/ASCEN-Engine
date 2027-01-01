@@ -1,0 +1,7 @@
+FROM mongo:7.0.14
+# Pre-create writable mount points owned by 65534:65534 (no runtime chown)
+RUN mkdir -p /data/db /data/configdb \
+    && chown -R 65534:65534 /data/db /data/configdb \
+    && chmod 0750 /data/db /data/configdb
+USER 65534:65534
+ENTRYPOINT ["mongod", "--dbpath", "/data/db", "--bind_ip_all", "--port", "27017", "--logpath", "/tmp/mongod.log", "--nojournal"]

@@ -1,9 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardPaste,
   Clock,
   Code2,
   Copy,
@@ -20,6 +22,7 @@ import {
   FolderUp,
   GitBranch,
   Image as ImageIcon,
+  ImagePlus,
   Info,
   Loader2,
   Maximize2,
@@ -36,16 +39,21 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Terminal as TerminalIcon,
   Trash2,
   Undo2,
   Upload,
   X,
 } from 'lucide-react';
-import { api } from '../services/api';
+import { api, buildFileUrl } from '../services/api';
 import MonacoCodeEditor from '../components/MonacoCodeEditor';
 import InlineChangeCard from '../components/InlineChangeCard';
 import InlinePreviewCard from '../components/InlinePreviewCard';
 import WorkspaceAgentMessage from '../components/WorkspaceAgentMessage';
+import {
+  buildContinuationStatus,
+  shortTaskId,
+} from '../utils/workspaceReviewUtils';
 import GeneratedFileCard from '../components/GeneratedFileCard';
 import WorkspaceChatHistorySidebar from '../components/WorkspaceChatHistorySidebar';
 import WorkspaceInsightsPanel from '../components/WorkspaceInsightsPanel';
@@ -61,12 +69,17 @@ import {
 } from '../components/workspace/fileTreeUtils';
 
 const ChangesReviewPanel = lazy(() => import('../components/ChangesReviewPanel'));
+const InteractiveTerminal = lazy(() => import('../components/InteractiveTerminal'));
 
 const DEFAULT_LEFT_PCT = 19;
 const DEFAULT_CHAT_LEFT_PCT = 20;
 const DEFAULT_RIGHT_PCT = 32;
 
-export default function CodeWorkspacePage({ liveTaskEvent }) {
+export default function CodeWorkspacePage({
+  liveTaskEvent,
+  initialWorkspaceId = null,
+  onConsumeInitialWorkspace = null,
+}) {
   const [workspaces, setWorkspaces] = useState([]);
   const [loadingList, setLoadingList] = useState(true);
   const [activeWs, setActiveWs] = useState(null);
@@ -104,8 +117,19 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
   const [changesFeedback, setChangesFeedback] = useState(null);
   const [editorFullScreen, setEditorFullScreen] = useState(false);
   const preFullscreenRef = useRef({ showExplorer: true, showChangesPanel: true });
+  const [showTerminal, setShowTerminal] = useState(false);
+  const [terminalMounted, setTerminalMounted] = useState(false);
+  const [terminalMaximized, setTerminalMaximized] = useState(false);
+  const [terminalHeightPct, setTerminalHeightPct] = useState(38);
+  const editorSectionRef = useRef(null);
 
   const [instruction, setInstruction] = useState('');
+  const [attachedImages, setAttachedImages] = useState([]); // [{ id, original_name, mime_type, size_bytes, download_url, previewUrl }]
+  const [uploadingImages, setUploadingImages] = useState(false);
+  const [capturingScreen, setCapturingScreen] = useState(false);
+  const [chatComposerError, setChatComposerError] = useState('');
+  const [isDraggingOverChat, setIsDraggingOverChat] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState(null); // { url, name }
   const [editingAi, setEditingAi] = useState(false);
   const [applying, setApplying] = useState(false);
   const [approvedDeletes, setApprovedDeletes] = useState({});
@@ -115,6 +139,51 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
   const [centerMode, setCenterMode] = useState('chat'); // 'chat' | 'editor'
   const [rightTab, setRightTab] = useState('chat'); // 'chat' | 'changes' (used when centerMode === 'editor')
   const [mobilePane, setMobilePane] = useState('chat'); // 'chats' | 'explorer' | 'chat' | 'editor' | 'changes'
+
+  const toggleTerminal = useCallback(() => {
+    setShowTerminal((prev) => {
+      const next = !prev;
+      if (next) {
+        setTerminalMounted(true);
+        setCenterMode('editor');
+      } else {
+        setTerminalMaximized(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const startTerminalResize = useCallback((e) => {
+    e.preventDefault();
+    const container = editorSectionRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const startY = e.clientY;
+    const startPct = terminalHeightPct;
+    const onMove = (mv) => {
+      if (rect.height <= 0) return;
+      const deltaPct = ((startY - mv.clientY) / rect.height) * 100;
+      setTerminalHeightPct(Math.max(18, Math.min(78, startPct + deltaPct)));
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, [terminalHeightPct]);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (centerMode !== 'editor') return;
+      if ((e.ctrlKey || e.metaKey) && e.key === '`') {
+        e.preventDefault();
+        toggleTerminal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [centerMode, toggleTerminal]);
   const [workspaceChats, setWorkspaceChats] = useState([]);
   const [loadingChats, setLoadingChats] = useState(false);
   const [chatBusy, setChatBusy] = useState(false);
@@ -170,14 +239,42 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
   const layoutRef = useRef(null);
   const [activeAgentTaskId, setActiveAgentTaskId] = useState(null);
   const [resumableTaskId, setResumableTaskId] = useState(null);
+  const [resumableMeta, setResumableMeta] = useState(null);
+  const [activeContinuationInfo, setActiveContinuationInfo] = useState(null);
   const [agentEvents, setAgentEvents] = useState([]);
   const [agentUsage, setAgentUsage] = useState(null);
 
   const folderInputRef = useRef(null);
   const zipInputRef = useRef(null);
   const extraFilesInputRef = useRef(null);
+  const chatImageInputRef = useRef(null);
+  const chatTextareaRef = useRef(null);
+  const previewUrlsRef = useRef(new Set());
   const chatEndRef = useRef(null);
   const lastHandledEventRef = useRef(null);
+
+  useEffect(() => {
+    const urls = previewUrlsRef.current;
+    return () => {
+      urls.forEach((u) => {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      });
+      urls.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxImage) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxImage]);
 
   useEffect(() => {
     try {
@@ -290,13 +387,44 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
     try {
       const data = await api.getWorkspaceUsage(wsId, taskId);
       setAgentUsage(data);
-      if (data?.last_resumable_task_id && !data?.active_task_id) {
-        setResumableTaskId((prev) => prev || data.last_resumable_task_id);
+      if (!data?.active_task_id) {
+        setResumableTaskId(data?.last_resumable_task_id || null);
       }
       if (data?.active_task_id) {
         setActiveAgentTaskId(data.active_task_id);
         setEditingAi(true);
       }
+      // Best-effort sync of latest continuation / stop-reason metadata from existing /agent/runs endpoint
+      api.listWorkspaceAgentRuns(wsId, 5).then((runsData) => {
+        const runs = Array.isArray(runsData?.runs) ? runsData.runs : [];
+        const activeRun = data?.active_task_id
+          ? runs.find((r) => r.id === data.active_task_id)
+          : null;
+        if (activeRun?.parent_task_id) {
+          setActiveContinuationInfo({
+            taskId: activeRun.id,
+            parentTaskId: activeRun.parent_task_id,
+            continuationIndex: activeRun.continuation_index || 1,
+          });
+        }
+        const targetId = data?.last_resumable_task_id || runs[0]?.id;
+        const latest = targetId ? runs.find((r) => r.id === targetId) : null;
+        if (
+          latest &&
+          (latest.status === 'failed' || latest.status === 'cancelled') &&
+          !data?.active_task_id
+        ) {
+          setResumableMeta({
+            stopReason: latest.stop_reason || null,
+            resumable: Boolean(latest.resumable),
+            continuationAvailable: latest.stop_reason === 'daily_user_tokens' ? false : undefined,
+            continuationIndex: latest.continuation_index || 0,
+            continuedByTaskId: latest.continued_by_task_id || null,
+            parentTaskId: latest.parent_task_id || null,
+            message: latest.error_message || '',
+          });
+        }
+      }).catch(() => {});
     } catch {
       // ignore usage poll errors
     }
@@ -433,6 +561,7 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       setEditingAi(false);
       setActiveAgentTaskId(null);
       setResumableTaskId(null);
+      setResumableMeta(null);
       api.getWorkspaceSummary(activeWsId).then(setWsSummary).catch(() => {});
       loadWorkspaceChats(activeWsId, chatSearchQuery);
       api.getWorkspace(activeWsId).then((detail) => {
@@ -459,6 +588,7 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       setEditingAi(false);
       setActiveAgentTaskId(null);
       setResumableTaskId(data.task_id || null);
+      setResumableMeta({ stopReason: 'cancelled', resumable: true, message: data.message || '' });
       setNotice('Agent stopped. Any already-staged changes were preserved.');
       api.getWorkspace(activeWsId).then(setActiveWs).catch(() => {});
       loadWorkspaceChats(activeWsId, chatSearchQuery);
@@ -466,6 +596,16 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       setEditingAi(false);
       setActiveAgentTaskId(null);
       setResumableTaskId(data.resumable === false ? null : (data.task_id || null));
+      setResumableMeta({
+        stopReason: data.stop_reason || null,
+        resumable: data.resumable !== false,
+        continuationAvailable: data.continuation_available,
+        continuationIndex: data.continuation_index || 0,
+        maxContinuations: data.max_continuations || 3,
+        currentPhase: data.current_phase || null,
+        nextRequiredAction: data.next_required_action || null,
+        message: data.message || 'Agent run failed.',
+      });
       setAgentEvents((prev) => [
         ...prev.slice(-29),
         {
@@ -525,8 +665,12 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       setExpandedDirs({});
       setApprovedDeletes({});
       setAgentEvents([]);
+      setAttachedImages([]);
+      setChatComposerError('');
       setActiveAgentTaskId(null);
       setResumableTaskId(null);
+      setResumableMeta(null);
+      setActiveContinuationInfo(null);
       setShowReviewPanel(Boolean(detail.staged_changes?.status === 'pending'));
       setExplorerTab('files');
       setGlobalResults(null);
@@ -583,6 +727,22 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       setError(err?.message || 'Could not open workspace.');
     }
   }, []);
+
+  useEffect(() => {
+    if (!initialWorkspaceId) return;
+    let active = true;
+    (async () => {
+      await loadList();
+      if (!active) return;
+      await openWorkspace(initialWorkspaceId);
+      if (active && onConsumeInitialWorkspace) {
+        onConsumeInitialWorkspace();
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [initialWorkspaceId, loadList, openWorkspace, onConsumeInitialWorkspace]);
 
   const selectFile = useCallback(
     async (filePath, line = null) => {
@@ -1068,21 +1228,297 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
     }
   };
 
+  const MAX_CHAT_IMAGES = 5;
+  const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+  const normalizeScreenshotFile = useCallback((rawFile, fallbackPrefix = 'screenshot') => {
+    const mime = (rawFile?.type || 'image/png').split(';', 1)[0].trim().toLowerCase();
+    const extMap = {
+      'image/png': '.png',
+      'image/jpeg': '.jpg',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+    };
+    const ext = extMap[mime] || '.png';
+    const rawName = (rawFile?.name || '').trim();
+    const hasValidExt = /\.(png|jpe?g|webp|gif)$/i.test(rawName);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const name = rawName && hasValidExt && rawName !== 'image.png'
+      ? rawName
+      : `${fallbackPrefix}-${stamp}-${Math.random().toString(36).slice(2, 6)}${ext}`;
+    return new File([rawFile], name, { type: mime });
+  }, []);
+
+  const uploadChatImages = useCallback(async (files, fallbackPrefix = 'screenshot') => {
+    const list = Array.from(files || []).filter(Boolean);
+    if (!list.length) return;
+    setChatComposerError('');
+    const remaining = Math.max(0, MAX_CHAT_IMAGES - attachedImages.length);
+    if (remaining <= 0) {
+      setChatComposerError(`You can attach up to ${MAX_CHAT_IMAGES} screenshots per message.`);
+      return;
+    }
+    const valid = list.filter((f) => {
+      const m = (f.type || '').split(';', 1)[0].trim().toLowerCase();
+      return ALLOWED_IMAGE_MIMES.has(m) || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
+    });
+    if (!valid.length) {
+      setChatComposerError('Only PNG, JPG, WebP, or GIF image files are supported.');
+      return;
+    }
+    const toUpload = valid.slice(0, remaining);
+    if (valid.length > remaining) {
+      setChatComposerError(`Only the first ${remaining} screenshot(s) were added (max ${MAX_CHAT_IMAGES}).`);
+    }
+    setUploadingImages(true);
+    try {
+      const added = [];
+      for (const raw of toUpload) {
+        const file = normalizeScreenshotFile(raw, fallbackPrefix);
+        const res = await api.uploadFile(file);
+        const previewUrl = URL.createObjectURL(file);
+        previewUrlsRef.current.add(previewUrl);
+        added.push({
+          id: res.id,
+          original_name: res.original_name || file.name,
+          mime_type: res.mime_type || file.type || 'image/png',
+          size_bytes: res.size_bytes ?? file.size,
+          download_url: res.download_url || `/api/v1/files/${res.id}/download`,
+          previewUrl,
+        });
+      }
+      if (added.length > 0) {
+        setAttachedImages((prev) => [...prev, ...added].slice(0, MAX_CHAT_IMAGES));
+      }
+    } catch (err) {
+      setChatComposerError(err?.message || 'Could not upload screenshot.');
+    } finally {
+      setUploadingImages(false);
+    }
+  }, [attachedImages.length, normalizeScreenshotFile]);
+
+  const removeAttachedImage = useCallback((id) => {
+    setAttachedImages((prev) => {
+      const target = prev.find((img) => img.id === id);
+      if (target?.previewUrl) {
+        try {
+          URL.revokeObjectURL(target.previewUrl);
+        } catch {
+          // ignore
+        }
+        previewUrlsRef.current.delete(target.previewUrl);
+      }
+      return prev.filter((img) => img.id !== id);
+    });
+  }, []);
+
+  const insertTextAtCursor = useCallback((textToInsert) => {
+    if (!textToInsert) return;
+    const el = chatTextareaRef.current;
+    if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      setInstruction((prev) => {
+        const next = `${prev.slice(0, start)}${textToInsert}${prev.slice(end)}`;
+        requestAnimationFrame(() => {
+          try {
+            el.focus();
+            const pos = start + textToInsert.length;
+            el.setSelectionRange(pos, pos);
+          } catch {
+            // ignore
+          }
+        });
+        return next;
+      });
+    } else {
+      setInstruction((prev) => (prev ? `${prev}${textToInsert}` : textToInsert));
+    }
+  }, []);
+
+  const handleChatImageInputChange = (e) => {
+    const selected = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (selected.length) uploadChatImages(selected, 'screenshot');
+  };
+
+  const handleChatPaste = (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const imageFiles = [];
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+    }
+    if (imageFiles.length === 0 && dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        if ((f.type || '').startsWith('image/')) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      const plainText = dt.getData('text/plain');
+      if (plainText) {
+        insertTextAtCursor(plainText);
+      }
+      uploadChatImages(imageFiles, 'pasted-screenshot');
+    }
+  };
+
+  const handlePasteFromClipboardButton = async () => {
+    setChatComposerError('');
+    if (!navigator.clipboard) {
+      setChatComposerError('Clipboard API unavailable. Click the input box and press Ctrl+V.');
+      return;
+    }
+    try {
+      if (typeof navigator.clipboard.read === 'function') {
+        const items = await navigator.clipboard.read();
+        const imgFiles = [];
+        let textChunk = '';
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            if (blob) {
+              imgFiles.push(new File([blob], 'pasted-screenshot.png', { type: imgType }));
+            }
+          } else if (!textChunk && item.types.includes('text/plain')) {
+            const txtBlob = await item.getType('text/plain');
+            textChunk = await txtBlob.text();
+          }
+        }
+        if (imgFiles.length > 0) {
+          if (textChunk) insertTextAtCursor(textChunk);
+          await uploadChatImages(imgFiles, 'pasted-screenshot');
+          return;
+        }
+        if (textChunk) {
+          insertTextAtCursor(textChunk);
+          return;
+        }
+        setChatComposerError('Clipboard is empty or has no supported text/screenshot.');
+        return;
+      }
+      if (typeof navigator.clipboard.readText === 'function') {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          insertTextAtCursor(text);
+          return;
+        }
+      }
+      setChatComposerError('Clipboard is empty. Copy a screenshot or text and try again.');
+    } catch (err) {
+      const name = err?.name || '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        setChatComposerError('Clipboard permission blocked. Click the input box and press Ctrl+V to paste.');
+      } else {
+        setChatComposerError('Could not read clipboard. Press Ctrl+V inside the box to paste.');
+      }
+    }
+  };
+
+  const handleCaptureScreenshot = async () => {
+    setChatComposerError('');
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setChatComposerError('Screen capture is not supported in this browser. Use Upload or Ctrl+V paste.');
+      return;
+    }
+    setCapturingScreen(true);
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: 'always' },
+        audio: false,
+      });
+      const video = document.createElement('video');
+      video.srcObject = stream;
+      video.muted = true;
+      await new Promise((resolve, reject) => {
+        video.onloadedmetadata = () => resolve();
+        video.onerror = () => reject(new Error('Could not read captured screen frame.'));
+      });
+      await video.play();
+      // Give the browser one frame to paint cleanly before grabbing pixels
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const width = video.videoWidth || 1280;
+      const height = video.videoHeight || 720;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, width, height);
+      stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('Could not encode screenshot as PNG.');
+      const file = normalizeScreenshotFile(
+        new File([blob], 'captured-screenshot.png', { type: 'image/png' }),
+        'captured-screenshot'
+      );
+      await uploadChatImages([file], 'captured-screenshot');
+    } catch (err) {
+      const name = err?.name || '';
+      if (name !== 'NotAllowedError' && name !== 'AbortError') {
+        setChatComposerError(err?.message || 'Could not capture screenshot.');
+      }
+    } finally {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      setCapturingScreen(false);
+    }
+  };
+
+  const handleChatDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOverChat(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length > 0) {
+      uploadChatImages(files, 'screenshot');
+    }
+  };
+
   const handleAiEdit = async (e) => {
     e?.preventDefault();
-    if (!activeWs || !instruction.trim() || editingAi) return;
-    const text = instruction.trim();
+    if (!activeWs || editingAi || uploadingImages) return;
+    if (!instruction.trim() && attachedImages.length === 0) return;
+    const text = instruction.trim() || 'Please analyze the attached screenshot(s) and help with this workspace.';
+    const sentImages = attachedImages;
+    const sentAttachmentIds = sentImages.map((img) => img.id);
     setInstruction('');
+    setAttachedImages([]);
+    setChatComposerError('');
     setEditingAi(true);
     setError('');
     setNotice('');
     setAgentEvents([]);
     setResumableTaskId(null);
     try {
-      const started = await api.runWorkspaceAgent(activeWs.id, {
+      const payload = {
         instruction: text,
         active_file: activeFile?.path || null,
         chat_id: activeWs.active_chat_id || null,
+      };
+      if (sentAttachmentIds.length > 0) {
+        payload.attachment_ids = sentAttachmentIds;
+      }
+      const started = await api.runWorkspaceAgent(activeWs.id, payload);
+      // Clean up temporary blob preview URLs now that message uses backend file URLs
+      sentImages.forEach((img) => {
+        if (img.previewUrl) {
+          try {
+            URL.revokeObjectURL(img.previewUrl);
+          } catch {
+            // ignore
+          }
+          previewUrlsRef.current.delete(img.previewUrl);
+        }
       });
       setActiveAgentTaskId(started.task_id);
       setApprovedDeletes({});
@@ -1097,6 +1533,8 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
     } catch (err) {
       setEditingAi(false);
       setError(err?.message || 'AI agent request failed.');
+      setInstruction(instruction);
+      setAttachedImages(sentImages);
     }
   };
 
@@ -1117,6 +1555,19 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
       const res = await api.resumeWorkspaceAgent(activeWs.id, resumableTaskId);
       setActiveAgentTaskId(res.task_id);
       setResumableTaskId(null);
+      setResumableMeta(null);
+      if (res?.continuation) {
+        setActiveContinuationInfo({
+          taskId: res.task_id,
+          parentTaskId: res.parent_task_id || resumableTaskId,
+          continuationIndex: res.continuation_index || 1,
+        });
+        setNotice(
+          `Continuing under task ${shortTaskId(res.task_id)} (continuation #${res.continuation_index || 1}, parent: ${shortTaskId(res.parent_task_id || resumableTaskId)}).`
+        );
+      } else {
+        setActiveContinuationInfo(null);
+      }
       refreshUsage(activeWs.id, res.task_id);
     } catch (err) {
       setEditingAi(false);
@@ -1583,7 +2034,7 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           {centerMode === 'chat' ? (
             <span>Chat History · AI Agent Chat · Changes Review</span>
           ) : (
-            <span>Explorer · Monaco Editor · {rightTab === 'chat' ? 'AI Agent Chat' : 'Changes Review'}</span>
+            <span>Explorer · Monaco Editor · Terminal · {rightTab === 'chat' ? 'AI Agent Chat' : 'Changes Review'}</span>
           )}
         </div>
       </div>
@@ -1594,6 +2045,7 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           centerMode === 'chat' ? ['chats', 'Chats'] : ['explorer', 'Explorer'],
           ['chat', 'AI Chat'],
           ['editor', 'Editor'],
+          ...(centerMode === 'editor' ? [['terminal', 'Terminal']] : []),
           ['changes', `Changes (${activeWs.diff_stats?.total_files || 0})`],
         ].map(([id, label]) => (
           <button
@@ -1602,6 +2054,11 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
             onClick={() => {
               setMobilePane(id);
               if (id === 'chat' || id === 'editor') setCenterMode(id);
+              if (id === 'terminal') {
+                setCenterMode('editor');
+                setTerminalMounted(true);
+                setShowTerminal(true);
+              }
             }}
             className={`rounded px-2 py-1 ${
               mobilePane === id
@@ -1969,18 +2426,34 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           />
         )}
 
-        {/* MIDDLE (EDITOR MODE) — Full Monaco Code Editor & Bottom Drawer (kept mounted to preserve unsaved drafts) */}
+        {/* MIDDLE (EDITOR MODE) — Full Monaco Code Editor & Bottom Docker PTY Terminal */}
         <section
+          ref={editorSectionRef}
           key="workspace-code-editor"
-          className={`${mobilePane === 'editor' ? 'flex' : 'hidden'} ${centerMode === 'editor' ? 'lg:flex' : 'lg:hidden'} order-2 flex-1 flex-col min-w-0 min-h-[260px] overflow-hidden border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800`}
+          className={`${mobilePane === 'editor' || mobilePane === 'terminal' ? 'flex' : 'hidden'} ${centerMode === 'editor' ? 'lg:flex' : 'lg:hidden'} order-2 flex-1 flex-col min-w-0 min-h-[260px] overflow-hidden border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800`}
         >
-          <div className="hidden lg:flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 px-2.5 py-1 text-[10px] font-semibold">
+          <div className="hidden lg:flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 px-2.5 py-1 text-[10px] font-semibold shrink-0">
             <div className="flex items-center gap-1">
               <span className="rounded bg-white dark:bg-slate-800 px-2 py-0.5 text-slate-800 dark:text-slate-100">
                 Code Editor{activeFile ? `: ${activeFile.path.split('/').pop()}` : ''}
               </span>
             </div>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleTerminal}
+                title="Toggle Docker PTY Terminal (Ctrl+`)"
+                aria-label="Toggle Terminal"
+                aria-pressed={showTerminal}
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 transition-colors ${
+                  showTerminal
+                    ? 'border-violet-600 bg-violet-600 text-white'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
+                }`}
+              >
+                <TerminalIcon className="h-3 w-3" />
+                Terminal
+              </button>
               <button
                 type="button"
                 onClick={toggleEditorFullScreen}
@@ -2005,6 +2478,7 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
               </button>
             </div>
           </div>
+          <div className={`${mobilePane === 'terminal' ? 'hidden lg:flex' : 'flex'} ${showTerminal && terminalMaximized ? 'lg:hidden' : ''} flex-1 flex-col min-h-0 overflow-hidden`}>
           {showReviewPanel && pendingStaged && (
             <div className="border-b border-amber-200 dark:border-amber-800/50 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-2 max-h-44 overflow-y-auto">
               <div className="flex items-center justify-between">
@@ -2273,7 +2747,67 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
               <p className="text-xs max-w-xs">
                 Inspect source files in Monaco, compare original vs. staged edits, or ask the AI Agent on the right to modify multiple files.
               </p>
+              <button
+                type="button"
+                onClick={toggleTerminal}
+                className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/40 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/50"
+              >
+                <TerminalIcon className="h-3.5 w-3.5" />
+                Open Terminal
+              </button>
             </div>
+          )}
+          </div>
+
+          {terminalMounted && (
+            <>
+              {showTerminal && !terminalMaximized && (
+                <div
+                  onMouseDown={startTerminalResize}
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Resize terminal panel"
+                  className="hidden lg:block h-1.5 cursor-row-resize bg-slate-200 dark:bg-slate-800 hover:bg-violet-500/70 transition-colors shrink-0"
+                />
+              )}
+              <div
+                style={
+                  showTerminal && !terminalMaximized
+                    ? { height: `${terminalHeightPct}%` }
+                    : undefined
+                }
+                className={`${
+                  mobilePane === 'terminal' ? 'flex flex-1' : 'hidden'
+                } ${
+                  showTerminal
+                    ? terminalMaximized
+                      ? 'lg:flex lg:flex-1'
+                      : 'lg:flex lg:shrink-0'
+                    : 'lg:hidden'
+                } flex-col min-h-[140px] overflow-hidden`}
+              >
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center bg-slate-950 text-xs text-slate-400">
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-400" />
+                      Loading terminal...
+                    </div>
+                  }
+                >
+                  <InteractiveTerminal
+                    workspaceId={activeWs.id}
+                    visible={centerMode === 'editor' && (showTerminal || mobilePane === 'terminal')}
+                    maximized={terminalMaximized}
+                    onToggleMaximize={() => setTerminalMaximized((v) => !v)}
+                    onClose={() => {
+                      setShowTerminal(false);
+                      setTerminalMaximized(false);
+                      if (mobilePane === 'terminal') setMobilePane('editor');
+                    }}
+                  />
+                </Suspense>
+              </div>
+            </>
           )}
         </section>
 
@@ -2366,6 +2900,44 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
               >
                 {msg.role === 'user' ? (
                   <>
+                    {Array.isArray(msg.attachments) && msg.attachments.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-1.5">
+                        {msg.attachments.map((att, ai) => {
+                          const isImg =
+                            att?.type === 'image' ||
+                            String(att?.mime_type || '').startsWith('image/');
+                          const rawUrl = att?.url || (att?.file_id ? `/api/v1/files/${att.file_id}/download` : '');
+                          const fullUrl = rawUrl ? buildFileUrl(rawUrl) : '';
+                          if (isImg && fullUrl) {
+                            return (
+                              <button
+                                key={att.file_id || `att-${ai}`}
+                                type="button"
+                                onClick={() => setLightboxImage({ url: fullUrl, name: att.name || 'screenshot.png' })}
+                                className="group relative overflow-hidden rounded-lg border border-white/30 bg-black/20 hover:border-white/70 transition-colors"
+                                title={`Preview ${att.name || 'screenshot'}`}
+                              >
+                                <img
+                                  src={fullUrl}
+                                  alt={att.name || 'Attached screenshot'}
+                                  className="h-20 w-auto max-w-[160px] object-cover block"
+                                  loading="lazy"
+                                />
+                              </button>
+                            );
+                          }
+                          return (
+                            <span
+                              key={att?.file_id || `att-${ai}`}
+                              className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[10px] font-mono"
+                            >
+                              <ImageIcon className="h-2.5 w-2.5" />
+                              {att?.name || 'Attachment'}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="whitespace-pre-wrap">{msg.content}</div>
                     {Array.isArray(msg.attached_paths) && msg.attached_paths.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">
@@ -2492,47 +3064,247 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
                 )}
               </div>
             )}
-            {!editingAi && resumableTaskId && (
-              <div className="flex items-center justify-between rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
-                <span>Interrupted run can resume from checkpoint.</span>
-                <button
-                  type="button"
-                  onClick={handleResumeAgent}
-                  className="inline-flex items-center gap-1 rounded-md bg-amber-600 hover:bg-amber-700 px-2 py-0.5 text-[10px] font-semibold text-white"
-                >
-                  <RotateCcw className="h-3 w-3" /> Resume
-                </button>
+            {activeContinuationInfo?.parentTaskId && (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-2 rounded-xl border border-sky-200 dark:border-sky-800/60 bg-sky-50/70 dark:bg-sky-950/30 px-3 py-1.5 text-[10px] text-sky-800 dark:text-sky-200"
+              >
+                <span className="truncate">
+                  <strong>Continuation #{activeContinuationInfo.continuationIndex || 1}</strong>
+                  {' · '}parent <span className="font-mono">{shortTaskId(activeContinuationInfo.parentTaskId)}</span>
+                  {' → '}task <span className="font-mono">{shortTaskId(activeContinuationInfo.taskId)}</span>
+                </span>
+                {!editingAi && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveContinuationInfo(null)}
+                    className="text-sky-600 hover:text-sky-800 dark:text-sky-400 dark:hover:text-sky-200 shrink-0"
+                    aria-label="Dismiss continuation badge"
+                  >
+                    Dismiss
+                  </button>
+                )}
               </div>
             )}
+            {!editingAi && (resumableTaskId || resumableMeta?.stopReason === 'daily_user_tokens' || resumableMeta?.kind === 'continuation_limit_reached' || resumableMeta?.stopReason === 'continuation_limit_reached') && (() => {
+              const contStatus = buildContinuationStatus({
+                stopReason: resumableMeta?.stopReason,
+                resumable: resumableTaskId ? (resumableMeta?.resumable !== false) : false,
+                continuationAvailable: resumableMeta?.continuationAvailable,
+                continuationIndex: resumableMeta?.continuationIndex,
+                maxContinuations: resumableMeta?.maxContinuations,
+                currentPhase: resumableMeta?.currentPhase,
+                nextRequiredAction: resumableMeta?.nextRequiredAction,
+                parentTaskId: resumableMeta?.parentTaskId,
+                continuedByTaskId: resumableMeta?.continuedByTaskId,
+                message: resumableMeta?.message,
+              });
+              const isBlocked = !contStatus.canResume;
+              if (isBlocked && contStatus.kind === 'unavailable' && !resumableMeta?.stopReason) {
+                return null;
+              }
+              return (
+                <div
+                  role={isBlocked ? 'status' : undefined}
+                  className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] ${
+                    isBlocked
+                      ? 'border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+                      : 'border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold">{contStatus.title}</div>
+                    {contStatus.detail && (
+                      <div className="text-[10px] opacity-90 leading-snug">{contStatus.detail}</div>
+                    )}
+                  </div>
+                  {contStatus.canResume && resumableTaskId && (
+                    <button
+                      type="button"
+                      onClick={handleResumeAgent}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-600 hover:bg-amber-700 px-2 py-0.5 text-[10px] font-semibold text-white"
+                    >
+                      <RotateCcw className="h-3 w-3" /> {contStatus.buttonLabel}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
             <div ref={chatEndRef} />
           </div>
 
           <form
             onSubmit={handleAiEdit}
-            className="border-t border-slate-200 dark:border-slate-800 p-3 bg-white dark:bg-slate-950"
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isDraggingOverChat) setIsDraggingOverChat(true);
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget)) {
+                setIsDraggingOverChat(false);
+              }
+            }}
+            onDrop={handleChatDrop}
+            className={`border-t border-slate-200 dark:border-slate-800 p-3 bg-white dark:bg-slate-950 transition-colors ${
+              isDraggingOverChat ? 'ring-2 ring-inset ring-violet-500/60 bg-violet-50/40 dark:bg-violet-950/30' : ''
+            }`}
           >
-            <div className="flex gap-2">
+            <input
+              ref={chatImageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              onChange={handleChatImageInputChange}
+              className="hidden"
+              data-testid="workspace-chat-screenshot-input"
+            />
+
+            {/* Attached screenshot thumbnail previews */}
+            {(attachedImages.length > 0 || uploadingImages) && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                {attachedImages.map((img) => (
+                  <div
+                    key={img.id}
+                    className="group relative flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-1 pr-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxImage({
+                          url: img.previewUrl || buildFileUrl(img.download_url),
+                          name: img.original_name,
+                        })
+                      }
+                      className="h-10 w-10 shrink-0 overflow-hidden rounded border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800"
+                      title={`Preview ${img.original_name}`}
+                    >
+                      <img
+                        src={img.previewUrl || buildFileUrl(img.download_url)}
+                        alt={img.original_name}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+                    <div className="min-w-0 max-w-[120px]">
+                      <div className="truncate text-[10px] font-medium text-slate-700 dark:text-slate-200">
+                        {img.original_name}
+                      </div>
+                      <div className="text-[9px] text-slate-400">
+                        {formatBytes(img.size_bytes || 0)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeAttachedImage(img.id)}
+                      className="rounded-full p-0.5 text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-rose-500"
+                      aria-label={`Remove ${img.original_name}`}
+                      title="Remove screenshot"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+                {uploadingImages && (
+                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40 px-2.5 py-2 text-[10px] text-violet-700 dark:text-violet-300">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Uploading screenshot…
+                  </div>
+                )}
+              </div>
+            )}
+
+            {chatComposerError && (
+              <div
+                role="alert"
+                className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1.5 text-[10px] text-rose-700 dark:text-rose-300"
+              >
+                <span>{chatComposerError}</span>
+                <button
+                  type="button"
+                  onClick={() => setChatComposerError('')}
+                  className="shrink-0 p-0.5 hover:opacity-70"
+                  aria-label="Dismiss error"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 focus-within:ring-2 focus-within:ring-violet-500/40 focus-within:border-violet-400 transition-all">
               <textarea
+                ref={chatTextareaRef}
                 rows={2}
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
+                onPaste={handleChatPaste}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     handleAiEdit();
                   }
                 }}
-                placeholder="Ask to add a feature, fix a bug, refactor..."
-                className="flex-1 resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500/40"
+                placeholder={
+                  isDraggingOverChat
+                    ? 'Drop screenshot here…'
+                    : 'Ask to add a feature, fix a bug, refactor… (Ctrl+V to paste text or screenshot)'
+                }
+                className="w-full resize-none bg-transparent px-3 pt-2 pb-1 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
               />
-              <button
-                type="submit"
-                disabled={editingAi || !instruction.trim()}
-                className="self-end rounded-xl ascen-gradient p-2.5 text-white shadow-soft disabled:opacity-50"
-                aria-label="Send edit instruction"
-              >
-                {editingAi ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              </button>
+              <div className="flex items-center justify-between gap-1.5 border-t border-slate-200/70 dark:border-slate-800 px-2 py-1.5">
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={editingAi || uploadingImages || attachedImages.length >= MAX_CHAT_IMAGES}
+                    onClick={() => chatImageInputRef.current?.click()}
+                    title="Upload screenshot or image (PNG, JPG, WebP, GIF)"
+                    aria-label="Add screenshot"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-violet-700 dark:hover:text-violet-300 transition-colors disabled:opacity-45"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Screenshot</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={editingAi || uploadingImages}
+                    onClick={handlePasteFromClipboardButton}
+                    title="Paste text or screenshot from clipboard (Ctrl+V)"
+                    aria-label="Paste from clipboard"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-violet-700 dark:hover:text-violet-300 transition-colors disabled:opacity-45"
+                  >
+                    <ClipboardPaste className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Paste</span>
+                  </button>
+                  {typeof navigator !== 'undefined' && navigator.mediaDevices?.getDisplayMedia && (
+                    <button
+                      type="button"
+                      disabled={editingAi || uploadingImages || capturingScreen || attachedImages.length >= MAX_CHAT_IMAGES}
+                      onClick={handleCaptureScreenshot}
+                      title="Capture screenshot from screen, window, or tab"
+                      aria-label="Capture screenshot"
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-violet-700 dark:hover:text-violet-300 transition-colors disabled:opacity-45"
+                    >
+                      {capturingScreen ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Camera className="h-3.5 w-3.5" />
+                      )}
+                      <span className="hidden md:inline">Capture</span>
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  disabled={
+                    editingAi ||
+                    uploadingImages ||
+                    capturingScreen ||
+                    (!instruction.trim() && attachedImages.length === 0)
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg ascen-gradient px-2.5 py-1.5 text-[11px] font-semibold text-white shadow-soft disabled:opacity-50"
+                  aria-label="Send edit instruction"
+                >
+                  {editingAi ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                </button>
+              </div>
             </div>
           </form>
         </aside>
@@ -2620,6 +3392,48 @@ export default function CodeWorkspacePage({ liveTaskEvent }) {
           </Suspense>
         </aside>
       </div>
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Screenshot preview: ${lightboxImage.name}`}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-[90vw] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-950 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-4 py-2 text-xs text-slate-200">
+              <span className="truncate font-medium">{lightboxImage.name}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={lightboxImage.url}
+                  download={lightboxImage.name}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] hover:bg-slate-800"
+                >
+                  <Download className="h-3 w-3" /> Download
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(null)}
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  aria-label="Close preview"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="overflow-auto p-3 flex items-center justify-center bg-slate-950">
+              <img
+                src={lightboxImage.url}
+                alt={lightboxImage.name}
+                className="max-h-[80vh] max-w-[85vw] object-contain rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

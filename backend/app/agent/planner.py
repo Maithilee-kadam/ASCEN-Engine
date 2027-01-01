@@ -146,7 +146,7 @@ class TaskPlanner:
                         description=build_frontend_prompt(cleaned, stack, ""),
                         capability="code",
                         priority=1,
-                        depends_on=["plan_project"],
+                        depends_on=["plan_project", "build_backend"],
                     ),
                     PlannedStep(
                         key="build_docs",

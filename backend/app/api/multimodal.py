@@ -2,13 +2,13 @@ import re
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
-from app.api._refs import validate_project_ref as _validate_project_ref
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.database.models import FileRecord, User
 from app.database.session import get_db
 from app.schemas.multimodal import (
     ImageGenerationRequest,
+    ImageTransformRequest,
     MultimodalResultResponse,
     OCRRequest,
     RenderPreviewRequest,
@@ -49,7 +49,42 @@ async def generate_image(
         prompt=payload.prompt,
         width=payload.width,
         height=payload.height,
-        project_id=payload.project_id,
+    )
+    return MultimodalResultResponse(
+        success=True,
+        file_id=record.id,
+        url=artifact["download_url"],
+        data=artifact,
+    )
+
+
+@router.get("/image/presets", response_model=MultimodalResultResponse)
+def list_image_transform_presets(
+    current_user: User = Depends(get_current_user),
+):
+    return MultimodalResultResponse(
+        success=True,
+        data={"presets": image_service.list_presets()},
+    )
+
+
+@router.post("/image/transform", response_model=MultimodalResultResponse)
+async def transform_image(
+    payload: ImageTransformRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    record, artifact = await image_service.transform_artifact(
+        db=db,
+        user_id=current_user.id,
+        reference_file_id=payload.reference_file_id,
+        prompt=payload.prompt,
+        preset_id=payload.preset_id,
+        strength=payload.strength,
+        enhance_prompt=payload.enhance_prompt,
+        allow_community_provider=payload.allow_community_provider,
+        width=payload.width,
+        height=payload.height,
     )
     return MultimodalResultResponse(
         success=True,
@@ -248,13 +283,11 @@ def get_multimodal_capabilities(
 @router.post("/video/upload", response_model=MultimodalResultResponse, status_code=status.HTTP_201_CREATED)
 async def upload_video(
     file: UploadFile = File(...),
-    project_id: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     raw_bytes = await file.read()
     try:
-        _validate_project_ref(db, current_user.id, project_id)
         safe_name, ext, mime_type = validate_video_upload(
             file.filename or "video.mp4",
             file.content_type,
@@ -263,7 +296,6 @@ async def upload_video(
         stored_name = save_user_file(current_user.id, ext, raw_bytes)
         record = FileRecord(
             user_id=current_user.id,
-            project_id=project_id,
             original_name=safe_name,
             stored_name=stored_name,
             mime_type=mime_type,

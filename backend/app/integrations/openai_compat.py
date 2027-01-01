@@ -9,6 +9,7 @@ from app.integrations.base import (
     ProviderChatResponse,
     ProviderEmbeddingResponse,
 )
+from app.schemas.api_key import validate_safe_provider_url
 from app.security.api_keys import get_effective_api_key, get_provider_base_url
 
 
@@ -26,7 +27,13 @@ class OpenAICompatibleProvider(BaseAIProvider):
         self._requires_key = requires_key
 
     def _base_url(self) -> str:
-        return (get_provider_base_url(self.name) or self._default_base_url).rstrip("/")
+        raw = (get_provider_base_url(self.name) or self._default_base_url).rstrip("/")
+        if not raw:
+            return ""
+        try:
+            return validate_safe_provider_url(raw).rstrip("/")
+        except ValueError:
+            return ""
 
     def is_configured(self) -> bool:
         if not self._base_url():
@@ -83,7 +90,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         start = time.perf_counter()
         try:
             http_timeout = httpx.Timeout(timeout_seconds, connect=10.0, read=timeout_seconds)
-            async with httpx.AsyncClient(timeout=http_timeout) as client:
+            async with httpx.AsyncClient(timeout=http_timeout, follow_redirects=False) as client:
                 resp = await asyncio.wait_for(
                     client.post(url, headers=self._headers(), json=payload),
                     timeout=timeout_seconds + 2.0,
@@ -126,6 +133,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 retryable=False,
             )
 
+        finish_reason = choice0.get("finish_reason")
         usage = data.get("usage") or {}
         return ProviderChatResponse(
             content=content.strip(),
@@ -134,6 +142,10 @@ class OpenAICompatibleProvider(BaseAIProvider):
             tokens_in=int(usage.get("prompt_tokens") or 0),
             tokens_out=int(usage.get("completion_tokens") or 0),
             latency_ms=latency_ms,
+            raw_metadata={
+                "finish_reason": finish_reason,
+                "truncated": str(finish_reason or "").lower() in ("length", "max_tokens"),
+            },
         )
 
     async def create_embeddings(
@@ -147,7 +159,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         payload = {"model": model_id, "input": texts}
         start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
                 resp = await client.post(url, headers=self._headers(), json=payload)
                 resp.raise_for_status()
                 data = resp.json()

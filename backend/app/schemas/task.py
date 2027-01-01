@@ -8,7 +8,6 @@ class TaskCreateRequest(BaseModel):
     description: str = Field(default="", max_length=10000)
     task_type: str = Field(default="general", max_length=48)
     priority: int = Field(default=2, ge=1, le=3)
-    project_id: Optional[str] = None
     dependencies: list[str] = Field(default_factory=list)
     requires_approval: bool = False
     auto_run: bool = False
@@ -32,7 +31,6 @@ class TaskResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
-    project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     parent_task_id: Optional[str] = None
     title: str

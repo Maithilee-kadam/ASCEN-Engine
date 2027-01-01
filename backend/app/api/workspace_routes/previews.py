@@ -104,3 +104,81 @@ async def proxy_workspace_preview(
         body=body,
     )
     return Response(content=content, status_code=status_code, headers=resp_headers)
+
+
+@router.post("/{workspace_id}/live/{container_port}/session")
+async def create_workspace_live_port_session(
+    workspace_id: str,
+    container_port: int,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
+    token, ttl = preview_manager.create_live_port_session(
+        db, user_id=current_user.id, workspace_id=ws.id, container_port=container_port
+    )
+    response.set_cookie(
+        key=PREVIEW_SESSION_COOKIE,
+        value=token,
+        max_age=ttl,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path=f"/api/v1/workspaces/{ws.id}/live",
+    )
+    return {
+        "workspace_id": ws.id,
+        "container_port": int(container_port),
+        "preview_url": f"/api/v1/workspaces/{ws.id}/live/{int(container_port)}/",
+        "expires_in": ttl,
+    }
+
+
+@router.api_route(
+    "/{workspace_id}/live/{container_port}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+)
+@router.api_route(
+    "/{workspace_id}/live/{container_port}/{path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+)
+async def proxy_workspace_live_port(
+    workspace_id: str,
+    container_port: int,
+    request: Request,
+    path: str = "",
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    user_id: Optional[str] = None
+    if authorization and authorization.lower().startswith("bearer "):
+        user = get_user_from_token(authorization.split(" ", 1)[1].strip(), db)
+        user_id = user.id
+    else:
+        cookie_tok = request.cookies.get(PREVIEW_SESSION_COOKIE)
+        user_id = preview_manager.validate_live_port_session(
+            db,
+            raw_token=cookie_tok or "",
+            workspace_id=workspace_id,
+            container_port=container_port,
+        )
+
+    ws = workspace_service.get_user_workspace(db, user_id, workspace_id)
+    if path == "" and not request.url.path.endswith("/"):
+        return RedirectResponse(url=f"{request.url.path}/", status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+    body = await request.body()
+    status_code, resp_headers, content = await preview_manager.proxy_live_port_request(
+        db,
+        user_id=user_id,
+        workspace_id=ws.id,
+        container_port=container_port,
+        method=request.method,
+        raw_path=path,
+        query_string=request.url.query,
+        headers=dict(request.headers),
+        body=body,
+    )
+    return Response(content=content, status_code=status_code, headers=resp_headers)

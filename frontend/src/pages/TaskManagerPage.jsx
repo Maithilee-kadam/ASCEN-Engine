@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Code2,
   Download,
   ExternalLink,
   Loader2,
@@ -16,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, buildFileUrl } from '../services/api';
+import { applyLiveTaskEvent, mergeTaskDetail } from '../utils/taskStateUtils';
 
 const STATUS_BADGE = {
   pending: {
@@ -34,6 +36,16 @@ const STATUS_BADGE = {
     icon: CheckCircle2,
     cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300',
   },
+  completed_unverified: {
+    label: 'Unverified',
+    icon: Clock,
+    cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300',
+  },
+  needs_review: {
+    label: 'Needs Review',
+    icon: XCircle,
+    cls: 'bg-orange-100 text-orange-800 dark:bg-orange-950/60 dark:text-orange-300',
+  },
   failed: {
     label: 'Failed',
     icon: XCircle,
@@ -46,7 +58,7 @@ const STATUS_BADGE = {
   },
 };
 
-export default function TaskManagerPage({ liveTaskEvent }) {
+export default function TaskManagerPage({ liveTaskEvent, onOpenWorkspace = null }) {
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState(null);
@@ -62,7 +74,35 @@ export default function TaskManagerPage({ liveTaskEvent }) {
   const [showGoalPreview, setShowGoalPreview] = useState(false);
   const [sandboxInfo, setSandboxInfo] = useState(null);
   const [recoveringIds, setRecoveringIds] = useState({});
+  const [openingWorkspaceFileId, setOpeningWorkspaceFileId] = useState(null);
+  const [workspaceHandoffFeedback, setWorkspaceHandoffFeedback] = useState(null);
   const [error, setError] = useState('');
+  const openingWorkspaceRef = useRef(false);
+  const expandedIdRef = useRef(null);
+  const tasksRef = useRef([]);
+  const detailMapRef = useRef({});
+
+  useEffect(() => {
+    expandedIdRef.current = expandedId;
+  }, [expandedId]);
+
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
+
+  useEffect(() => {
+    detailMapRef.current = detailMap;
+  }, [detailMap]);
+
+  const refreshTaskDetail = useCallback(async (taskId) => {
+    if (!taskId) return;
+    try {
+      const detail = await api.getTask(taskId);
+      setDetailMap((prev) => mergeTaskDetail(prev, detail));
+    } catch {
+      // Keep existing rendered detail on transient fetch errors; do not break live WS updates
+    }
+  }, []);
 
   const loadTasks = useCallback(async () => {
     setLoading(true);
@@ -84,32 +124,41 @@ export default function TaskManagerPage({ liveTaskEvent }) {
     loadTasks();
   }, [loadTasks]);
 
-  // Apply live WebSocket updates immediately (including clean recovery indicator)
+  // Apply live WebSocket updates immediately for both parent tasks and subtasks
   useEffect(() => {
     if (!liveTaskEvent?.data) return;
-    const { event, data } = liveTaskEvent;
-    if (event === 'task_recovery' && data.parent_task_id) {
-      setRecoveringIds((prev) => ({ ...prev, [data.parent_task_id]: true }));
+    const {
+      nextTasks,
+      nextDetailMap,
+      refreshDetailTaskId,
+      clearRecoveryTaskId,
+      recoveryParentTaskId,
+    } = applyLiveTaskEvent(tasksRef.current, detailMapRef.current, liveTaskEvent);
+
+    if (recoveryParentTaskId) {
+      setRecoveringIds((prev) => ({ ...prev, [recoveryParentTaskId]: true }));
       return;
     }
-    if (!data.id) return;
-    if (event.startsWith('task_') && !data.parent_task_id) {
-      if (event === 'task_completed' || event === 'task_failed' || event === 'task_cancelled') {
-        setRecoveringIds((prev) => {
-          const next = { ...prev };
-          delete next[data.id];
-          return next;
-        });
-      }
-      setTasks((prev) => {
-        const idx = prev.findIndex((t) => t.id === data.id);
-        if (idx === -1) return [data, ...prev];
-        const next = [...prev];
-        next[idx] = { ...next[idx], ...data };
+    if (clearRecoveryTaskId) {
+      setRecoveringIds((prev) => {
+        if (!prev[clearRecoveryTaskId]) return prev;
+        const next = { ...prev };
+        delete next[clearRecoveryTaskId];
         return next;
       });
     }
-  }, [liveTaskEvent]);
+    if (nextTasks !== tasksRef.current) {
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
+    }
+    if (nextDetailMap !== detailMapRef.current) {
+      detailMapRef.current = nextDetailMap;
+      setDetailMap(nextDetailMap);
+    }
+    if (refreshDetailTaskId && expandedIdRef.current === refreshDetailTaskId) {
+      refreshTaskDetail(refreshDetailTaskId);
+    }
+  }, [liveTaskEvent, refreshTaskDetail]);
 
   const toggleExpand = async (id) => {
     if (expandedId === id) {
@@ -119,7 +168,7 @@ export default function TaskManagerPage({ liveTaskEvent }) {
     setExpandedId(id);
     try {
       const detail = await api.getTask(id);
-      setDetailMap((prev) => ({ ...prev, [id]: detail }));
+      setDetailMap((prev) => mergeTaskDetail(prev, detail));
     } catch (err) {
       setError(err.message);
     }
@@ -188,6 +237,9 @@ export default function TaskManagerPage({ liveTaskEvent }) {
       setGoalResult(res);
       setGoalText('');
       await loadTasks();
+      if (expandedIdRef.current) {
+        await refreshTaskDetail(expandedIdRef.current);
+      }
     } catch (err) {
       setError(err.message || 'Could not complete autonomous goal.');
     } finally {
@@ -204,6 +256,9 @@ export default function TaskManagerPage({ liveTaskEvent }) {
           : await api.resumeTask(task.id);
       if (task.task_type === 'autonomous_goal') setGoalResult(res);
       await loadTasks();
+      if (expandedIdRef.current) {
+        await refreshTaskDetail(expandedIdRef.current);
+      }
     } catch (err) {
       setError(err.message);
     }
@@ -214,10 +269,36 @@ export default function TaskManagerPage({ liveTaskEvent }) {
     try {
       await api.verifyGoal(id, { allow_network: false });
       const detail = await api.getTask(id);
-      setDetailMap((prev) => ({ ...prev, [id]: detail }));
+      setDetailMap((prev) => mergeTaskDetail(prev, detail));
       await loadTasks();
     } catch (err) {
       setError(err.message);
+    }
+  };
+
+  const handleOpenInWorkspace = async (fileId, projectName = null) => {
+    if (!fileId || openingWorkspaceRef.current) return;
+    openingWorkspaceRef.current = true;
+    setOpeningWorkspaceFileId(fileId);
+    setWorkspaceHandoffFeedback(null);
+    setError('');
+    try {
+      const ws = await api.openWorkspaceFromFile(fileId, projectName || null);
+      setWorkspaceHandoffFeedback({
+        fileId,
+        type: 'ok',
+        text: `Opened "${ws.name}" in Code Workspace.`,
+      });
+      if (onOpenWorkspace && ws?.id) {
+        onOpenWorkspace(ws.id);
+      }
+    } catch (err) {
+      const msg = err?.message || 'Could not open generated project in Code Workspace.';
+      setWorkspaceHandoffFeedback({ fileId, type: 'err', text: msg });
+      setError(msg);
+    } finally {
+      openingWorkspaceRef.current = false;
+      setOpeningWorkspaceFileId(null);
     }
   };
 
@@ -316,24 +397,57 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                 )}
               </div>
               {goalResult.files?.length > 0 && (
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {goalResult.files.map((f) => {
                     const urlWithToken = buildFileUrl(f.url);
                     const href = `${urlWithToken}${urlWithToken.includes('?') ? '&' : '?'}download=1`;
+                    const isZip = f.mime_type === 'application/zip' || (f.name || '').toLowerCase().endsWith('.zip');
+                    const canOpen = isZip && ['completed', 'completed_unverified', 'needs_review'].includes(goalResult.status);
+                    const isOpening = openingWorkspaceFileId === f.file_id;
                     return (
-                    <a
-                      key={f.file_id}
-                      href={href}
-                      download={f.name}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-sky-300 hover:underline"
-                    >
-                      <Download className="h-3 w-3" />
-                      {f.name} ({f.size_bytes} B)
-                    </a>
+                    <div key={f.file_id} className="inline-flex flex-wrap items-center gap-1.5">
+                      <a
+                        href={href}
+                        download={f.name}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-sky-300 hover:underline"
+                      >
+                        <Download className="h-3 w-3" />
+                        {f.name} ({f.size_bytes} B)
+                      </a>
+                      {canOpen && (
+                        <button
+                          type="button"
+                          disabled={Boolean(openingWorkspaceFileId)}
+                          onClick={() =>
+                            handleOpenInWorkspace(f.file_id, (f.name || '').replace(/\.zip$/i, ''))
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-700 px-2.5 py-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/40 disabled:opacity-50"
+                        >
+                          {isOpening ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Code2 className="h-3 w-3" />
+                          )}
+                          {isOpening ? 'Opening...' : 'Open in Code Workspace'}
+                        </button>
+                      )}
+                    </div>
                     );
                   })}
                 </div>
               )}
+              {workspaceHandoffFeedback &&
+                goalResult.files?.some((f) => f.file_id === workspaceHandoffFeedback.fileId) && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      workspaceHandoffFeedback.type === 'ok'
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {workspaceHandoffFeedback.text}
+                  </p>
+                )}
               {goalResult.verification?.checks?.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {goalResult.verification.checks.map((c) => (
@@ -478,7 +592,7 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                       <div className="h-1.5 w-full max-w-md overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
                         <div
                           className="h-full ascen-gradient transition-all duration-300"
-                          style={{ width: `${task.status === 'completed' ? 100 : (task.progress || 0)}%` }}
+                          style={{ width: `${['completed', 'completed_unverified'].includes(task.status) ? 100 : (task.progress || 0)}%` }}
                         />
                       </div>
 
@@ -500,7 +614,7 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                           Approve
                         </button>
                       )}
-                      {task.status === 'completed' && task.task_type === 'autonomous_goal' && (
+                      {['completed', 'completed_unverified', 'needs_review'].includes(task.status) && task.task_type === 'autonomous_goal' && (
                         <button
                           type="button"
                           onClick={() => handleVerify(task.id)}
@@ -575,6 +689,45 @@ export default function TaskManagerPage({ liveTaskEvent }) {
                           {task.result_text}
                         </div>
                       )}
+                      {['completed', 'completed_unverified', 'needs_review', 'failed'].includes(task.status) &&
+                        (task.result_data?.artifacts || [])
+                          .filter((a) => a?.type === 'project_bundle' && a?.file_id)
+                          .map((art) => {
+                            const isOpening = openingWorkspaceFileId === art.file_id;
+                            return (
+                              <div key={art.file_id} className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={Boolean(openingWorkspaceFileId)}
+                                  onClick={() =>
+                                    handleOpenInWorkspace(
+                                      art.file_id,
+                                      (art.filename || art.name || '').replace(/\.zip$/i, '')
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-700 px-3 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/40 disabled:opacity-50"
+                                >
+                                  {isOpening ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Code2 className="h-3.5 w-3.5" />
+                                  )}
+                                  {isOpening ? 'Opening in Code Workspace...' : 'Open in Code Workspace'}
+                                </button>
+                                {workspaceHandoffFeedback?.fileId === art.file_id && (
+                                  <span
+                                    className={`text-[11px] font-medium ${
+                                      workspaceHandoffFeedback.type === 'ok'
+                                        ? 'text-emerald-700 dark:text-emerald-300'
+                                        : 'text-rose-600 dark:text-rose-400'
+                                    }`}
+                                  >
+                                    {workspaceHandoffFeedback.text}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
                       {detail?.subtasks?.length > 0 && (
                         <div className="space-y-1.5">
                           <div className="font-semibold text-slate-700 dark:text-slate-300">

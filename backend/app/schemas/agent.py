@@ -4,10 +4,10 @@ from pydantic import BaseModel, Field
 
 class AgentGoalRequest(BaseModel):
     goal: str = Field(min_length=4, max_length=10000)
-    project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     generate_assets: bool = True
     dry_run: bool = False
+    allow_network: bool = False
 
 
 class AgentGoalFileArtifact(BaseModel):

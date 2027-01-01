@@ -42,6 +42,12 @@ _ENV_ASSIGN_RE = re.compile(
 )
 
 
+def redact_url_for_log(path: str, query: str = "") -> str:
+    """Formats a request path and query string with sensitive parameters redacted."""
+    full = f"{path}?{query}" if query else path
+    return redact_secrets(full)
+
+
 def _redact_traceback_text(text: str) -> str:
     """Redacts secrets, env secret assignments, storage roots, and user home paths from tracebacks."""
     msg = redact_secrets(text)
@@ -116,8 +122,12 @@ def setup_logging() -> logging.Logger:
         for uv_handler in uv_log.handlers:
             uv_handler.addFilter(redactor)
 
-    # Quiet noisy loggers
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Log outbound HTTP provider API hits (redacted via SecretRedactionFilter)
+    httpx_log = logging.getLogger("httpx")
+    httpx_log.addFilter(redactor)
+    httpx_log.setLevel(logging.INFO if settings.LOG_OUTBOUND_HTTP else logging.WARNING)
+
+    # Quiet low-level socket/duplicate access logs
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 

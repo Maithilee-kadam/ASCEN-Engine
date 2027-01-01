@@ -88,6 +88,7 @@ class BudgetReservation:
     reserved_turns: int
     estimated_input_tokens: int = 0
     effective_max_output_tokens: Optional[int] = None
+    turn_scope: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -123,17 +124,21 @@ class TokenBudgetService:
         *,
         user_id: Optional[str],
         task_id: Optional[str],
-    ) -> tuple[int, int, int]:
+        turn_scope: Optional[str] = None,
+    ) -> tuple[int, int, int, int]:
         task_res_tokens = 0
         task_res_turns = 0
         user_res_tokens = 0
+        scope_res_turns = 0
         for res in self._reservations.values():
             if task_id and res.task_id == task_id:
                 task_res_tokens += res.reserved_tokens
                 task_res_turns += res.reserved_turns
+                if turn_scope is not None and res.turn_scope == turn_scope:
+                    scope_res_turns += res.reserved_turns
             if user_id and res.user_id == user_id:
                 user_res_tokens += res.reserved_tokens
-        return task_res_tokens, task_res_turns, user_res_tokens
+        return task_res_tokens, task_res_turns, user_res_tokens, scope_res_turns
 
     def get_snapshot(
         self,
@@ -147,7 +152,7 @@ class TokenBudgetService:
         resolved = limits or BudgetLimits.from_settings()
         day = usage_date or today_utc_str()
         with self._lock:
-            task_res_tokens, task_res_turns, user_res_tokens = self._active_totals_locked(
+            task_res_tokens, task_res_turns, user_res_tokens, _ = self._active_totals_locked(
                 user_id=user_id, task_id=task_id
             )
             task_totals = (
@@ -184,6 +189,9 @@ class TokenBudgetService:
         reserve_turn: bool = True,
         limits: Optional[BudgetLimits] = None,
         usage_date: Optional[str] = None,
+        turn_scope: Optional[str] = None,
+        turn_scope_used: int = 0,
+        max_turns_per_scope: Optional[int] = None,
     ) -> BudgetReservation:
         """Atomically checks task and daily user limits, caps output tokens, and reserves capacity.
 
@@ -201,14 +209,33 @@ class TokenBudgetService:
         req_out = max(int(requested_max_output_tokens), 1) if requested_max_output_tokens is not None else None
 
         with self._lock:
-            task_res_tokens, task_res_turns, user_res_tokens = self._active_totals_locked(
-                user_id=user_id, task_id=task_id
+            task_res_tokens, task_res_turns, user_res_tokens, scope_res_turns = self._active_totals_locked(
+                user_id=user_id, task_id=task_id, turn_scope=turn_scope
             )
             remaining_candidates: list[int] = []
             task_effective_used = 0
             daily_effective_used = 0
 
             if task_id:
+                if (
+                    turn_scope is not None
+                    and max_turns_per_scope is not None
+                    and (int(turn_scope_used) + scope_res_turns + turn_inc) > int(max_turns_per_scope)
+                ):
+                    used_scope = int(turn_scope_used) + scope_res_turns
+                    raise BudgetExceededError(
+                        message=(
+                            f"Batch turn limit reached ({used_scope}/{int(max_turns_per_scope)} turns for {turn_scope}). "
+                            "No paid services were used."
+                        ),
+                        budget_type="batch_turns",
+                        limit=int(max_turns_per_scope),
+                        used=used_scope,
+                        internal_detail=(
+                            f"batch_turns exceeded for task={task_id} scope={turn_scope} user={user_id}: "
+                            f"used={turn_scope_used} reserved={scope_res_turns} limit={max_turns_per_scope}"
+                        ),
+                    )
                 task_totals = self.tracker.get_task_token_totals(db, user_id=user_id, task_id=task_id)
                 projected_turns = task_totals["turn_count"] + task_res_turns + turn_inc
                 if projected_turns > resolved.max_turns_per_task:
@@ -316,6 +343,7 @@ class TokenBudgetService:
                 reserved_turns=turn_inc,
                 estimated_input_tokens=in_est,
                 effective_max_output_tokens=effective_max_out,
+                turn_scope=turn_scope,
             )
             self._reservations[reservation.reservation_id] = reservation
             return reservation

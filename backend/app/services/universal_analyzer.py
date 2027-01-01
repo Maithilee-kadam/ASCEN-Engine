@@ -18,6 +18,8 @@ from typing import Any, Optional
 from app.sandbox.docker_runner import docker_runner
 from app.sandbox.runtime_registry import RUNTIME_REGISTRY, get_runtime_spec
 from app.sandbox.universal_verifier import detect_project_profile
+from app.services.blueprint_builder import build_project_execution_blueprint
+from app.services.project_detectors import sanitize_files_for_detection
 from app.services.project_intelligence import build_api_map, build_import_graph
 
 _ENV_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{1,63})\s*=", re.MULTILINE)
@@ -228,9 +230,12 @@ def _discover_services(files: dict[str, str]) -> list[dict[str, Any]]:
             network_needed_for_install = True
             pm = "pnpm" if "pnpm-lock.yaml" in sub_names else ("yarn" if "yarn.lock" in sub_names else ("bun" if ("bun.lockb" in sub_names or "bun.lock" in sub_names) else "npm"))
             commands.append({"stage": "install", "command": f"{pm} ci" if lockfile_present and pm == "npm" else f"{pm} install", "requires_network": True, "source": "package.json"})
+            pkg_data: dict[str, Any] = {}
             try:
-                pkg = json.loads(sub_files["package.json"])
-                for script_name, script_val in (pkg.get("scripts") or {}).items():
+                loaded_pkg = json.loads(sub_files["package.json"])
+                if isinstance(loaded_pkg, dict):
+                    pkg_data = loaded_pkg
+                for script_name, script_val in (pkg_data.get("scripts") or {}).items():
                     if script_name in ("dev", "start", "build", "test", "lint", "preview"):
                         if "no test specified" in str(script_val).lower():
                             continue
@@ -242,10 +247,21 @@ def _discover_services(files: dict[str, str]) -> list[dict[str, Any]]:
                         })
             except Exception:
                 pass
-            if "vite.config.js" in sub_files or "vite.config.ts" in sub_files:
-                vc = sub_files.get("vite.config.js") or sub_files.get("vite.config.ts") or ""
-                vm = _VITE_PORT_RE.search(vc)
+            vite_cfg = sub_files.get("vite.config.js") or sub_files.get("vite.config.ts") or sub_files.get("vite.config.mjs")
+            if vite_cfg is not None:
+                vm = _VITE_PORT_RE.search(vite_cfg)
                 ports.append(int(vm.group(1)) if vm else 5173)
+            else:
+                pkg_deps = {
+                    **(pkg_data.get("dependencies") or {}),
+                    **(pkg_data.get("devDependencies") or {}),
+                }
+                pkg_scripts = pkg_data.get("scripts") or {}
+                uses_vite = "vite" in {str(k).lower() for k in pkg_deps} or any(
+                    re.search(r"\bvite\b", str(v), re.IGNORECASE) for v in pkg_scripts.values()
+                )
+                if uses_vite:
+                    ports.append(5173)
 
         if "pom.xml" in sub_files:
             has_wrapper = "mvnw" in sub_names or "mvnw.cmd" in sub_names
@@ -275,7 +291,7 @@ def _discover_services(files: dict[str, str]) -> list[dict[str, Any]]:
             lockfile_present = any(x in sub_names for x in ("poetry.lock", "uv.lock", "pipfile.lock", "requirements.lock"))
             if "requirements.txt" in sub_files:
                 network_needed_for_install = True
-                commands.append({"stage": "install", "command": "pip install --no-cache-dir -r requirements.txt", "requires_network": True, "source": "requirements.txt"})
+                commands.append({"stage": "install", "command": "pip install -r requirements.txt", "requires_network": True, "source": "requirements.txt"})
             commands.append({"stage": "build", "command": "python -m compileall -q .", "requires_network": False, "source": "python sources"})
             if any("test" in Path(p).name.lower() and p.endswith(".py") for p in sub_files):
                 uses_pytest = "pytest" in "\n".join(sub_files.values()).lower()
@@ -528,9 +544,11 @@ def analyze_project_universal(
     files: dict[str, str],
     *,
     project_name: str = "project",
+    workspace_id: Optional[str] = None,
     local_images: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     """Produces a complete universal understanding report for any uploaded project."""
+    files = sanitize_files_for_detection(files)
     profile = detect_project_profile(files, project_name=project_name)
     import_graph = build_import_graph(files)
     api_map = build_api_map(files)
@@ -543,6 +561,17 @@ def analyze_project_universal(
     # Check Docker image availability honestly (never pulls automatically)
     if local_images is None and docker_runner.detect_availability().get("available"):
         local_images = docker_runner.list_local_images()
+
+    blueprint = build_project_execution_blueprint(
+        files,
+        workspace_id=workspace_id,
+        workspace_name=project_name,
+        local_images=local_images,
+        legacy_services=services,
+        entry_points=entry_points,
+        api_map=api_map,
+        profile_databases=profile.databases,
+    )
 
     required_runtimes: list[dict[str, Any]] = []
     seen_rt: set[str] = set()
@@ -591,4 +620,5 @@ def analyze_project_universal(
             "Build/test/runtime execution has NOT been performed until explicitly approved and executed in Docker.",
             "Dependency presence inside containers is not confirmed until package cache or install is checked.",
         ],
+        "execution_blueprint": blueprint.model_dump(),
     }

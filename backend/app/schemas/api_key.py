@@ -3,9 +3,45 @@ import re
 from datetime import datetime
 from typing import Any, Literal, Optional
 from urllib.parse import urlparse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+ALL_KNOWN_CAPABILITIES = frozenset(
+    {
+        "chat",
+        "reasoning",
+        "code",
+        "vision",
+        "image_generation",
+        "stt",
+        "tts",
+        "embedding",
+        "rerank",
+    }
+)
+RESERVED_CUSTOM_SLUGS = frozenset({"custom", "grok", "xai"})
+
+
+def normalize_custom_provider_name(raw_name: str) -> tuple[str, str]:
+    """Validates and normalizes a custom provider name into `(display_name, slug)`.
+
+    Rejects empty names, names without usable alphanumeric characters, oversized
+    names, and policy-blocked/reserved identifiers.
+    """
+    display = re.sub(r"\s+", " ", (raw_name or "").strip())
+    if len(display) < 2:
+        raise ValueError("Provider Name must be at least 2 characters.")
+    if len(display) > 120:
+        raise ValueError("Provider Name must be 120 characters or fewer.")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", display.lower()).strip("-_")
+    slug = re.sub(r"-{2,}", "-", slug)[:48].strip("-_")
+    if not SLUG_RE.match(slug):
+        raise ValueError("Provider Name must contain at least 2 letters or digits.")
+    if slug in RESERVED_CUSTOM_SLUGS:
+        if slug in ("grok", "xai"):
+            raise ValueError("This provider is disabled by workspace policy.")
+        raise ValueError("Please choose a specific provider name instead of 'custom'.")
+    return display, slug
 
 
 def validate_safe_provider_url(url: str) -> str:
@@ -41,6 +77,7 @@ def validate_safe_provider_url(url: str) -> str:
 class ApiKeyCreateRequest(BaseModel):
     label: str = Field(min_length=2, max_length=120)
     provider: str = Field(min_length=2, max_length=48)
+    custom_provider_name: Optional[str] = Field(default=None, max_length=120)
     api_key: str = Field(min_length=8, max_length=512)
     capabilities: Optional[list[str]] = None
     is_active: bool = True
@@ -52,6 +89,16 @@ class ApiKeyCreateRequest(BaseModel):
         if not SLUG_RE.match(val):
             raise ValueError("Invalid provider identifier.")
         return val
+
+    @model_validator(mode="after")
+    def validate_custom_provider(self) -> "ApiKeyCreateRequest":
+        if self.provider == "custom":
+            display, _ = normalize_custom_provider_name(self.custom_provider_name or "")
+            self.custom_provider_name = display
+        elif self.custom_provider_name is not None:
+            cleaned = self.custom_provider_name.strip()
+            self.custom_provider_name = cleaned or None
+        return self
 
 
 class ApiKeyUpdateRequest(BaseModel):
@@ -74,6 +121,10 @@ class ApiKeyResponse(BaseModel):
     last_used_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+    integration_status: Optional[str] = None
+    integration_message: Optional[str] = None
+    discovered_models_count: int = 0
+    discovered_models: list[str] = Field(default_factory=list)
 
 
 class ProviderCreateRequest(BaseModel):

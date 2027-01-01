@@ -9,7 +9,8 @@ import ApiKeysPage from './pages/ApiKeysPage';
 import ChatPage from './pages/ChatPage';
 import DocumentsDataPage from './pages/DocumentsDataPage';
 import HomePage from './pages/HomePage';
-import ProjectsPage from './pages/ProjectsPage';
+import ImageGenPage from './pages/ImageGenPage';
+import McpServersPage from './pages/McpServersPage';
 import SettingsPage from './pages/SettingsPage';
 import TaskManagerPage from './pages/TaskManagerPage';
 
@@ -20,7 +21,8 @@ function WorkspaceShell() {
   const [activePage, setActivePage] = useState('home');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pendingChatPayload, setPendingChatPayload] = useState(null);
-  const [activeProjectId, setActiveProjectId] = useState(null);
+  const [pendingImagePrompt, setPendingImagePrompt] = useState(null);
+  const [pendingWorkspaceId, setPendingWorkspaceId] = useState(null);
   const [activeConversationId, setActiveConversationId] = useState(() => {
     try {
       return localStorage.getItem('ascen_active_conversation_id') || null;
@@ -53,6 +55,17 @@ function WorkspaceShell() {
     setLiveTaskEvent({ event, data, ts: Date.now() });
   }, []);
 
+  const handleOpenImageStudio = useCallback((promptText = '') => {
+    setPendingImagePrompt(promptText ? { text: promptText, ts: Date.now() } : null);
+    setActivePage('image-gen');
+  }, []);
+
+  const handleOpenWorkspace = useCallback((workspaceId) => {
+    if (!workspaceId) return;
+    setPendingWorkspaceId(workspaceId);
+    setActivePage('code-workspace');
+  }, []);
+
   useTaskWebSocket(handleWsEvent, Boolean(user));
 
   if (loading) {
@@ -73,26 +86,20 @@ function WorkspaceShell() {
   };
 
   const handleQuickAction = (action) => {
-    if (action === 'chat' || action === 'analyze') {
+    if (action === 'image') {
+      handleOpenImageStudio();
+    } else if (action === 'analyze') {
+      setActivePage('docs-data');
+    } else if (action === 'chat') {
       setActivePage('chat');
-    } else if (action === 'project') {
-      setActivePage('projects');
     }
-  };
-
-  const handleOpenProjectChat = (projectId) => {
-    setActiveProjectId(projectId);
-    setActivePage('chat');
   };
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-white dark:bg-slate-950">
       <Sidebar
         activePage={activePage}
-        onNavigate={(page) => {
-          if (page !== 'chat') setActiveProjectId(null);
-          setActivePage(page);
-        }}
+        onNavigate={setActivePage}
         user={user}
         onLogout={handleLogout}
         mobileOpen={mobileOpen}
@@ -128,10 +135,11 @@ function WorkspaceShell() {
             <ChatPage
               initialPayload={pendingChatPayload}
               onConsumeInitialPayload={() => setPendingChatPayload(null)}
-              activeProjectId={activeProjectId}
               initialConversationId={activeConversationId}
               liveTaskEvent={liveTaskEvent}
               onActiveConversationChange={handleActiveConversationChange}
+              onOpenImageStudio={handleOpenImageStudio}
+              onOpenWorkspace={handleOpenWorkspace}
             />
           )}
           {activePage === 'code-workspace' && (
@@ -143,15 +151,25 @@ function WorkspaceShell() {
                 </div>
               }
             >
-              <CodeWorkspacePage liveTaskEvent={liveTaskEvent} />
+              <CodeWorkspacePage
+                liveTaskEvent={liveTaskEvent}
+                initialWorkspaceId={pendingWorkspaceId}
+                onConsumeInitialWorkspace={() => setPendingWorkspaceId(null)}
+              />
             </Suspense>
           )}
-          {activePage === 'docs-data' && <DocumentsDataPage />}
-          {activePage === 'projects' && (
-            <ProjectsPage onOpenProjectChat={handleOpenProjectChat} />
+          {activePage === 'image-gen' && (
+            <ImageGenPage
+              initialPromptPayload={pendingImagePrompt}
+              onConsumeInitialPrompt={() => setPendingImagePrompt(null)}
+            />
           )}
+          {activePage === 'docs-data' && <DocumentsDataPage />}
           {activePage === 'tasks' && (
-            <TaskManagerPage liveTaskEvent={liveTaskEvent} />
+            <TaskManagerPage
+              liveTaskEvent={liveTaskEvent}
+              onOpenWorkspace={handleOpenWorkspace}
+            />
           )}
           {activePage === 'api-keys' && (
             <ApiKeysPage
@@ -159,6 +177,7 @@ function WorkspaceShell() {
               liveTaskEvent={liveTaskEvent}
             />
           )}
+          {activePage === 'mcp-servers' && <McpServersPage />}
           {activePage === 'settings' && <SettingsPage />}
         </main>
       </div>

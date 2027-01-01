@@ -11,7 +11,6 @@ import {
   Plus,
   Power,
   RefreshCw,
-  Server,
   Trash2,
   X,
 } from 'lucide-react';
@@ -27,6 +26,21 @@ const ALL_CAPABILITIES = [
   'tts',
   'embedding',
   'rerank',
+];
+
+const ADD_KEY_PROVIDER_OPTIONS = [
+  { value: 'gemini', label: 'Google Gemini' },
+  { value: 'openai', label: 'OpenAI' },
+  { value: 'openrouter', label: 'OpenRouter' },
+  { value: 'huggingface', label: 'Hugging Face' },
+  { value: 'cohere', label: 'Cohere' },
+  { value: 'groq', label: 'Groq (Free Tier)' },
+  { value: 'cerebras', label: 'Cerebras (Free Tier)' },
+  { value: 'mistral', label: 'Mistral (Free Tier)' },
+  { value: 'together', label: 'Together AI' },
+  { value: 'fireworks', label: 'Fireworks AI' },
+  { value: 'deepseek', label: 'DeepSeek' },
+  { value: 'custom', label: 'Custom' },
 ];
 
 function formatDate(iso) {
@@ -68,28 +82,20 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [registrationResult, setRegistrationResult] = useState(null);
 
   // Key modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingKey, setEditingKey] = useState(null);
   const [label, setLabel] = useState('');
-  const [provider, setProvider] = useState('');
+  const [provider, setProvider] = useState('gemini');
+  const [fixedProvider, setFixedProvider] = useState(null); // slug when opened from a non-listed card
+  const [customProviderName, setCustomProviderName] = useState('');
   const [apiKeyValue, setApiKeyValue] = useState('');
   const [keyCaps, setKeyCaps] = useState([]);
   const [isActive, setIsActive] = useState(true);
   const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
-
-  // Register provider modal
-  const [provModalOpen, setProvModalOpen] = useState(false);
-  const [newProv, setNewProv] = useState({
-    slug: '',
-    display_name: '',
-    base_url: '',
-    adapter_type: 'openai_compatible',
-    capabilities: ['chat'],
-    requires_api_key: true,
-  });
 
   // Add model modal
   const [modelModalOpen, setModelModalOpen] = useState(false);
@@ -134,13 +140,18 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
   }, [liveTaskEvent, loadData]);
 
   const openCreateModal = (defaultProvider) => {
-    const slug = defaultProvider || providers[0]?.provider || '';
+    const allowedSlugs = new Set(ADD_KEY_PROVIDER_OPTIONS.map((o) => o.value));
+    const requested = defaultProvider || 'gemini';
+    const isListed = allowedSlugs.has(requested);
+    const slug = requested;
     const meta = providers.find((p) => p.provider === slug);
     setEditingKey(null);
+    setFixedProvider(isListed ? null : slug);
     setLabel('');
     setProvider(slug);
+    setCustomProviderName('');
     setApiKeyValue('');
-    setKeyCaps(meta?.capabilities ? [...meta.capabilities] : ['chat']);
+    setKeyCaps(meta?.capabilities ? [...meta.capabilities] : []);
     setIsActive(true);
     setShowSecret(false);
     setError('');
@@ -149,8 +160,10 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
 
   const openEditModal = (entry) => {
     setEditingKey(entry);
+    setFixedProvider(null);
     setLabel(entry.label);
     setProvider(entry.provider);
+    setCustomProviderName('');
     setApiKeyValue('');
     setKeyCaps(entry.capabilities ? [...entry.capabilities] : []);
     setIsActive(entry.is_active);
@@ -181,15 +194,52 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
         await api.updateApiKey(editingKey.id, payload);
         setNotice('API key updated and applied live.');
       } else {
-        await api.createApiKey({
+        const isCustom = provider === 'custom';
+        const trimmedCustomName = customProviderName.trim();
+        if (isCustom && !trimmedCustomName) {
+          setError('Provider Name is required for a custom provider.');
+          setSaving(false);
+          return;
+        }
+        const payload = {
           label: label.trim(),
           provider,
           api_key: apiKeyValue.trim(),
           capabilities: keyCaps,
           is_active: isActive,
+        };
+        if (isCustom) {
+          payload.custom_provider_name = trimmedCustomName;
+        }
+        const created = await api.createApiKey(payload);
+        const freshData = await api.listApiKeys(activeConversationId || undefined);
+        const matchedProvider = (freshData?.providers || []).find(
+          (p) => p.provider === created?.provider
+        );
+        setKeys(freshData.keys || []);
+        setProviders(freshData.providers || []);
+        setModels(freshData.models || []);
+        setActiveModel(freshData.active_model || null);
+        setScopedConvId(freshData.conversation_id || null);
+        setActiveCount(freshData.active_count || 0);
+        setRegistrationResult({
+          provider: created?.provider || provider,
+          displayName:
+            created?.provider_display_name || matchedProvider?.display_name || provider,
+          integrationStatus: created?.integration_status || 'connected',
+          integrationMessage: created?.integration_message || '',
+          discoveredModelsCount: created?.discovered_models_count || 0,
+          capabilities: matchedProvider?.capabilities?.length
+            ? matchedProvider.capabilities
+            : created?.capabilities || [],
+          isEnabled: matchedProvider ? Boolean(matchedProvider.is_enabled) : Boolean(created?.is_active),
         });
-        setNotice('New API key added and applied live without restarting.');
+        setNotice('');
+        setCustomProviderName('');
+        setModalOpen(false);
+        return;
       }
+      setCustomProviderName('');
       setModalOpen(false);
       await loadData();
     } catch (err) {
@@ -212,6 +262,9 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
   };
 
   const handleRevoke = async (entry) => {
+    if (!window.confirm(`Revoke API key "${entry.label}"? This action cannot be undone.`)) {
+      return;
+    }
     setError('');
     setNotice('');
     try {
@@ -231,30 +284,6 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
       await loadData();
     } catch (err) {
       setError(err.message);
-    }
-  };
-
-  const handleRegisterProvider = async (e) => {
-    e.preventDefault();
-    setSaving(true);
-    setError('');
-    try {
-      await api.registerProvider(newProv);
-      setNotice(`Provider '${newProv.display_name}' registered dynamically.`);
-      setProvModalOpen(false);
-      setNewProv({
-        slug: '',
-        display_name: '',
-        base_url: '',
-        adapter_type: 'openai_compatible',
-        capabilities: ['chat'],
-        requires_api_key: true,
-      });
-      await loadData();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -355,17 +384,6 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
             </a>
             <button
               type="button"
-              onClick={() => {
-                setError('');
-                setProvModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-violet-700 bg-sky-50 dark:bg-violet-950/30 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-violet-200"
-            >
-              <Server className="h-3.5 w-3.5" />
-              Add Provider
-            </button>
-            <button
-              type="button"
               onClick={() => openCreateModal()}
               disabled={providers.length === 0}
               className="inline-flex items-center gap-1.5 rounded-xl ascen-gradient px-4 py-2 text-xs font-semibold text-white shadow-soft hover:opacity-95 disabled:opacity-50"
@@ -399,6 +417,56 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
           </button>
         </div>
 
+        {registrationResult && (
+          <div
+            data-testid="provider-registration-summary"
+            className={`rounded-2xl border p-4 text-xs flex items-start justify-between gap-3 ${
+              registrationResult.integrationStatus === 'requires_integration'
+                ? 'border-amber-200 bg-amber-50/80 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200'
+                : 'border-emerald-200 bg-emerald-50/80 text-emerald-900 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-200'
+            }`}
+          >
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2 font-semibold">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{registrationResult.displayName}</span>
+                <span className="rounded-full bg-white/80 dark:bg-slate-900/70 border border-current/20 px-2 py-0.5 text-[10px]">
+                  {registrationResult.integrationStatus === 'requires_integration'
+                    ? 'Integration Required'
+                    : 'Connected'}
+                </span>
+                <span className="rounded-full bg-white/80 dark:bg-slate-900/70 border border-current/20 px-2 py-0.5 text-[10px]">
+                  {registrationResult.isEnabled ? 'Enabled' : 'Disabled'}
+                </span>
+              </div>
+              {registrationResult.integrationMessage && (
+                <p className="opacity-90 leading-relaxed">{registrationResult.integrationMessage}</p>
+              )}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+                <span>
+                  Discovered models: <strong>{registrationResult.discoveredModelsCount}</strong>
+                </span>
+                <span>
+                  Supported capabilities:{' '}
+                  <strong>
+                    {registrationResult.capabilities.length
+                      ? registrationResult.capabilities.map((c) => c.replace('_', ' ')).join(', ')
+                      : 'None verified'}
+                  </strong>
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRegistrationResult(null)}
+              aria-label="Dismiss registration summary"
+              className="rounded-lg p-1 opacity-70 hover:opacity-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
         {notice && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 dark:bg-emerald-950/30 dark:border-emerald-800/60 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
@@ -406,7 +474,7 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
           </div>
         )}
 
-        {error && !modalOpen && !provModalOpen && !modelModalOpen && (
+        {error && !modalOpen && !modelModalOpen && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 dark:bg-rose-950/30 dark:border-rose-800/60 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
             {error}
           </div>
@@ -431,12 +499,18 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
                     </span>
                     <span
                       className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        p.configured
+                        p.source === 'requires_integration'
+                          ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                          : p.configured
                           ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
                           : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
                       }`}
                     >
-                      {p.is_enabled ? p.source : 'disabled'}
+                      {p.source === 'requires_integration'
+                        ? 'Integration Required'
+                        : p.is_enabled
+                        ? p.source
+                        : 'disabled'}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-1">
@@ -841,25 +915,59 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Provider</label>
+                <label htmlFor="api-key-provider" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Provider</label>
                 <select
+                  id="api-key-provider"
                   value={provider}
-                  disabled={Boolean(editingKey)}
+                  disabled={Boolean(editingKey || fixedProvider)}
                   onChange={(e) => {
                     const nextSlug = e.target.value;
                     setProvider(nextSlug);
-                    const meta = providers.find((p) => p.provider === nextSlug);
-                    setKeyCaps(meta?.capabilities ? [...meta.capabilities] : ['chat']);
+                    if (nextSlug !== 'custom') {
+                      setCustomProviderName('');
+                      const meta = providers.find((p) => p.provider === nextSlug);
+                      setKeyCaps(meta?.capabilities ? [...meta.capabilities] : []);
+                    } else {
+                      setKeyCaps(['chat']);
+                    }
                   }}
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm disabled:opacity-60"
                 >
-                  {providers.map((p) => (
-                    <option key={p.provider} value={p.provider}>
-                      {p.display_name}
+                  {editingKey ? (
+                    <option value={editingKey.provider}>
+                      {editingKey.provider_display_name || editingKey.provider}
                     </option>
-                  ))}
+                  ) : fixedProvider ? (
+                    <option value={fixedProvider}>
+                      {selectedProviderMeta?.display_name || fixedProvider}
+                    </option>
+                  ) : (
+                    ADD_KEY_PROVIDER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
+              {!editingKey && provider === 'custom' && (
+                <div>
+                  <label htmlFor="api-key-custom-provider-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Provider Name
+                  </label>
+                  <input
+                    id="api-key-custom-provider-name"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={120}
+                    value={customProviderName}
+                    onChange={(e) => setCustomProviderName(e.target.value)}
+                    placeholder="e.g., Groq"
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm focus:outline-none focus:border-blue-400"
+                  />
+                </div>
+              )}
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -893,21 +1001,41 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Permitted Capabilities</label>
                 <div className="flex flex-wrap gap-1.5">
-                  {ALL_CAPABILITIES.map((cap) => (
-                    <button
-                      key={cap}
-                      type="button"
-                      onClick={() => toggleCap(cap, keyCaps, setKeyCaps)}
-                      className={`rounded-full px-2.5 py-1 text-[11px] font-medium border ${
-                        keyCaps.includes(cap)
-                          ? 'bg-violet-100 border-violet-300 text-violet-800 dark:bg-violet-950/60 dark:border-violet-600 dark:text-violet-200'
-                          : 'bg-white border-slate-200 text-slate-500 dark:bg-slate-950 dark:border-slate-700'
-                      }`}
-                    >
-                      {cap.replace('_', ' ')}
-                    </button>
-                  ))}
+                  {ALL_CAPABILITIES.map((cap) => {
+                    const isCustom = !editingKey && provider === 'custom';
+                    const supportedSet = new Set(selectedProviderMeta?.capabilities || []);
+                    const unsupported = !isCustom && selectedProviderMeta ? !supportedSet.has(cap) : false;
+                    return (
+                      <button
+                        key={cap}
+                        type="button"
+                        disabled={unsupported}
+                        title={
+                          unsupported
+                            ? `${selectedProviderMeta?.display_name || provider} does not support ${cap.replace('_', ' ')}`
+                            : isCustom
+                            ? 'Verified automatically against discovered models and adapter capabilities'
+                            : undefined
+                        }
+                        onClick={() => toggleCap(cap, keyCaps, setKeyCaps)}
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-medium border ${
+                          unsupported
+                            ? 'bg-slate-50 border-slate-200 text-slate-300 dark:bg-slate-900 dark:border-slate-800 dark:text-slate-600 cursor-not-allowed'
+                            : keyCaps.includes(cap)
+                            ? 'bg-violet-100 border-violet-300 text-violet-800 dark:bg-violet-950/60 dark:border-violet-600 dark:text-violet-200'
+                            : 'bg-white border-slate-200 text-slate-500 dark:bg-slate-950 dark:border-slate-700'
+                        }`}
+                      >
+                        {cap.replace('_', ' ')}
+                      </button>
+                    );
+                  })}
                 </div>
+                {!editingKey && provider === 'custom' && (
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Supported providers are verified automatically via their API and restricted to discovered capabilities. Unrecognized providers are stored encrypted with status <strong>Integration Required</strong>.
+                  </p>
+                )}
               </div>
               <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
                 <input type="checkbox" checked={isActive} onChange={(e) => setIsActive(e.target.checked)} className="rounded border-slate-300" />
@@ -919,40 +1047,6 @@ export default function ApiKeysPage({ activeConversationId = null, liveTaskEvent
                 <button type="submit" disabled={saving} className="rounded-xl ascen-gradient px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
                   {saving ? 'Saving...' : editingKey ? 'Save Changes' : 'Add API Key'}
                 </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Register Provider Modal */}
-      {provModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => setProvModalOpen(false)} />
-          <div className="relative z-10 w-full max-w-md rounded-3xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">Register Dynamic Provider</h3>
-              <button type="button" onClick={() => setProvModalOpen(false)} className="rounded-lg p-1 text-slate-400"><X className="h-5 w-5" /></button>
-            </div>
-            <form onSubmit={handleRegisterProvider} className="space-y-3.5 text-xs">
-              <input required value={newProv.slug} onChange={(e) => setNewProv({ ...newProv, slug: e.target.value })} placeholder="Slug (e.g., groq, mistral, together)" className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm" />
-              <input required value={newProv.display_name} onChange={(e) => setNewProv({ ...newProv, display_name: e.target.value })} placeholder="Display Name" className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm" />
-              <input required value={newProv.base_url} onChange={(e) => setNewProv({ ...newProv, base_url: e.target.value })} placeholder="Base URL (e.g., https://api.groq.com/openai/v1)" className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono" />
-              <div className="flex flex-wrap gap-1.5">
-                {ALL_CAPABILITIES.map((cap) => (
-                  <button key={cap} type="button" onClick={() => toggleCap(cap, newProv.capabilities, (c) => setNewProv({ ...newProv, capabilities: c }))} className={`rounded-full px-2.5 py-1 text-[11px] border ${newProv.capabilities.includes(cap) ? 'bg-violet-100 border-violet-300 text-violet-800 dark:bg-violet-950/60 dark:text-violet-200' : 'border-slate-200 text-slate-500'}`}>
-                    {cap}
-                  </button>
-                ))}
-              </div>
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={newProv.requires_api_key} onChange={(e) => setNewProv({ ...newProv, requires_api_key: e.target.checked })} />
-                Requires API key
-              </label>
-              {error && <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</div>}
-              <div className="flex justify-end gap-2 pt-1">
-                <button type="button" onClick={() => setProvModalOpen(false)} className="rounded-xl border border-slate-200 px-4 py-2">Cancel</button>
-                <button type="submit" disabled={saving} className="rounded-xl ascen-gradient px-4 py-2 font-semibold text-white">Register</button>
               </div>
             </form>
           </div>

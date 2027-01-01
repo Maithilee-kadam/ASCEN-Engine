@@ -1,5 +1,7 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { Loader2, WrapText, Map, AlignLeft, Minus, Plus, Columns2, Rows2 } from 'lucide-react';
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Loader2, WrapText, Map, AlignLeft, Minus, Plus, Columns2, Rows2, Search, Eye, Code2 } from 'lucide-react';
 
 const LazyEditor = lazy(() =>
   import('@monaco-editor/react').then((mod) => ({ default: mod.Editor || mod.default }))
@@ -70,7 +72,12 @@ export default function MonacoCodeEditor({
   const [minimap, setMinimap] = useState(false);
   const [fontSize, setFontSize] = useState(13);
   const [sideBySide, setSideBySide] = useState(sideBySideProp ?? true);
+  const [previewMd, setPreviewMd] = useState(false);
   const [editorRef, setEditorRef] = useState(null);
+  const onSaveRef = useRef(onSave);
+  useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
   const [isDark, setIsDark] = useState(
     () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
   );
@@ -84,17 +91,14 @@ export default function MonacoCodeEditor({
     return () => obs.disconnect();
   }, []);
 
-  const handleMount = useCallback(
-    (editor, monaco) => {
-      setEditorRef(editor);
-      if (onSave && monaco?.KeyMod && monaco?.KeyCode) {
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-          onSave();
-        });
-      }
-    },
-    [onSave]
-  );
+  const handleMount = useCallback((editor, monaco) => {
+    setEditorRef(editor);
+    if (monaco?.KeyMod && monaco?.KeyCode) {
+      editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+        onSaveRef.current?.();
+      });
+    }
+  }, []);
 
   useEffect(() => {
     if (!editorRef || !revealLine?.line || mode !== 'code') return;
@@ -112,7 +116,15 @@ export default function MonacoCodeEditor({
     editorRef?.getAction?.('editor.action.formatDocument')?.run?.();
   }, [editorRef]);
 
+  const handleFindReplace = useCallback(() => {
+    const action = editorRef?.getAction?.(
+      readOnly ? 'actions.find' : 'editor.action.startFindReplaceAction'
+    );
+    action?.run?.();
+  }, [editorRef, readOnly]);
+
   const monacoLang = mapLanguage(language);
+  const isMarkdown = mode === 'code' && monacoLang === 'markdown';
   const theme = isDark ? 'vs-dark' : 'vs';
 
   const fallbackTextarea =
@@ -134,6 +146,29 @@ export default function MonacoCodeEditor({
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
       <div className="flex items-center justify-end gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 px-2.5 py-1 text-[10px] text-slate-500 dark:text-slate-400">
+        {isMarkdown && (
+          <button
+            type="button"
+            onClick={() => setPreviewMd((p) => !p)}
+            title={previewMd ? 'Switch to Markdown source' : 'Preview rendered Markdown'}
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-200 dark:hover:bg-slate-800 ${
+              previewMd ? 'text-violet-600 dark:text-violet-400 font-semibold' : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {previewMd ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+            {previewMd ? 'Source' : 'Preview'}
+          </button>
+        )}
+        {mode === 'code' && !previewMd && (
+          <button
+            type="button"
+            onClick={handleFindReplace}
+            title={readOnly ? 'Find in file (Ctrl+F)' : 'Find & Replace (Ctrl+H)'}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-200 dark:hover:bg-slate-800"
+          >
+            <Search className="h-3 w-3" /> {readOnly ? 'Find' : 'Find/Replace'}
+          </button>
+        )}
         {mode === 'diff' && (
           <button
             type="button"
@@ -197,6 +232,11 @@ export default function MonacoCodeEditor({
       </div>
 
       <div className="flex-1 min-h-0">
+        {isMarkdown && previewMd ? (
+          <div className="h-full overflow-y-auto bg-white dark:bg-slate-950 px-6 py-4 prose prose-sm dark:prose-invert max-w-none">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{value || ''}</ReactMarkdown>
+          </div>
+        ) : (
         <MonacoErrorBoundary fallback={fallbackTextarea}>
           <Suspense
             fallback={
@@ -213,6 +253,8 @@ export default function MonacoCodeEditor({
                 original={original}
                 modified={modified}
                 theme={theme}
+                keepCurrentOriginalModel
+                keepCurrentModifiedModel
                 options={{
                   readOnly: true,
                   renderSideBySide: sideBySide,
@@ -246,6 +288,7 @@ export default function MonacoCodeEditor({
             )}
           </Suspense>
         </MonacoErrorBoundary>
+        )}
       </div>
     </div>
   );

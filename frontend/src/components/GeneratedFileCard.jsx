@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
-  Check,
   CheckCircle2,
-  Download,
+  Code2,
   Eye,
   FileArchive,
   FileCode2,
@@ -12,9 +11,26 @@ import {
   FileText,
   Loader2,
   Presentation,
-  X,
 } from 'lucide-react';
 import { api } from '../services/api';
+import DownloadButton from './DownloadButton';
+import FilePreviewModal from './FilePreviewModal';
+
+const PREVIEWABLE_EXTENSIONS = new Set([
+  '.pdf',
+  '.docx',
+  '.pptx',
+  '.xlsx',
+  '.csv',
+  '.txt',
+  '.md',
+  '.json',
+  '.py',
+  '.js',
+  '.html',
+  '.css',
+  '.zip',
+]);
 
 function formatBytes(bytes) {
   const n = Number(bytes);
@@ -120,93 +136,147 @@ function buildMetaSummary(ext, meta) {
   return parts;
 }
 
-export default function GeneratedFileCard({ artifact }) {
-  const [downloadState, setDownloadState] = useState('idle'); // idle | downloading | done | error
+export default function GeneratedFileCard({ artifact, onOpenWorkspace }) {
   const [downloadError, setDownloadError] = useState('');
-  const [previewState, setPreviewState] = useState('idle'); // idle | loading | open | error
-  const [previewUrl, setPreviewUrl] = useState('');
+  const [isOpeningWorkspace, setIsOpeningWorkspace] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
+  const openingWorkspaceRef = useRef(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewData, setPreviewData] = useState(null);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState('');
   const [previewError, setPreviewError] = useState('');
+  const previewAbortRef = useRef(null);
+  const previewReqIdRef = useRef(0);
+  const pdfBlobUrlRef = useRef('');
 
   const filename = artifact.filename || artifact.name || 'download';
   const dotIdx = filename.lastIndexOf('.');
-  const extension = artifact.extension || (dotIdx >= 0 ? filename.slice(dotIdx).toLowerCase() : '');
+  const extension = (artifact.extension || (dotIdx >= 0 ? filename.slice(dotIdx) : '')).toLowerCase();
   const style = getFormatStyle(extension);
   const { Icon } = style;
   const status = (artifact.status || 'ready').toLowerCase();
   const isFailed = status === 'failed' || status === 'error';
   const isPending = status === 'generating' || status === 'pending';
+  const isUnverified = status === 'completed_unverified' || status === 'uncompiled' || status === 'partially_verified';
+  const isNeedsReview = status === 'needs_review';
   const isPdf = extension === '.pdf';
+  const isZip = extension === '.zip';
+  const canOpenInWorkspace = Boolean(onOpenWorkspace && artifact.file_id && isZip);
+  const canPreview = PREVIEWABLE_EXTENSIONS.has(extension) && Boolean(artifact.file_id);
   const meta = artifact.metadata || {};
   const metaParts = buildMetaSummary(extension, meta);
   const zipEntries = extension === '.zip' && Array.isArray(meta.files) ? meta.files : [];
-  const dlUrl = artifact.download_url || artifact.url || (artifact.file_id ? `/api/v1/files/${artifact.file_id}/download` : '');
+  const dlUrl =
+    artifact.download_url ||
+    artifact.url ||
+    (artifact.file_id ? `/api/v1/files/${artifact.file_id}/download` : '');
+
+  useEffect(() => {
+    pdfBlobUrlRef.current = pdfBlobUrl;
+  }, [pdfBlobUrl]);
 
   useEffect(() => {
     return () => {
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
+      if (pdfBlobUrlRef.current) {
+        URL.revokeObjectURL(pdfBlobUrlRef.current);
+        pdfBlobUrlRef.current = '';
       }
     };
-  }, [previewUrl]);
+  }, []);
 
-  useEffect(() => {
-    if (previewState !== 'open') return undefined;
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        setPreviewState('idle');
-        setPreviewUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return '';
-        });
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [previewState]);
+  const cancelActivePreview = () => {
+    previewReqIdRef.current += 1;
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
+    }
+  };
 
   const closePreview = () => {
-    setPreviewState('idle');
-    setPreviewUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return '';
-    });
+    cancelActivePreview();
+    setPreviewOpen(false);
+    setPreviewLoading(false);
+    setPreviewError('');
+    setDownloadError('');
+    if (pdfBlobUrlRef.current) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current);
+      pdfBlobUrlRef.current = '';
+    }
+    setPdfBlobUrl('');
   };
 
   const handlePreview = async () => {
-    if (!dlUrl || previewState === 'loading') return;
-    if (previewState === 'open') {
-      closePreview();
-      return;
-    }
-    setPreviewState('loading');
+    if (!canPreview) return;
+    cancelActivePreview();
+    const reqId = previewReqIdRef.current;
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
+    setPreviewOpen(true);
+    setPreviewLoading(true);
     setPreviewError('');
+    setDownloadError('');
+    setPreviewData(null);
+
     try {
-      const blob = await api.fetchFileBlob(dlUrl);
-      const pdfBlob =
-        blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
-      const url = URL.createObjectURL(pdfBlob);
-      setPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
-      });
-      setPreviewState('open');
+      if (isPdf && dlUrl) {
+        const blob = await api.fetchFileBlob(dlUrl, { signal: controller.signal });
+        if (previewReqIdRef.current !== reqId || controller.signal.aborted) {
+          return;
+        }
+        const typed =
+          blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+        const url = URL.createObjectURL(typed);
+        if (pdfBlobUrlRef.current && pdfBlobUrlRef.current !== url) {
+          URL.revokeObjectURL(pdfBlobUrlRef.current);
+        }
+        pdfBlobUrlRef.current = url;
+        setPdfBlobUrl(url);
+      } else {
+        const res = await api.previewFile(artifact.file_id, { signal: controller.signal });
+        if (previewReqIdRef.current !== reqId || controller.signal.aborted) {
+          return;
+        }
+        setPreviewData(res?.preview || null);
+      }
     } catch (err) {
-      setPreviewState('error');
-      setPreviewError(err?.message || 'Could not preview this PDF.');
+      if (err?.name === 'AbortError' || previewReqIdRef.current !== reqId) {
+        return;
+      }
+      setPreviewError(err?.message || 'Could not load preview for this file.');
+    } finally {
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+      if (previewReqIdRef.current === reqId) {
+        setPreviewLoading(false);
+      }
     }
   };
 
-  const handleDownload = async () => {
-    if (!dlUrl || downloadState === 'downloading') return;
-    setDownloadState('downloading');
-    setDownloadError('');
+  const handleOpenInWorkspace = async () => {
+    if (!canOpenInWorkspace || openingWorkspaceRef.current) return;
+    openingWorkspaceRef.current = true;
+    setIsOpeningWorkspace(true);
+    setWorkspaceError('');
     try {
-      await api.downloadFile(dlUrl, filename);
-      setDownloadState('done');
-      setTimeout(() => setDownloadState('idle'), 2000);
+      const projectName = filename.replace(/\.zip$/i, '') || null;
+      const ws = await api.openWorkspaceFromFile(artifact.file_id, projectName);
+      if (ws?.id) {
+        onOpenWorkspace(ws.id);
+      } else {
+        setWorkspaceError('Could not open archive in Code Workspace.');
+      }
     } catch (err) {
-      setDownloadState('error');
-      setDownloadError(err?.message || 'Download failed. Please try again.');
+      setWorkspaceError(err?.message || 'Could not open archive in Code Workspace.');
+    } finally {
+      openingWorkspaceRef.current = false;
+      setIsOpeningWorkspace(false);
     }
   };
 
@@ -215,7 +285,7 @@ export default function GeneratedFileCard({ artifact }) {
       data-testid="generated-file-card"
       className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-card p-3.5 max-w-lg space-y-2.5 transition-colors hover:border-blue-300 dark:hover:border-violet-600/60"
     >
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <div
             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${style.iconBg}`}
@@ -248,6 +318,16 @@ export default function GeneratedFileCard({ artifact }) {
                   <Loader2 className="h-3 w-3 animate-spin" />
                   Generating
                 </span>
+              ) : isNeedsReview ? (
+                <span className="inline-flex items-center gap-1 font-medium text-orange-600 dark:text-orange-400">
+                  <AlertCircle className="h-3 w-3" />
+                  Needs Review
+                </span>
+              ) : isUnverified ? (
+                <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                  <AlertCircle className="h-3 w-3" />
+                  Unverified
+                </span>
               ) : (
                 <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
                   <CheckCircle2 className="h-3 w-3" />
@@ -259,16 +339,31 @@ export default function GeneratedFileCard({ artifact }) {
         </div>
 
         {!isFailed && !isPending && dlUrl && (
-          <div className="flex items-center gap-1.5 shrink-0">
-            {isPdf && (
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {canOpenInWorkspace && (
+              <button
+                type="button"
+                onClick={handleOpenInWorkspace}
+                disabled={isOpeningWorkspace}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/50 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/40 disabled:opacity-60 transition-colors"
+              >
+                {isOpeningWorkspace ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Code2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isOpeningWorkspace ? 'Opening...' : 'Open in Workspace'}</span>
+              </button>
+            )}
+            {canPreview && (
               <button
                 type="button"
                 onClick={handlePreview}
-                disabled={previewState === 'loading'}
+                disabled={previewLoading}
                 aria-label={`Preview ${filename}`}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 transition-colors"
               >
-                {previewState === 'loading' ? (
+                {previewLoading ? (
                   <>
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span>Loading...</span>
@@ -281,92 +376,34 @@ export default function GeneratedFileCard({ artifact }) {
                 )}
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleDownload}
-              disabled={downloadState === 'downloading'}
-              aria-label={`Download ${filename}`}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl ascen-gradient px-3 py-1.5 text-xs font-semibold text-white shadow-soft hover:opacity-95 disabled:opacity-60 transition-opacity"
-            >
-              {downloadState === 'downloading' ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>Saving...</span>
-                </>
-              ) : downloadState === 'done' ? (
-                <>
-                  <Check className="h-3.5 w-3.5" />
-                  <span>Downloaded</span>
-                </>
-              ) : (
-                <>
-                  <Download className="h-3.5 w-3.5" />
-                  <span>Download</span>
-                </>
-              )}
-            </button>
+            <DownloadButton
+              url={dlUrl}
+              filename={filename}
+              onError={setDownloadError}
+            />
           </div>
         )}
       </div>
 
-      {(downloadError || previewError) && (
+      {(downloadError || workspaceError) && (
         <div role="alert" className="text-[11px] text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-          <span>{downloadError || previewError}</span>
+          <span>{workspaceError || downloadError}</span>
         </div>
       )}
 
-      {previewState === 'open' && previewUrl && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Preview ${filename}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
-          onClick={closePreview}
-        >
-          <div
-            className="flex h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-4 py-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <FileText className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
-                <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                  {filename}
-                </span>
-                {meta.page_count ? (
-                  <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">
-                    · {meta.page_count} {meta.page_count === 1 ? 'page' : 'pages'}
-                  </span>
-                ) : null}
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleDownload}
-                  className="inline-flex items-center gap-1.5 rounded-xl ascen-gradient px-3 py-1.5 text-xs font-semibold text-white shadow-soft"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>Download</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={closePreview}
-                  aria-label="Close PDF preview"
-                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-            <iframe
-              title={`PDF Preview: ${filename}`}
-              src={previewUrl}
-              className="flex-1 w-full bg-slate-100 dark:bg-slate-950"
-            />
-          </div>
-        </div>
-      )}
+      <FilePreviewModal
+        open={previewOpen}
+        filename={filename}
+        formatLabel={style.label}
+        metaText={metaParts.join(' · ')}
+        downloadUrl={dlUrl}
+        pdfBlobUrl={pdfBlobUrl}
+        previewData={previewData}
+        loading={previewLoading}
+        error={previewError}
+        onClose={closePreview}
+      />
 
       {zipEntries.length > 0 && (
         <details className="text-xs text-slate-600 dark:text-slate-300">

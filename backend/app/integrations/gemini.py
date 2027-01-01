@@ -9,6 +9,7 @@ import httpx
 from app.core.config import get_settings
 from app.core.exceptions import ProviderError
 from app.security.api_keys import get_effective_api_key, get_provider_base_url
+from typing import Any, AsyncIterator
 from app.integrations.base import (
     BaseAIProvider,
     ChatMessage,
@@ -49,6 +50,7 @@ class GeminiProvider(BaseAIProvider):
 
     name = "gemini"
     supports_tools = True
+    supports_streaming = True
 
     def is_configured(self) -> bool:
         return bool(get_effective_api_key(self.name))
@@ -131,8 +133,19 @@ class GeminiProvider(BaseAIProvider):
             raise ProviderError(
                 internal_detail=f"Gemini returned no candidates for {model_id}."
             )
-        parts = candidates[0].get("content", {}).get("parts") or []
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        finish_reason = cand0.get("finishReason")
+        parts = cand0.get("content", {}).get("parts") or []
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+        if not text:
+            raise ProviderError(
+                error_code="empty_content",
+                internal_detail=(
+                    f"Gemini returned empty text for {model_id} "
+                    f"(finishReason={finish_reason})."
+                ),
+                retryable=False,
+            )
         usage = data.get("usageMetadata") or {}
         prompt_tok, cand_tok, think_tok, cached_tok, total_tok = _parse_gemini_usage(usage)
         return ProviderChatResponse(
@@ -145,7 +158,22 @@ class GeminiProvider(BaseAIProvider):
             tokens_cached=cached_tok,
             total_tokens=total_tok,
             latency_ms=latency_ms,
+            raw_metadata={
+                "finish_reason": finish_reason,
+                "truncated": str(finish_reason or "").upper() == "MAX_TOKENS",
+            },
         )
+
+    def _append_text_turn(self, contents: list[dict], role: str, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if contents and contents[-1].get("role") == role:
+            prev_parts = contents[-1].get("parts") or []
+            if prev_parts and all("text" in p and len(p) == 1 for p in prev_parts if isinstance(p, dict)):
+                prev_parts.append({"text": clean})
+                return
+        contents.append({"role": role, "parts": [{"text": clean}]})
 
     def _build_tool_contents(
         self,
@@ -154,6 +182,7 @@ class GeminiProvider(BaseAIProvider):
     ) -> tuple[list[str], list[dict]]:
         system_texts: list[str] = []
         contents: list[dict] = []
+        converted_foreign_tool_turn = False
 
         for msg in messages:
             if msg.role == "system":
@@ -161,6 +190,7 @@ class GeminiProvider(BaseAIProvider):
                 continue
 
             if msg.role == "assistant":
+                converted_foreign_tool_turn = False
                 meta = msg.provider_metadata or {}
                 same_gemini_model = (
                     meta.get("provider") == self.name
@@ -172,6 +202,26 @@ class GeminiProvider(BaseAIProvider):
                 if same_gemini_model and isinstance(raw_parts, list) and raw_parts:
                     contents.append({"role": "model", "parts": copy.deepcopy(raw_parts)})
                     continue
+
+                if msg.tool_calls:
+                    all_signed_for_model = all(
+                        tc.thought_signature
+                        and tc.raw_provider == self.name
+                        and tc.raw_model_id == model_id
+                        for tc in msg.tool_calls
+                    )
+                    if not all_signed_for_model:
+                        # Cross-provider/cross-model tool calls lack a valid thoughtSignature
+                        # for this Gemini model; convert to plain text context to prevent HTTP 400.
+                        lines: list[str] = []
+                        if msg.content:
+                            lines.append(msg.content)
+                        for tc in msg.tool_calls:
+                            args_json = json.dumps(tc.arguments if isinstance(tc.arguments, dict) else {}, default=str)
+                            lines.append(f"[Prior tool call: {tc.name}({args_json[:600]})]")
+                        self._append_text_turn(contents, "model", "\n".join(lines))
+                        converted_foreign_tool_turn = True
+                        continue
 
                 parts: list[dict] = []
                 if msg.content:
@@ -196,6 +246,16 @@ class GeminiProvider(BaseAIProvider):
                 continue
 
             if msg.role == "tool" or msg.tool_results:
+                if converted_foreign_tool_turn:
+                    result_lines: list[str] = []
+                    for tr in msg.tool_results:
+                        raw_res = json.dumps(tr.content, default=str) if not isinstance(tr.content, str) else tr.content
+                        status_tag = "ERROR" if tr.is_error else "OK"
+                        result_lines.append(f"[Prior tool result {tr.name} ({status_tag}): {raw_res[:4000]}]")
+                    self._append_text_turn(contents, "user", "\n".join(result_lines))
+                    converted_foreign_tool_turn = False
+                    continue
+
                 parts = []
                 for tr in msg.tool_results:
                     resp_obj = tr.content if isinstance(tr.content, dict) else {"result": tr.content}
@@ -213,12 +273,19 @@ class GeminiProvider(BaseAIProvider):
                     contents.append({"role": "user", "parts": parts})
                 continue
 
-            user_parts: list[dict] = [{"text": msg.content}]
+            converted_foreign_tool_turn = False
             if msg.image_base64 and msg.image_mime:
-                user_parts.append(
-                    {"inlineData": {"mimeType": msg.image_mime, "data": msg.image_base64}}
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": msg.content},
+                            {"inlineData": {"mimeType": msg.image_mime, "data": msg.image_base64}},
+                        ],
+                    }
                 )
-            contents.append({"role": "user", "parts": user_parts})
+            else:
+                self._append_text_turn(contents, "user", msg.content)
 
         if not contents:
             contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
@@ -591,3 +658,97 @@ class GeminiProvider(BaseAIProvider):
         if raw_audio.startswith(b"RIFF") and raw_audio[8:12] == b"WAVE":
             return raw_audio, "audio/wav"
         return raw_audio, mime_type.split(";", 1)[0].strip()
+
+    async def stream_chat(
+        self,
+        messages: list[ChatMessage],
+        model_id: str,
+        timeout_seconds: float = 45.0,
+        temperature: float = 0.7,
+        max_tokens: int = 1500,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Streams Gemini text deltas via official SSE endpoint using `x-goog-api-key` header."""
+        self._require_configured()
+        settings = get_settings()
+        base = (get_provider_base_url(self.name) or settings.GEMINI_BASE_URL).rstrip("/")
+        url = f"{base}/models/{model_id}:streamGenerateContent"
+        params = {"alt": "sse"}
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            "x-goog-api-key": get_effective_api_key(self.name),
+        }
+        payload = self._build_payload(messages, temperature, max_tokens)
+
+        start = time.perf_counter()
+        chunks: list[str] = []
+        usage: dict = {}
+        finish_reason = None
+        http_timeout = httpx.Timeout(timeout_seconds, connect=10.0, read=timeout_seconds)
+
+        try:
+            async with httpx.AsyncClient(timeout=http_timeout) as client:
+                async with client.stream("POST", url, params=params, headers=headers, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        resp.raise_for_status()
+                    async for raw_line in resp.aiter_lines():
+                        line = (raw_line or "").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(event.get("usageMetadata"), dict):
+                            usage = event["usageMetadata"]
+                        candidates = event.get("candidates") or []
+                        if not candidates:
+                            continue
+                        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+                        if cand0.get("finishReason"):
+                            finish_reason = cand0.get("finishReason")
+                        parts = (cand0.get("content") or {}).get("parts") or []
+                        delta = "".join(
+                            p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)
+                        )
+                        if delta:
+                            chunks.append(delta)
+                            yield {"type": "chunk", "text": delta}
+        except Exception as exc:
+            if isinstance(exc, asyncio.TimeoutError):
+                exc = httpx.ReadTimeout(f"Hard timeout after {timeout_seconds}s")
+            raise self._map_http_error(exc, model_id)
+
+        full_text = "".join(chunks).strip()
+        if not full_text:
+            raise ProviderError(
+                error_code="empty_content",
+                internal_detail=f"Gemini stream returned empty text for {model_id} (finishReason={finish_reason}).",
+                retryable=False,
+            )
+
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        prompt_tok, cand_tok, think_tok, cached_tok, total_tok = _parse_gemini_usage(usage)
+        yield {
+            "type": "done",
+            "response": ProviderChatResponse(
+                content=full_text,
+                provider=self.name,
+                model_id=model_id,
+                tokens_in=prompt_tok,
+                tokens_out=cand_tok,
+                tokens_thinking=think_tok,
+                tokens_cached=cached_tok,
+                total_tokens=total_tok,
+                latency_ms=latency_ms,
+                raw_metadata={
+                    "finish_reason": finish_reason,
+                    "truncated": str(finish_reason or "").upper() == "MAX_TOKENS",
+                    "streamed": True,
+                },
+            ),
+        }

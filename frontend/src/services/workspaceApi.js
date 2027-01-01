@@ -1,3 +1,96 @@
+const EXCLUDED_DIRS = new Set([
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.venv',
+  'venv',
+  'env',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  'dist',
+  'build',
+  'target',
+  'out',
+  'coverage',
+  '.cache',
+  '.gradle',
+  '.idea',
+  '.vscode',
+  'bin',
+  'obj',
+]);
+
+const BLOCKED_EXTENSIONS = new Set([
+  '.exe', '.dll', '.so', '.dylib', '.bin', '.msi', '.bat', '.cmd',
+  '.ps1', '.com', '.scr', '.vbs', '.p12', '.pfx', '.pem', '.key',
+  '.jks', '.keystore', '.kdbx', '.db', '.sqlite', '.sqlite3',
+  '.zip', '.tar', '.gz', '.7z', '.rar', '.jar', '.war', '.class',
+  '.pyc', '.pyo', '.pyd', '.whl', '.iso', '.dmg',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.mp3', '.mp4',
+  '.wav', '.avi', '.mov', '.pdf', '.woff', '.woff2', '.ttf', '.eot',
+]);
+
+const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+
+const SECRET_FILE_RE =
+  /(^|\/)\.env($|\.(?!example$|sample$|template$).+)|credentials\.json$|secrets?\.(json|ya?ml|toml|txt|py)$|id_(rsa|ed25519|ecdsa|dsa)$|service[-_]?account.*\.json$/i;
+
+const MAX_WORKSPACE_FILES = 400;
+const MAX_SINGLE_FILE_BYTES = 1 * 1024 * 1024; // 1 MB per file
+const MAX_TOTAL_WORKSPACE_BYTES = 15 * 1024 * 1024; // 15 MB total
+
+function shouldSkipUploadFile(file, relPath) {
+  const normalized = String(relPath || file?.name || '').replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length === 0) return true;
+  if (parts.slice(0, -1).some((p) => EXCLUDED_DIRS.has(p.toLowerCase()))) return true;
+  const fileName = parts[parts.length - 1].toLowerCase();
+  if (OS_JUNK_FILES.has(fileName)) return true;
+  if (SECRET_FILE_RE.test(normalized)) return true;
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx > 0 && !fileName.endsWith('.env.example')) {
+    const ext = fileName.slice(dotIdx);
+    if (BLOCKED_EXTENSIONS.has(ext)) return true;
+  }
+  if (typeof file?.size === 'number' && file.size > MAX_SINGLE_FILE_BYTES) return true;
+  return false;
+}
+
+async function buildFilteredFolderForm(fileList) {
+  const form = new FormData();
+  const paths = [];
+  let totalBytes = 0;
+
+  for (const f of fileList) {
+    if (paths.length >= MAX_WORKSPACE_FILES) break;
+    const rel = f.webkitRelativePath || f.name;
+    if (shouldSkipUploadFile(f, rel)) continue;
+    const size = typeof f.size === 'number' ? f.size : 0;
+    if (totalBytes + size > MAX_TOTAL_WORKSPACE_BYTES) continue;
+
+    // Buffer file bytes in memory so locked/stale disk handles cannot abort the whole multipart upload
+    let blob;
+    try {
+      const buf = await f.arrayBuffer();
+      if (buf.byteLength > MAX_SINGLE_FILE_BYTES) continue;
+      if (totalBytes + buf.byteLength > MAX_TOTAL_WORKSPACE_BYTES) continue;
+      blob = new Blob([buf], { type: f.type || 'application/octet-stream' });
+      totalBytes += buf.byteLength;
+    } catch {
+      continue;
+    }
+    form.append('files', blob, f.name);
+    paths.push(rel);
+  }
+  return { form, paths };
+}
+
 /**
  * Dedicated Code Workspace API client factory.
  * Preserves identical URL, method, payload, and auth contracts to api.js.
@@ -14,23 +107,17 @@ export function createWorkspaceApi({ request, buildFileUrl }) {
       if (name) form.append('name', name);
       return request('/workspaces/upload-zip', { method: 'POST', body: form });
     },
-    uploadWorkspaceFolder: (fileList, name = null, conversationId = null) => {
-      const form = new FormData();
-      const paths = [];
-      const skipDirs = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__']);
-      for (const f of fileList) {
-        const rel = f.webkitRelativePath || f.name;
-        const parts = rel.replace(/\\/g, '/').split('/');
-        if (parts.slice(0, -1).some((p) => skipDirs.has(p.toLowerCase()))) {
-          continue;
-        }
-        form.append('files', f, f.name);
-        paths.push(rel);
-      }
+    openWorkspaceFromFile: (fileId, name = null) =>
+      request(
+        `/workspaces/from-file/${encodeURIComponent(fileId)}${
+          name ? `?name=${encodeURIComponent(name)}` : ''
+        }`,
+        { method: 'POST' }
+      ),
+    uploadWorkspaceFolder: async (fileList, name = null, conversationId = null) => {
+      const { form, paths } = await buildFilteredFolderForm(fileList);
       if (paths.length === 0) {
-        return Promise.reject(
-          new Error('No uploadable project files were found in the selected folder.')
-        );
+        throw new Error('No uploadable project files were found in the selected folder.');
       }
       form.append('paths', JSON.stringify(paths));
       if (name) form.append('name', name);
@@ -138,6 +225,12 @@ export function createWorkspaceApi({ request, buildFileUrl }) {
     runWorkspaceAiAction: (id, payload) =>
       request(`/workspaces/${id}/ai-action`, { method: 'POST', body: payload }),
     getTerminalRuntimes: (id) => request(`/workspaces/${id}/terminal/runtimes`),
+    getPtyTerminalRuntimes: (id) => request(`/workspaces/${id}/terminal/pty-runtimes`),
+    listPtyTerminalSessions: (id) => request(`/workspaces/${id}/terminal/sessions`),
+    killPtyTerminalSession: (id, sessionId) =>
+      request(`/workspaces/${id}/terminal/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      }),
     getTerminalHistory: (id, limit = 20) =>
       request(`/workspaces/${id}/terminal/history?limit=${encodeURIComponent(limit)}`),
     runTerminalCommand: (id, payload) =>
@@ -166,11 +259,23 @@ export function createWorkspaceApi({ request, buildFileUrl }) {
       request(`/workspaces/${id}/services/${serviceId}/logs?tail=${encodeURIComponent(tail)}`),
     checkWorkspaceServiceHealth: (id, serviceId) =>
       request(`/workspaces/${id}/services/${serviceId}/health`),
+    smokeCheckWorkspaceService: (id, serviceId) =>
+      request(`/workspaces/${id}/services/${serviceId}/smoke-check`, { method: 'POST' }),
+    autoRepairWorkspaceService: (id, serviceId, maxAttempts = 2, runSmokeCheck = true) =>
+      request(
+        `/workspaces/${id}/services/${serviceId}/auto-repair?max_attempts=${encodeURIComponent(maxAttempts)}&run_smoke_check=${encodeURIComponent(runSmokeCheck)}`,
+        { method: 'POST' }
+      ),
     listWorkspacePreviews: (id) => request(`/workspaces/${id}/previews`),
     verifyWorkspacePreview: (id, serviceId) =>
       request(`/workspaces/${id}/previews/${serviceId}/verify`, { method: 'POST' }),
     createPreviewSession: (id, serviceId) =>
       request(`/workspaces/${id}/previews/${serviceId}/session`, {
+        method: 'POST',
+        credentials: 'include',
+      }),
+    createLivePortSession: (id, containerPort) =>
+      request(`/workspaces/${id}/live/${encodeURIComponent(containerPort)}/session`, {
         method: 'POST',
         credentials: 'include',
       }),

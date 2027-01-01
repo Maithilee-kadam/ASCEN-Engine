@@ -170,10 +170,13 @@ class MockAIProvider(BaseAIProvider):
 
 @pytest.fixture(autouse=True)
 def _reset_router_cooldowns():
+    from app.agent.task_failover import model_degradation_tracker
     from app.router.omni_router import clear_cooldowns
     clear_cooldowns()
+    model_degradation_tracker.clear()
     yield
     clear_cooldowns()
+    model_degradation_tracker.clear()
 
 
 @pytest.fixture()
@@ -211,6 +214,7 @@ def client(db_session, tmp_path: Path, monkeypatch):
     monkeypatch.setattr(settings, "POLLINATIONS_API_KEY", "")
     monkeypatch.setattr(settings, "POLLINATIONS_ENABLED", False)
     monkeypatch.setattr(settings, "ALLOW_PAID_FALLBACK", False)
+    monkeypatch.setattr(settings, "VALIDATE_GEMINI_ON_CREATE", False)
 
     def _override_get_db():
         try:
@@ -219,10 +223,31 @@ def client(db_session, tmp_path: Path, monkeypatch):
             pass
 
     app.dependency_overrides[get_db] = _override_get_db
+    import app.database.session as db_session_mod
     import app.main as main_mod
     from app.router.omni_router import clear_cooldowns
     from app.security.api_keys import clear_dynamic_key_cache
+
+    test_engine = db_session.get_bind()
+    TestingSessionLocal = sessionmaker(
+        autocommit=False, autoflush=False, bind=test_engine, future=True
+    )
+    monkeypatch.setattr(main_mod, "init_db", lambda: None)
+    monkeypatch.setattr(main_mod, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(db_session_mod, "engine", test_engine)
     monkeypatch.setattr(main_mod, "refresh_dynamic_key_cache", lambda _db: clear_dynamic_key_cache())
+
+    # Isolate FastAPI lifespan from the live host Docker daemon during tests so
+    # TestClient startup/shutdown never kills running user project containers.
+    async def _noop_reconcile(_db):
+        return {"reconciled": 0, "orphaned_containers": 0, "orphaned_networks": 0}
+
+    async def _noop_shutdown(_db):
+        return {"workspaces_cleaned": 0, "removed_containers": 0}
+
+    monkeypatch.setattr(main_mod.service_manager, "reconcile_on_startup", _noop_reconcile)
+    monkeypatch.setattr(main_mod.service_manager, "shutdown_cleanup", _noop_shutdown)
     clear_dynamic_key_cache()
     clear_cooldowns()
     with TestClient(app) as tc:

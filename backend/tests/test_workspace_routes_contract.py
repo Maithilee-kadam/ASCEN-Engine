@@ -1,13 +1,13 @@
 import inspect
 
-from app.api import multimodal as multimodal_api
 from app.api import workspace as workspace_api
-from app.api._refs import validate_project_ref
+from app.api._refs import validate_conversation_ref
 from app.main import app
 
 
 EXPECTED_WORKSPACE_PATHS_AND_METHODS = {
     "/api/v1/workspaces": {"GET"},
+    "/api/v1/workspaces/from-file/{file_id}": {"POST"},
     "/api/v1/workspaces/upload-zip": {"POST"},
     "/api/v1/workspaces/upload-folder": {"POST"},
     "/api/v1/workspaces/{workspace_id}": {"GET", "DELETE"},
@@ -38,6 +38,9 @@ EXPECTED_WORKSPACE_PATHS_AND_METHODS = {
     "/api/v1/workspaces/{workspace_id}/changes/reject": {"POST"},
     "/api/v1/workspaces/{workspace_id}/changes/undo": {"POST"},
     "/api/v1/workspaces/{workspace_id}/terminal/runtimes": {"GET"},
+    "/api/v1/workspaces/{workspace_id}/terminal/pty-runtimes": {"GET"},
+    "/api/v1/workspaces/{workspace_id}/terminal/sessions": {"GET"},
+    "/api/v1/workspaces/{workspace_id}/terminal/sessions/{session_id}": {"DELETE"},
     "/api/v1/workspaces/{workspace_id}/terminal/history": {"GET"},
     "/api/v1/workspaces/{workspace_id}/terminal/run": {"POST"},
     "/api/v1/workspaces/{workspace_id}/terminal/{execution_id}/cancel": {"POST"},
@@ -61,6 +64,13 @@ EXPECTED_WORKSPACE_PATHS_AND_METHODS = {
     "/api/v1/workspaces/{workspace_id}/preview/{service_id}/{path}": {
         "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
     },
+    "/api/v1/workspaces/{workspace_id}/live/{container_port}/session": {"POST"},
+    "/api/v1/workspaces/{workspace_id}/live/{container_port}": {
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
+    },
+    "/api/v1/workspaces/{workspace_id}/live/{container_port}/{path}": {
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
+    },
     "/api/v1/workspaces/{workspace_id}/git-status": {"GET"},
     "/api/v1/workspaces/{workspace_id}/download": {"GET"},
 }
@@ -76,10 +86,9 @@ def test_workspace_openapi_contract_preserved():
     assert actual == EXPECTED_WORKSPACE_PATHS_AND_METHODS
 
 
-def test_multimodal_uses_shared_refs_module():
-    assert multimodal_api._validate_project_ref is validate_project_ref
-    assert workspace_api._validate_project_ref is validate_project_ref
-    assert "app.api._refs" in inspect.getsource(multimodal_api)
+def test_workspace_uses_shared_refs_module():
+    assert workspace_api._validate_conversation_ref is validate_conversation_ref
+    assert "app.api._refs" in inspect.getsource(workspace_api)
 
 
 def test_workspace_module_exports_patchable_runner_symbols():

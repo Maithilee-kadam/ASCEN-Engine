@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     APP_NAME: str = "ASCEN Engine"
     APP_ENV: str = "development"
     DEBUG: bool = False
+    LOG_HTTP_REQUESTS: bool = True
+    LOG_OUTBOUND_HTTP: bool = True
     API_PREFIX: str = "/api/v1"
 
     # Security
@@ -43,13 +45,14 @@ class Settings(BaseSettings):
     ALLOW_PAID_FALLBACK: bool = False
     PROVIDER_TIMEOUT_SECONDS: float = 45.0
     PROVIDER_MAX_RETRIES: int = 2
+    VALIDATE_GEMINI_ON_CREATE: bool = True
 
     # Agent Token & Turn Budgets
     AGENT_MAX_TASK_TOKENS: int = 120000
-    AGENT_MAX_TURNS_PER_TASK: int = 12
-    AGENT_MAX_USER_DAILY_TOKENS: int = 500000
+    AGENT_MAX_TURNS_PER_TASK: int = 24
+    AGENT_MAX_USER_DAILY_TOKENS: int = 50000000
     AGENT_ESTIMATED_CHARS_PER_TOKEN: int = 4
-    AGENT_MAX_REPAIR_ATTEMPTS: int = 2
+    AGENT_MAX_REPAIR_ATTEMPTS: int = 3
     AGENT_MAX_TOOL_OUTPUT_CHARS: int = 10000
     GEMINI_CODING_MODEL: str = ""
 
@@ -63,11 +66,22 @@ class Settings(BaseSettings):
     SANDBOX_MAX_SERVICES_PER_USER: int = 6
     SANDBOX_MAX_CONCURRENT_DOCKER_OPS: int = 4
     SANDBOX_MAX_LOG_BYTES: int = 65536
+    TERMINAL_PTY_MAX_SESSIONS_PER_WORKSPACE: int = 4
+    TERMINAL_PTY_MAX_SESSIONS_PER_USER: int = 8
+    TERMINAL_PTY_IDLE_TIMEOUT_SECONDS: int = 1800
+    TERMINAL_PTY_OUTPUT_BUFFER_BYTES: int = 65536
 
     # Phase 5 Video Resource Limits
     MAX_VIDEO_UPLOAD_SIZE_MB: int = 50
     MAX_VIDEO_FRAMES: int = 12
     MAX_VIDEO_DURATION_SECONDS: int = 600
+
+    # External MCP (Model Context Protocol) Integrations
+    MCP_ALLOW_STDIO: bool = False
+    MCP_ALLOW_LOCALHOST_HTTP: bool = True
+    MCP_REQUEST_TIMEOUT_SECONDS: float = 20.0
+    MCP_MAX_SERVERS_PER_USER: int = 12
+    MCP_MAX_TOOLS_PER_SERVER: int = 40
 
     # OpenRouter (free-tier open-weight models)
     OPENROUTER_API_KEY: str = ""
@@ -95,6 +109,14 @@ class Settings(BaseSettings):
     POLLINATIONS_BASE_URL: str = "https://image.pollinations.ai"
     POLLINATIONS_IMAGE_MODEL: str = "default"
     POLLINATIONS_DAILY_FREE_LIMIT: int = 100
+
+    # Cloudflare Workers AI (free 10,000 Neurons/day; preferred via Dynamic API Key Vault as ACCOUNT_ID:API_TOKEN)
+    CLOUDFLARE_API_KEY: str = ""
+    CLOUDFLARE_ACCOUNT_ID: str = ""
+    CLOUDFLARE_API_TOKEN: str = ""
+    CLOUDFLARE_BASE_URL: str = "https://api.cloudflare.com/client/v4"
+    CLOUDFLARE_IMAGE_MODEL: str = "@cf/black-forest-labs/flux-1-schnell"
+    CLOUDFLARE_DAILY_FREE_LIMIT: int = 200
 
     # Hugging Face Inference Providers
     HUGGINGFACE_API_KEY: str = ""
@@ -181,6 +203,8 @@ class Settings(BaseSettings):
             self.HUGGINGFACE_API_KEY,
             self.COHERE_API_KEY,
             self.POLLINATIONS_API_KEY,
+            self.CLOUDFLARE_API_KEY,
+            self.CLOUDFLARE_API_TOKEN,
         ]
         return [s for s in secrets if s and len(s) >= 8]
 

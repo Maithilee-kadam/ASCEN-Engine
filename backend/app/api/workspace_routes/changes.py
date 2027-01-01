@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.agent.workspace_editor import workspace_editor
+from app.core.logging import logger
 from app.database.models import User
 from app.database.session import get_db
 from app.sandbox.universal_verifier import universal_verifier
@@ -36,6 +37,12 @@ async def ai_edit_workspace(
         attached_paths=payload.attached_paths,
     )
     workspace_service.sync_active_chat(db, ws, last_task_id=task_id)
+    logger.info(
+        "[CHANGE] staged workspace=%s task=%s analyzed_files=%d",
+        workspace_id,
+        task_id or "-",
+        len(analyzed or ()),
+    )
     return WorkspaceActionResponse(
         status="staged",
         message=staged["summary"],
@@ -60,6 +67,12 @@ async def apply_single_workspace_change(
         rel_path=payload.path,
         approved_deletion=payload.approved_deletion,
         expected_base_hash=payload.expected_base_hash,
+    )
+    logger.info(
+        "[CHANGE] applied_file workspace=%s path=%s verified=%s",
+        workspace_id,
+        applied_path,
+        payload.run_verification,
     )
     verification = None
     if payload.run_verification:
@@ -95,6 +108,7 @@ def reject_single_workspace_change(
         ws,
         rel_path=payload.path,
     )
+    logger.info("[CHANGE] rejected_file workspace=%s path=%s", workspace_id, rejected_path)
     return WorkspaceActionResponse(
         status="rejected",
         message=f"Rejected staged change for {rejected_path}. Original file remains intact.",
@@ -112,6 +126,13 @@ async def apply_workspace_changes(
     ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
     applied, skipped = workspace_service.apply_staged_changes(
         db, ws, approved_deletions=payload.approved_deletions
+    )
+    logger.info(
+        "[CHANGE] applied_all workspace=%s applied=%d skipped=%d verified=%s",
+        workspace_id,
+        len(applied),
+        len(skipped),
+        payload.run_verification,
     )
     verification = None
     if payload.run_verification:
@@ -146,6 +167,7 @@ def reject_workspace_changes(
 ):
     ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
     workspace_service.reject_staged_changes(db, ws)
+    logger.info("[CHANGE] rejected_all workspace=%s", workspace_id)
     return WorkspaceActionResponse(
         status="rejected",
         message="Pending changes rejected. Original files remain intact.",
@@ -161,6 +183,7 @@ async def undo_workspace_changes(
 ):
     ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
     restored = workspace_service.undo_last_change(db, ws)
+    logger.info("[CHANGE] undone workspace=%s restored=%d", workspace_id, len(restored))
     files = workspace_service.read_all_files(ws)
     verification = await universal_verifier.verify(
         user_id=current_user.id,

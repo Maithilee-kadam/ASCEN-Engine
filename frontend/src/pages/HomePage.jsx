@@ -1,7 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import {
   FileSearch,
-  FolderPlus,
   Image as ImageIcon,
   MessageSquarePlus,
   Sparkles,
@@ -100,23 +99,12 @@ export default function HomePage({ onQuickSubmit, onQuickAction }) {
       action: () => onQuickAction('chat'),
     },
     {
-      id: 'project',
-      title: 'Create a Project',
-      description: 'Organize related conversations, files, and tasks',
-      icon: FolderPlus,
-      accent: 'text-violet-600 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40',
-      action: () => onQuickAction('project'),
-    },
-    {
       id: 'image',
       title: 'Generate Images',
       description: 'Turn your text descriptions into custom visuals',
       icon: ImageIcon,
       accent: 'text-purple-600 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40',
-      action: () => {
-        setMode('image');
-        setPrompt('Generate an image of ');
-      },
+      action: () => onQuickAction('image'),
     },
     {
       id: 'files',
@@ -175,8 +163,8 @@ export default function HomePage({ onQuickSubmit, onQuickAction }) {
           large
         />
 
-        {/* Four Quick Actions */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        {/* Quick Actions */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
           {quickActions.map((item) => {
             const Icon = item.icon;
             return (

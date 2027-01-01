@@ -3,7 +3,7 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy import create_engine, inspect, text
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     BudgetExceededError,
     NotFoundError,
@@ -207,9 +207,9 @@ def test_additive_usage_record_migration_preserves_existing_rows(tmp_path, monke
 # ---------------- Budget Enforcement ----------------
 
 def test_default_budget_settings_match_approved_limits():
-    cfg = get_settings()
+    cfg = Settings(_env_file=None)
     assert cfg.AGENT_MAX_TASK_TOKENS == 120000
-    assert cfg.AGENT_MAX_TURNS_PER_TASK == 12
+    assert cfg.AGENT_MAX_TURNS_PER_TASK == 24
     assert cfg.AGENT_MAX_USER_DAILY_TOKENS == 500000
 
 
@@ -604,7 +604,7 @@ async def test_turn_counting_persists_across_releases_and_excludes_failed_retrie
     user = _make_user(db_session, "turns12@example.com")
     task = task_manager.create_task(db_session, user_id=user.id, title="12 turn boundary")
     cfg = get_settings()
-    assert cfg.AGENT_MAX_TURNS_PER_TASK == 12
+    monkeypatch.setattr(cfg, "AGENT_MAX_TURNS_PER_TASK", 12)
     monkeypatch.setattr(cfg, "AGENT_MAX_TASK_TOKENS", 120000)
 
     tracker = QuotaTracker()

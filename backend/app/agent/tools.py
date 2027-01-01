@@ -224,7 +224,6 @@ class AgentToolRegistry:
         user_id: str,
         filename: str,
         content: str,
-        project_id: Optional[str] = None,
     ) -> FileRecord:
         safe_name = sanitize_filename(filename)
         ext = Path(safe_name).suffix.lower()
@@ -243,7 +242,6 @@ class AgentToolRegistry:
 
         record = FileRecord(
             user_id=user_id,
-            project_id=project_id,
             original_name=safe_name,
             stored_name=stored_name,
             mime_type=AGENT_WRITABLE_EXTENSIONS[ext],
@@ -274,11 +272,8 @@ class AgentToolRegistry:
         db: Session,
         *,
         user_id: str,
-        project_id: Optional[str] = None,
     ) -> list[FileRecord]:
         q = db.query(FileRecord).filter(FileRecord.user_id == user_id)
-        if project_id:
-            q = q.filter(FileRecord.project_id == project_id)
         return q.order_by(FileRecord.created_at.desc()).all()
 
     async def generate_image(
@@ -289,7 +284,6 @@ class AgentToolRegistry:
         prompt: str,
         width: int = 768,
         height: int = 512,
-        project_id: Optional[str] = None,
     ) -> FileRecord:
         return await self.images.generate(
             db=db,
@@ -297,7 +291,6 @@ class AgentToolRegistry:
             prompt=prompt,
             width=width,
             height=height,
-            project_id=project_id,
         )
 
     def verify_saved_html(

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.core.exceptions import ApprovalRequiredError, AscenException, NotFoundError, ValidationError
-from app.database.models import Project, Task, User
+from app.database.models import Task, User
 from app.database.session import get_db
 from app.integrations.base import ChatMessage
 from app.router.omni_router import omni_router
@@ -77,7 +77,6 @@ class TaskPlanStepInput(BaseModel):
 class TaskPlanRequest(BaseModel):
     title: str = Field(min_length=2, max_length=160)
     description: str = Field(default="", max_length=4000)
-    project_id: Optional[str] = None
     priority: int = Field(default=2, ge=1, le=5)
     steps: list[TaskPlanStepInput] = Field(min_length=1, max_length=12)
 
@@ -85,7 +84,6 @@ class TaskPlanRequest(BaseModel):
 @router.get("", response_model=list[TaskResponse])
 def list_tasks(
     status_filter: str | None = None,
-    project_id: str | None = None,
     include_subtasks: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -95,8 +93,6 @@ def list_tasks(
         q = q.filter(Task.parent_task_id.is_(None))
     if status_filter:
         q = q.filter(Task.status == status_filter)
-    if project_id:
-        q = q.filter(Task.project_id == project_id)
     return q.order_by(Task.priority.asc(), Task.created_at.desc()).all()
 
 
@@ -106,15 +102,6 @@ async def create_task(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.project_id:
-        proj = (
-            db.query(Project)
-            .filter(Project.id == payload.project_id, Project.user_id == current_user.id)
-            .first()
-        )
-        if not proj:
-            raise NotFoundError("Referenced project not found.")
-
     task = task_manager.create_task(
         db,
         user_id=current_user.id,
@@ -122,7 +109,6 @@ async def create_task(
         description=payload.description.strip(),
         task_type=payload.task_type,
         priority=payload.priority,
-        project_id=payload.project_id,
         dependencies=payload.dependencies,
         requires_approval=payload.requires_approval,
     )
@@ -199,15 +185,6 @@ async def create_task_plan(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.project_id:
-        proj = (
-            db.query(Project)
-            .filter(Project.id == payload.project_id, Project.user_id == current_user.id)
-            .first()
-        )
-        if not proj:
-            raise NotFoundError("Referenced project not found.")
-
     ordered_steps = _validate_and_order_plan_steps(payload.steps)
 
     parent = task_manager.create_task(
@@ -217,7 +194,6 @@ async def create_task_plan(
         description=payload.description.strip(),
         task_type="orchestration",
         priority=payload.priority,
-        project_id=payload.project_id,
         context_json={"mode": "planned_dag", "step_count": len(ordered_steps)},
     )
     key_to_id: dict[str, str] = {}
@@ -235,7 +211,6 @@ async def create_task_plan(
             description=step.description.strip(),
             task_type=step.task_type,
             priority=payload.priority,
-            project_id=payload.project_id,
             parent_task_id=parent.id,
             dependencies=dep_ids,
             requires_approval=needs_approval,

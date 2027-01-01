@@ -20,33 +20,6 @@ def test_validation_error_is_safe(client):
     assert "Traceback" not in resp.text
 
 
-def test_projects_crud(client):
-    headers, _ = register_and_login(client)
-
-    create = client.post(
-        "/api/v1/projects",
-        headers=headers,
-        json={"name": "Website Redesign", "description": "Plan new landing page"},
-    )
-    assert create.status_code == 201
-    proj_id = create.json()["id"]
-
-    listing = client.get("/api/v1/projects", headers=headers)
-    assert listing.status_code == 200
-    assert any(p["id"] == proj_id for p in listing.json())
-
-    updated = client.patch(
-        f"/api/v1/projects/{proj_id}",
-        headers=headers,
-        json={"status": "completed"},
-    )
-    assert updated.status_code == 200
-    assert updated.json()["status"] == "completed"
-
-    deleted = client.delete(f"/api/v1/projects/{proj_id}", headers=headers)
-    assert deleted.status_code == 204
-
-
 def test_conversations_crud(client):
     headers, _ = register_and_login(client)
 

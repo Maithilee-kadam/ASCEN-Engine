@@ -40,36 +40,12 @@ class User(Base):
     conversations: Mapped[list["Conversation"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
-    projects: Mapped[list["Project"]] = relationship(
-        back_populates="user", cascade="all, delete-orphan"
-    )
     tasks: Mapped[list["Task"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
     files: Mapped[list["FileRecord"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
-
-
-class Project(Base):
-    __tablename__ = "projects"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
-    )
-    name: Mapped[str] = mapped_column(String(160), nullable=False)
-    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
-    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
-    )
-
-    user: Mapped["User"] = relationship(back_populates="projects")
-    conversations: Mapped[list["Conversation"]] = relationship(back_populates="project")
-    tasks: Mapped[list["Task"]] = relationship(back_populates="project")
 
 
 class Conversation(Base):
@@ -79,9 +55,6 @@ class Conversation(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    project_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True
-    )
     title: Mapped[str] = mapped_column(String(200), default="New Conversation", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -89,7 +62,6 @@ class Conversation(Base):
     )
 
     user: Mapped["User"] = relationship(back_populates="conversations")
-    project: Mapped["Project | None"] = relationship(back_populates="conversations")
     messages: Mapped[list["Message"]] = relationship(
         back_populates="conversation",
         cascade="all, delete-orphan",
@@ -111,6 +83,9 @@ class Message(Base):
     status: Mapped[str] = mapped_column(String(24), default="completed", nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    edit_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    parked_under_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
@@ -122,9 +97,6 @@ class Task(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
-    )
-    project_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True
     )
     conversation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
@@ -156,7 +128,6 @@ class Task(Base):
     )
 
     user: Mapped["User"] = relationship(back_populates="tasks")
-    project: Mapped["Project | None"] = relationship(back_populates="tasks")
     history: Mapped[list["TaskExecutionHistory"]] = relationship(
         back_populates="task",
         cascade="all, delete-orphan",
@@ -242,14 +213,14 @@ class FileRecord(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    project_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True
-    )
     conversation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
     )
     message_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("messages.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    workspace_id: Mapped[str | None] = mapped_column(
+        String(36), index=True, nullable=True
     )
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
     stored_name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -365,9 +336,6 @@ class CodeWorkspace(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    project_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True
-    )
     conversation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
     )
@@ -379,6 +347,7 @@ class CodeWorkspace(Base):
     staged_changes_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_verification_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     conversation_history_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    active_chat_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
@@ -389,6 +358,35 @@ class CodeWorkspace(Base):
         cascade="all, delete-orphan",
         order_by="WorkspaceFileVersion.created_at",
     )
+    chats: Mapped[list["WorkspaceConversation"]] = relationship(
+        back_populates="workspace",
+        cascade="all, delete-orphan",
+        order_by="WorkspaceConversation.updated_at.desc()",
+    )
+
+
+class WorkspaceConversation(Base):
+    """Persisted AI Agent chat thread scoped to a CodeWorkspace."""
+
+    __tablename__ = "workspace_conversations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("code_workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    title: Mapped[str] = mapped_column(String(200), default="New Chat", nullable=False)
+    messages_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    staged_changes_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    last_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    workspace: Mapped["CodeWorkspace"] = relationship(back_populates="chats")
 
 
 class WorkspaceFileVersion(Base):
@@ -525,3 +523,85 @@ class VerificationNetworkApproval(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ChatCodeExecution(Base):
+    """Persisted isolated Docker code execution result linked to AI Chat messages."""
+
+    __tablename__ = "chat_code_executions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    message_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("messages.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    language: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    language_label: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    runtime_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    runtime_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    image: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    files_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    entry_file: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    stdin_data: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32), default="pending", index=True, nullable=False
+    )  # passed | failed | compile_error | timeout | cancelled | awaiting_input | blocked | sandbox_unavailable | error
+    compile_status: Mapped[str] = mapped_column(
+        String(24), default="not_applicable", nullable=False
+    )  # not_applicable | passed | failed | timeout | skipped
+    compile_stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    compile_stderr: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stderr: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stdout_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    stderr_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    timed_out: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    isolated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    network_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    needs_input: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    test_results_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    interpretation_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    limitation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class McpServer(Base):
+    """User-owned external MCP (Model Context Protocol) server configuration."""
+
+    __tablename__ = "mcp_servers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    slug: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    transport: Mapped[str] = mapped_column(String(16), nullable=False, default="http")  # http | stdio
+    url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    command: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    args_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    cwd: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    encrypted_headers: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_env: Mapped[str | None] = mapped_column(Text, nullable=True)
+    has_auth: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    auth_mask: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    tools_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    last_status: Mapped[str] = mapped_column(
+        String(24), default="pending", nullable=False
+    )  # pending | connected | error | disabled
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )

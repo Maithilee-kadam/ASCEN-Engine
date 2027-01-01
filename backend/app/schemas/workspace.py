@@ -9,7 +9,6 @@ class WorkspaceSummaryResponse(BaseModel):
     id: str
     name: str
     description: str = ""
-    project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     file_count: int = 0
     excluded_count: int = 0
@@ -24,8 +23,8 @@ class WorkspaceDetailResponse(BaseModel):
     id: str
     name: str
     description: str = ""
-    project_id: Optional[str] = None
     conversation_id: Optional[str] = None
+    active_chat_id: Optional[str] = None
     profile: dict[str, Any] = Field(default_factory=dict)
     files: list[dict[str, Any]] = Field(default_factory=list)
     excluded_files: list[dict[str, Any]] = Field(default_factory=list)
@@ -37,6 +36,25 @@ class WorkspaceDetailResponse(BaseModel):
     diff_stats: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
+
+
+class WorkspaceChatSummaryResponse(BaseModel):
+    id: str
+    workspace_id: str
+    title: str
+    message_count: int = 0
+    has_staged_changes: bool = False
+    last_task_id: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkspaceChatCreateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+
+
+class WorkspaceChatUpdateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
 
 
 class WorkspaceFileResponse(BaseModel):
@@ -71,6 +89,8 @@ class WorkspaceEditRequest(BaseModel):
     instruction: str = Field(min_length=3, max_length=8000)
     active_file: Optional[str] = Field(default=None, max_length=512)
     attached_paths: list[str] = Field(default_factory=list, max_length=15)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
+    chat_id: Optional[str] = Field(default=None, max_length=36)
 
 
 class WorkspaceApplyRequest(BaseModel):
@@ -101,6 +121,7 @@ class ServiceStartRequest(BaseModel):
     allow_inter_service_network: bool = False
     allow_outbound_network: bool = False
     allow_loopback_preview: bool = False
+    extra_env: dict[str, str] = Field(default_factory=dict)
     approved: bool = False
     approval_service_id: Optional[str] = Field(default=None, max_length=64)
     command_hash: Optional[str] = Field(default=None, max_length=64)

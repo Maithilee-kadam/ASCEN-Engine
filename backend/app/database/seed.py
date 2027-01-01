@@ -1,6 +1,7 @@
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.database.models import ModelConfiguration, ProviderConfiguration
+from app.integrations.provider_catalog import is_non_text_generation_model
 
 
 def seed_provider_configs(db: Session) -> None:
@@ -84,6 +85,18 @@ def seed_provider_configs(db: Session) -> None:
             env_var_name="AIHORDE_API_KEY",
             is_enabled=True,
         ),
+        dict(
+            slug="cloudflare",
+            display_name="Cloudflare Workers AI (Free FLUX)",
+            adapter_type="cloudflare",
+            base_url=settings.CLOUDFLARE_BASE_URL,
+            capabilities=["image_generation"],
+            requires_api_key=True,
+            docs_url="https://developers.cloudflare.com/workers-ai/get-started/rest-api/",
+            placeholder="ACCOUNT_ID:API_TOKEN",
+            env_var_name="CLOUDFLARE_API_KEY",
+            is_enabled=True,
+        ),
     ]
     existing_slugs = {row.slug for row in db.query(ProviderConfiguration.slug).all()}
     added = False
@@ -162,6 +175,39 @@ def _ensure_speech_routes(db: Session, settings) -> None:
         db.commit()
 
 
+def _ensure_chat_code_routes(db: Session) -> None:
+    """Idempotently disables non-text models (image-gen, computer-use, TTS/STT, embedding)
+    from chat/code/reasoning/vision routes, ensures `code` capability is listed for Gemini,
+    and raises short `code` timeouts (<60s) to 60s. Never touches API keys, priorities of
+    working free models, or ALLOW_PAID_FALLBACK.
+    """
+    changed = False
+    for row in (
+        db.query(ModelConfiguration)
+        .filter(
+            ModelConfiguration.capability.in_(("chat", "code", "reasoning", "vision")),
+        )
+        .all()
+    ):
+        if row.is_enabled and is_non_text_generation_model(row.model_id):
+            row.is_enabled = False
+            changed = True
+        if row.capability == "code" and row.is_enabled and float(row.timeout_seconds or 0) < 60.0:
+            row.timeout_seconds = 60.0
+            changed = True
+
+    gem_prov = db.query(ProviderConfiguration).filter(ProviderConfiguration.slug == "gemini").first()
+    if gem_prov is not None:
+        caps = list(gem_prov.capabilities or [])
+        if "code" not in caps:
+            caps.append("code")
+            gem_prov.capabilities = caps
+            changed = True
+
+    if changed:
+        db.commit()
+
+
 def seed_model_configurations(db: Session) -> None:
     """Seeds initial free-tier hosted model routing entries if table is empty.
     Grok (xAI) is intentionally excluded.
@@ -188,12 +234,51 @@ def seed_model_configurations(db: Session) -> None:
                     tier="free",
                     priority=2,
                     daily_limit=500,
-                    timeout_seconds=90.0,
+                    timeout_seconds=120.0,
                 )
             )
             db.commit()
+        elif float(has_aihorde.timeout_seconds or 0) < 120.0:
+            has_aihorde.timeout_seconds = 120.0
+            db.commit()
+        # Idempotently add Cloudflare Workers AI FLUX.1 Schnell as Priority 1 image model
+        has_cloudflare = (
+            db.query(ModelConfiguration)
+            .filter(
+                ModelConfiguration.provider == "cloudflare",
+                ModelConfiguration.capability == "image_generation",
+            )
+            .first()
+        )
+        if not has_cloudflare:
+            db.add(
+                ModelConfiguration(
+                    provider="cloudflare",
+                    model_id=settings.CLOUDFLARE_IMAGE_MODEL,
+                    capability="image_generation",
+                    tier="free",
+                    priority=1,
+                    daily_limit=settings.CLOUDFLARE_DAILY_FREE_LIMIT,
+                    timeout_seconds=60.0,
+                )
+            )
+            pollinations_row = (
+                db.query(ModelConfiguration)
+                .filter(
+                    ModelConfiguration.provider == "pollinations",
+                    ModelConfiguration.capability == "image_generation",
+                )
+                .first()
+            )
+            if pollinations_row and pollinations_row.priority < 2:
+                pollinations_row.priority = 2
+            if has_aihorde and has_aihorde.priority < 3:
+                has_aihorde.priority = 3
+            db.commit()
         # Idempotently add verified Gemini STT/TTS backup routes on existing DBs
         _ensure_speech_routes(db, settings)
+        # Idempotently clean mismatched non-text models from chat/code/reasoning/vision
+        _ensure_chat_code_routes(db)
         return
 
     defaults = [
@@ -300,13 +385,22 @@ def seed_model_configurations(db: Session) -> None:
             daily_limit=settings.OPENROUTER_DAILY_FREE_LIMIT,
             timeout_seconds=settings.PROVIDER_TIMEOUT_SECONDS,
         ),
-        # Image Generation (Pollinations free tier primary, AI Horde free backup, HF optional)
+        # Image Generation (Cloudflare FLUX primary when configured, Pollinations free fallback, AI Horde backup)
+        ModelConfiguration(
+            provider="cloudflare",
+            model_id=settings.CLOUDFLARE_IMAGE_MODEL,
+            capability="image_generation",
+            tier="free",
+            priority=1,
+            daily_limit=settings.CLOUDFLARE_DAILY_FREE_LIMIT,
+            timeout_seconds=60.0,
+        ),
         ModelConfiguration(
             provider="pollinations",
             model_id=settings.POLLINATIONS_IMAGE_MODEL,
             capability="image_generation",
             tier="free",
-            priority=1,
+            priority=2,
             daily_limit=settings.POLLINATIONS_DAILY_FREE_LIMIT,
             timeout_seconds=60.0,
         ),
@@ -315,9 +409,9 @@ def seed_model_configurations(db: Session) -> None:
             model_id="Deliberate",
             capability="image_generation",
             tier="free",
-            priority=2,
+            priority=3,
             daily_limit=500,
-            timeout_seconds=90.0,
+            timeout_seconds=120.0,
         ),
         ModelConfiguration(
             provider="huggingface",

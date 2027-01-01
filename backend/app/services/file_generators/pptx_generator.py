@@ -308,6 +308,10 @@ def _build_content_slide_xml(
     )
 
 
+def _clean_md(text: str) -> str:
+    return re.sub(r"\*\*|__|`|\*", "", (text or "").strip())
+
+
 def _parse_markdown_slides(content: str, fallback_title: str) -> list[dict[str, Any]]:
     raw = (content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not raw:
@@ -329,17 +333,38 @@ def _parse_markdown_slides(content: str, fallback_title: str) -> list[dict[str, 
         subtitle = ""
         for idx, ln in enumerate(lines):
             if idx == 0 and ln.startswith("#"):
-                title = re.sub(r"^#+\s*", "", ln).strip()
+                title = _clean_md(re.sub(r"^#+\s*", "", ln))
             elif ln.startswith(("- ", "* ", "+ ")):
-                bullets.append(re.sub(r"\*\*|__|`|\\*", "", ln[2:].strip()))
+                bullets.append(_clean_md(ln[2:]))
             elif re.match(r"^\d+[.)]\s+", ln):
-                bullets.append(re.sub(r"\*\*|__|`|\\*", "", re.sub(r"^\d+[.)]\s+", "", ln).strip()))
+                bullets.append(_clean_md(re.sub(r"^\d+[.)]\s+", "", ln)))
             elif idx == 1 and not bullets and len(ln) <= 120 and len(lines) > 2:
-                subtitle = re.sub(r"\*\*|__|`|\\*", "", ln)
+                subtitle = _clean_md(ln)
             else:
-                bullets.append(re.sub(r"\*\*|__|`|\\*", "", ln))
+                bullets.append(_clean_md(ln))
         slides.append({"title": title, "subtitle": subtitle, "bullets": bullets})
     return slides or [{"title": fallback_title or "Presentation", "subtitle": "", "bullets": [raw[:300]]}]
+
+
+def _split_overflowing_slides(slides: list[dict[str, Any]], max_bullets_per_slide: int = 8) -> list[dict[str, Any]]:
+    """Splits content slides with too many bullets into clean continuation slides."""
+    out: list[dict[str, Any]] = []
+    for idx, s in enumerate(slides):
+        bullets = list(s.get("bullets") or [])
+        if idx == 0 or len(bullets) <= max_bullets_per_slide:
+            out.append(s)
+            continue
+        for chunk_idx in range(0, len(bullets), max_bullets_per_slide):
+            part = bullets[chunk_idx : chunk_idx + max_bullets_per_slide]
+            title = s["title"] if chunk_idx == 0 else f"{s['title']} (cont.)"
+            out.append(
+                {
+                    "title": title,
+                    "subtitle": s.get("subtitle", "") if chunk_idx == 0 else "",
+                    "bullets": part,
+                }
+            )
+    return out
 
 
 def build_pptx_bytes(
@@ -358,11 +383,22 @@ def build_pptx_bytes(
             bullets_raw = s.get("bullets") or s.get("points") or s.get("body") or []
             if isinstance(bullets_raw, str):
                 bullets_raw = [ln.strip(" -*+") for ln in bullets_raw.splitlines() if ln.strip()]
+            bullets_list = [_clean_md(str(b)) for b in bullets_raw if str(b).strip()]
+            # Include compact table rows or code snippet lines cleanly when supplied on a slide
+            table_rows = s.get("table")
+            if isinstance(table_rows, list):
+                for tr in table_rows[:12]:
+                    if isinstance(tr, (list, tuple)):
+                        bullets_list.append(" | ".join(_clean_md(str(c)) for c in tr))
+            code_block = s.get("code")
+            if isinstance(code_block, str) and code_block.strip():
+                for cl in code_block.strip().splitlines()[:8]:
+                    bullets_list.append(cl)
             norm_slides.append(
                 {
                     "title": str(s.get("title") or title or "Slide").strip(),
                     "subtitle": str(s.get("subtitle") or "").strip(),
-                    "bullets": [str(b).strip() for b in bullets_raw if str(b).strip()],
+                    "bullets": bullets_list,
                 }
             )
     else:
@@ -385,6 +421,7 @@ def build_pptx_bytes(
             },
         )
 
+    norm_slides = _split_overflowing_slides(norm_slides, max_bullets_per_slide=8)
     total = len(norm_slides)
 
     content_types = [

@@ -6,6 +6,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from app.core.config import get_settings
+from app.core.logging import logger
 
 
 class SlidingWindowRateLimiter:
@@ -66,6 +67,15 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         allowed, retry_after = await rate_limiter.allow(bucket_key, limit=limit, window_seconds=60)
         if not allowed:
+            logger.warning(
+                "[RATE_LIMIT] client=%s bucket=%s limit=%d/60s retry_after=%ds method=%s path=%s",
+                client_ip,
+                bucket_name,
+                limit,
+                retry_after,
+                request.method,
+                path,
+            )
             return JSONResponse(
                 status_code=429,
                 content={

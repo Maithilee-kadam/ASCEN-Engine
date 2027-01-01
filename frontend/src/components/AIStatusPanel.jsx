@@ -15,6 +15,8 @@ export const EMPTY_MODEL_STATUS = Object.freeze({
   status: 'idle',
   usage_source: 'empty',
   failover_history: [],
+  daily_tokens_used: null,
+  daily_tokens_limit: null,
 });
 
 function fmtNum(val) {
@@ -50,6 +52,12 @@ export default function AIStatusPanel({ status, isLoading }) {
       ? effective.context_limit
       : null;
 
+  const hasDailyQuota =
+    effective.daily_tokens_used !== null &&
+    effective.daily_tokens_used !== undefined &&
+    effective.daily_tokens_limit !== null &&
+    effective.daily_tokens_limit !== undefined;
+
   return (
     <div
       data-testid="ai-status-panel"
@@ -76,6 +84,14 @@ export default function AIStatusPanel({ status, isLoading }) {
             {isLoading && effective.usage_source === 'empty' ? '...' : fmtNum(remainingVal)}
           </span>
         </div>
+        {hasDailyQuota && (
+          <div>
+            <span className="font-sans text-slate-500 mr-1.5">Today:</span>
+            <span className="text-sky-300">
+              {Number(effective.daily_tokens_used).toLocaleString()} / {Number(effective.daily_tokens_limit).toLocaleString()}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -222,24 +222,21 @@ def test_sql_injection_payload_safely_parameterized(client):
     payload = "' OR '1'='1"
     r = client.get(f"/api/v1/conversations/{payload}", headers=headers)
     assert r.status_code == 404
-    r2 = client.get(f"/api/v1/projects/{payload}", headers=headers)
-    assert r2.status_code == 404
     r3 = client.get("/api/v1/conversations", headers=headers)
     assert r3.status_code == 200
     assert r3.json() == []
 
 
-def test_full_cross_user_isolation_conversations_projects_tasks_files_usage(client):
+def test_full_cross_user_isolation_conversations_tasks_files_usage(client):
     import io
     from starlette.websockets import WebSocketDisconnect
 
     ha, _ = register_and_login(client, "iso_a@example.com", "Alice Iso")
     hb, _ = register_and_login(client, "iso_b@example.com", "Bob Iso")
 
-    # Alice creates project, conversation, task, and uploaded document
-    proj = client.post("/api/v1/projects", headers=ha, json={"name": "Alice Proj"}).json()
-    conv = client.post("/api/v1/conversations", headers=ha, json={"title": "Alice Conv", "project_id": proj["id"]}).json()
-    task = client.post("/api/v1/tasks", headers=ha, json={"title": "Alice Task", "project_id": proj["id"]}).json()
+    # Alice creates conversation, task, and uploaded document
+    conv = client.post("/api/v1/conversations", headers=ha, json={"title": "Alice Conv"}).json()
+    task = client.post("/api/v1/tasks", headers=ha, json={"title": "Alice Task"}).json()
     up = client.post(
         "/api/v1/files/upload",
         headers=ha,
@@ -252,11 +249,6 @@ def test_full_cross_user_isolation_conversations_projects_tasks_files_usage(clie
     assert client.patch(f"/api/v1/conversations/{conv['id']}", headers=hb, json={"title": "X"}).status_code == 404
     assert client.delete(f"/api/v1/conversations/{conv['id']}", headers=hb).status_code == 404
     assert client.post(f"/api/v1/conversations/{conv['id']}/messages", headers=hb, json={"content": "hi"}).status_code == 404
-
-    # Bob cannot read, modify, or delete Alice's project
-    assert client.get(f"/api/v1/projects/{proj['id']}", headers=hb).status_code == 404
-    assert client.patch(f"/api/v1/projects/{proj['id']}", headers=hb, json={"name": "X"}).status_code == 404
-    assert client.delete(f"/api/v1/projects/{proj['id']}", headers=hb).status_code == 404
 
     # Bob cannot read, run, approve, cancel, or delete Alice's task (nor see history)
     assert client.get(f"/api/v1/tasks/{task['id']}", headers=hb).status_code == 404
@@ -271,7 +263,7 @@ def test_full_cross_user_isolation_conversations_projects_tasks_files_usage(clie
     assert client.get(f"/api/v1/files/{up['id']}/download").status_code == 401
     assert client.delete(f"/api/v1/files/{up['id']}", headers=hb).status_code == 404
 
-    # Bob's agent goal cannot read Alice's conversation or project
+    # Bob's agent goal cannot read Alice's conversation
     assert client.get(f"/api/v1/agent/goals/{task['id']}", headers=hb).status_code == 404
     assert client.post(f"/api/v1/agent/goals/{task['id']}/cancel", headers=hb).status_code == 404
 

@@ -78,6 +78,16 @@ class EmbeddingService:
             return []
 
         embedded_chunks = [c for c in chunks if c.embedding]
+        file_ids_seen = {c.file_id for c in chunks if c.file_id}
+        file_names: dict[str, str] = {}
+        if file_ids_seen:
+            for rec in (
+                db.query(FileRecord.id, FileRecord.original_name)
+                .filter(FileRecord.id.in_(file_ids_seen), FileRecord.user_id == user_id)
+                .all()
+            ):
+                file_names[rec.id] = rec.original_name or "document"
+
         if embedded_chunks:
             query_res = await self.router.route_embeddings(db=db, texts=[query], user_id=user_id)
             query_vec = query_res.embeddings[0]
@@ -85,6 +95,7 @@ class EmbeddingService:
                 {
                     "chunk_id": c.id,
                     "file_id": c.file_id,
+                    "source_name": file_names.get(c.file_id, "document"),
                     "chunk_index": c.chunk_index,
                     "content": c.content,
                     "score": round(cosine_similarity(query_vec, c.embedding), 4),
@@ -103,6 +114,7 @@ class EmbeddingService:
                     {
                         "chunk_id": c.id,
                         "file_id": c.file_id,
+                        "source_name": file_names.get(c.file_id, "document"),
                         "chunk_index": c.chunk_index,
                         "content": c.content,
                         "score": round(overlap, 4),

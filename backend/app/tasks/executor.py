@@ -102,10 +102,12 @@ class TaskExecutor:
                     )
                     done_count += 1
 
-                if not ready:
+                if not ready and not blocked_by_failure:
                     if pending_ids:
                         raise RuntimeError("Task execution stalled due to unsatisfied dependencies.")
                     break
+                if not ready:
+                    continue
 
                 # Sort ready wave by priority (1=highest)
                 ready.sort(key=lambda x: x.priority)

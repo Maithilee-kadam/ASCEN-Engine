@@ -2,20 +2,23 @@ import re
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile, status
-from fastapi.responses import FileResponse as FastAPIFileResponse
+from fastapi.responses import FileResponse as FastAPIFileResponse, JSONResponse
 from sqlalchemy.orm import Session
 from app.core.exceptions import AuthenticationError, NotFoundError, ValidationError
-from app.database.models import Conversation, FileRecord, Project, User
+from app.core.logging import logger
+from app.database.models import Conversation, FileRecord, User
 from app.database.session import get_db
 from app.schemas.file import (
     FileCleanupRequest,
     FileCleanupResponse,
+    FilePreviewResponse,
     FileResponse,
     GenerateFilesRequest,
     GenerateFilesResponse,
 )
 from app.security.dependencies import get_current_user, get_user_from_token
 from app.security.file_validation import resolve_user_storage_path, save_user_file, validate_upload
+from app.services.document_preview_service import build_file_preview
 from app.services.document_service import document_service
 from app.services.file_generation_service import (
     GENERATED_FILE_FORMATS,
@@ -57,6 +60,7 @@ def _to_response(record: FileRecord) -> FileResponse:
         else record.extracted_text
     )
     ext = Path(record.original_name or "").suffix.lower() or None
+    meta = dict(record.metadata_json or {})
     return FileResponse(
         id=record.id,
         original_name=record.original_name,
@@ -64,11 +68,11 @@ def _to_response(record: FileRecord) -> FileResponse:
         size_bytes=record.size_bytes,
         category=record.category,
         status=record.status or "ready",
-        project_id=record.project_id,
         conversation_id=record.conversation_id,
         message_id=record.message_id,
+        workspace_id=record.workspace_id or (str(meta["workspace_id"]) if meta.get("workspace_id") else None),
         extension=ext,
-        metadata=dict(record.metadata_json or {}),
+        metadata=meta,
         extracted_preview=preview,
         download_url=f"/api/v1/files/{record.id}/download",
         created_at=record.created_at,
@@ -91,19 +95,9 @@ def _verify_conversation_ownership(db: Session, user_id: str, conversation_id: O
 @router.post("/upload", response_model=FileResponse, status_code=status.HTTP_201_CREATED)
 async def upload_file(
     file: UploadFile = File(...),
-    project_id: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if project_id:
-        proj = (
-            db.query(Project)
-            .filter(Project.id == project_id, Project.user_id == current_user.id)
-            .first()
-        )
-        if not proj:
-            raise NotFoundError("Referenced project not found.")
-
     raw_bytes = await file.read()
     safe_name, ext = validate_upload(file.filename or "upload", file.content_type, raw_bytes)
     stored_name = save_user_file(current_user.id, ext, raw_bytes)
@@ -118,7 +112,6 @@ async def upload_file(
 
     record = FileRecord(
         user_id=current_user.id,
-        project_id=project_id,
         original_name=safe_name,
         stored_name=stored_name,
         mime_type=(file.content_type or "application/octet-stream").split(";", 1)[0].strip(),
@@ -140,15 +133,17 @@ def generate_files(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.project_id:
-        proj = (
-            db.query(Project)
-            .filter(Project.id == payload.project_id, Project.user_id == current_user.id)
+    _verify_conversation_ownership(db, current_user.id, payload.conversation_id)
+
+    if payload.workspace_id:
+        from app.database.models import CodeWorkspace
+        ws_ok = (
+            db.query(CodeWorkspace.id)
+            .filter(CodeWorkspace.id == str(payload.workspace_id), CodeWorkspace.user_id == current_user.id)
             .first()
         )
-        if not proj:
-            raise NotFoundError("Referenced project not found.")
-    _verify_conversation_ownership(db, current_user.id, payload.conversation_id)
+        if not ws_ok:
+            raise NotFoundError("Referenced workspace not found.")
 
     specs = [
         GeneratedFileSpec(
@@ -182,7 +177,11 @@ def generate_files(
             user_id=current_user.id,
             spec=zip_spec,
             conversation_id=payload.conversation_id,
-            project_id=payload.project_id,
+            workspace_id=payload.workspace_id,
+        )
+        logger.info(
+            f"AUDIT file_generated user={current_user.id[:8]} file={rec.id[:8]} "
+            f"ext=.zip size={rec.size_bytes} status=ready"
         )
         return GenerateFilesResponse(files=[_to_response(rec)], artifacts=[art])
 
@@ -191,8 +190,13 @@ def generate_files(
         user_id=current_user.id,
         specs=specs,
         conversation_id=payload.conversation_id,
-        project_id=payload.project_id,
+        workspace_id=payload.workspace_id,
     )
+    for r in records:
+        logger.info(
+            f"AUDIT file_generated user={current_user.id[:8]} file={r.id[:8]} "
+            f"ext={Path(r.original_name or '').suffix.lower()} size={r.size_bytes} status=ready"
+        )
     return GenerateFilesResponse(
         files=[_to_response(r) for r in records],
         artifacts=artifacts,
@@ -201,15 +205,12 @@ def generate_files(
 
 @router.get("", response_model=list[FileResponse])
 def list_files(
-    project_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     category: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     q = db.query(FileRecord).filter(FileRecord.user_id == current_user.id)
-    if project_id:
-        q = q.filter(FileRecord.project_id == project_id)
     if conversation_id:
         q = q.filter(FileRecord.conversation_id == conversation_id)
     if category in ("upload", "generated"):
@@ -244,7 +245,6 @@ def package_conversation_zip(
         user_id=current_user.id,
         conversation_id=conversation_id,
         filename=filename,
-        project_id=conv.project_id if conv else None,
     )
     return _to_response(record)
 
@@ -264,6 +264,99 @@ def cleanup_files(
     return FileCleanupResponse(**result)
 
 
+def _verify_workspace_file_access(db: Session, user_id: str, record: FileRecord) -> None:
+    """Ensures any file linked to a Code Workspace belongs to the requesting user's workspace."""
+    meta_ws_id = (record.metadata_json or {}).get("workspace_id") if isinstance(record.metadata_json, dict) else None
+    ws_id = record.workspace_id or meta_ws_id
+    if not ws_id:
+        return
+    from app.database.models import CodeWorkspace
+    ws_ok = (
+        db.query(CodeWorkspace.id)
+        .filter(CodeWorkspace.id == str(ws_id), CodeWorkspace.user_id == user_id)
+        .first()
+    )
+    if not ws_ok:
+        raise NotFoundError("File not found.")
+
+
+@router.get("/{file_id}", response_model=FileResponse)
+def get_file_detail(
+    file_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    safe_id = _validate_file_id(file_id)
+    record = (
+        db.query(FileRecord)
+        .filter(FileRecord.id == safe_id, FileRecord.user_id == current_user.id)
+        .first()
+    )
+    if not record:
+        raise NotFoundError("File not found.")
+    _verify_workspace_file_access(db, current_user.id, record)
+    return _to_response(record)
+
+
+@router.get("/{file_id}/preview", response_model=FilePreviewResponse)
+def preview_file(
+    file_id: str,
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    jwt_token = None
+    if authorization and authorization.lower().startswith("bearer "):
+        jwt_token = authorization.split(" ", 1)[1].strip()
+    elif token:
+        jwt_token = token
+    if not jwt_token:
+        raise AuthenticationError("Authentication required to preview this file.")
+
+    user = get_user_from_token(jwt_token, db)
+    safe_id = _validate_file_id(file_id)
+    record = (
+        db.query(FileRecord)
+        .filter(FileRecord.id == safe_id, FileRecord.user_id == user.id)
+        .first()
+    )
+    if not record:
+        raise NotFoundError("File not found.")
+    _verify_workspace_file_access(db, user.id, record)
+    path = resolve_user_storage_path(user.id, record.stored_name)
+    if not path.exists() or not path.is_file():
+        raise NotFoundError("Stored file could not be located.")
+
+    mime_type = _resolve_mime_type(record)
+    ext = Path(record.original_name or "").suffix.lower() or None
+    preview_data = build_file_preview(
+        path,
+        original_name=record.original_name,
+        mime_type=mime_type,
+    )
+    logger.info(
+        f"AUDIT file_previewed user={user.id[:8]} file={record.id[:8]} "
+        f"ext={ext or ''} kind={preview_data.get('kind', 'unknown')}"
+    )
+    payload = FilePreviewResponse(
+        file_id=record.id,
+        original_name=record.original_name,
+        extension=ext,
+        mime_type=mime_type,
+        size_bytes=record.size_bytes,
+        status=record.status or "ready",
+        download_url=f"/api/v1/files/{record.id}/download",
+        preview=preview_data,
+    )
+    return JSONResponse(
+        content=payload.model_dump(mode="json"),
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.get("/{file_id}/metadata", response_model=FileResponse)
 def get_file_metadata(
     file_id: str,
@@ -278,6 +371,7 @@ def get_file_metadata(
     )
     if not record:
         raise NotFoundError("File not found.")
+    _verify_workspace_file_access(db, current_user.id, record)
     return _to_response(record)
 
 
@@ -306,6 +400,7 @@ def download_file(
     )
     if not record:
         raise NotFoundError("File not found.")
+    _verify_workspace_file_access(db, user.id, record)
     path = resolve_user_storage_path(user.id, record.stored_name)
     if not path.exists() or not path.is_file():
         raise NotFoundError("Stored file could not be located.")
@@ -314,6 +409,10 @@ def download_file(
     safe_inline_mimes = {"image/png", "image/jpeg", "image/webp", "image/gif"}
     is_safe_inline = mime_type.lower() in safe_inline_mimes
     disposition = "attachment" if (download or not is_safe_inline) else "inline"
+    logger.info(
+        f"AUDIT file_downloaded user={user.id[:8]} file={record.id[:8]} "
+        f"ext={Path(record.original_name or '').suffix.lower()} size={record.size_bytes}"
+    )
     return FastAPIFileResponse(
         path=str(path),
         media_type=mime_type,
@@ -340,9 +439,14 @@ def delete_file(
     )
     if not record:
         raise NotFoundError("File not found.")
+    _verify_workspace_file_access(db, current_user.id, record)
     path = resolve_user_storage_path(current_user.id, record.stored_name)
     if path.exists():
         path.unlink()
+    logger.info(
+        f"AUDIT file_deleted user={current_user.id[:8]} file={record.id[:8]} "
+        f"ext={Path(record.original_name or '').suffix.lower()}"
+    )
     db.delete(record)
     db.commit()
     return None

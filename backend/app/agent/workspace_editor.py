@@ -136,7 +136,6 @@ class WorkspaceEditingAgent:
             description=instruction[:500],
             task_type="code",
             priority=1,
-            project_id=ws.project_id,
             conversation_id=ws.conversation_id,
             requires_approval=False,
         )

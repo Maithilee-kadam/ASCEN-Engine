@@ -490,17 +490,22 @@ def test_h3_m1_m3_service_manager_hardening(tmp_path: Path):
     from app.sandbox.docker_runner import filter_safe_env, minimal_docker_env
     from app.sandbox.service_manager import compute_service_hash, workspace_network_name
 
-    # M1: shared env filter drops all sensitive patterns
-    cleaned = filter_safe_env({
+    # M1: shared env filter drops all sensitive patterns and blocks untrusted runtime overrides
+    env_sample = {
         "MAVEN_CONFIG": "/tmp/.m2",
+        "PORT": "8080",
         "API_KEY": "bad",
         "MY_SECRET": "bad",
         "AUTH_TOKEN": "bad",
         "DB_PASS": "bad",
         "SESSION_COOKIE": "bad",
         "JWT_VAL": "bad",
-    })
-    assert cleaned == {"MAVEN_CONFIG": "/tmp/.m2"}
+    }
+    assert filter_safe_env(env_sample) == {"PORT": "8080"}
+    assert filter_safe_env(env_sample, allow_runtime_overrides=True) == {
+        "MAVEN_CONFIG": "/tmp/.m2",
+        "PORT": "8080",
+    }
     min_env = minimal_docker_env()
     assert "PATH" in min_env
     assert "GEMINI_API_KEY" not in min_env

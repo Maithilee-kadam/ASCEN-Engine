@@ -70,6 +70,7 @@ class CohereProvider(BaseAIProvider):
         in_tok = usage.get("input_tokens")
         out_tok = usage.get("output_tokens")
         tot_tok = usage.get("total_tokens")
+        finish_reason = data.get("finish_reason")
         return ProviderChatResponse(
             content=text,
             provider=self.name,
@@ -78,6 +79,10 @@ class CohereProvider(BaseAIProvider):
             tokens_out=int(out_tok) if isinstance(out_tok, (int, float)) else None,
             total_tokens=int(tot_tok) if isinstance(tot_tok, (int, float)) else None,
             latency_ms=latency_ms,
+            raw_metadata={
+                "finish_reason": finish_reason,
+                "truncated": str(finish_reason or "").upper() in ("MAX_TOKENS", "LENGTH"),
+            },
         )
 
     async def create_embeddings(

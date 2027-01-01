@@ -1,0 +1,7 @@
+FROM mysql:8.0.39
+# Prepare data/socket dirs for unprivileged 65534:65534 (no runtime chown, read-only rootfs compatible)
+RUN mkdir -p /var/lib/mysql /var/run/mysqld \
+    && chown -R 65534:65534 /var/lib/mysql /var/run/mysqld \
+    && chmod 0750 /var/lib/mysql /var/run/mysqld
+USER 65534:65534
+ENTRYPOINT ["sh", "-c", "if [ ! -d /var/lib/mysql/mysql ]; then mysqld --initialize-insecure --datadir=/var/lib/mysql --user=nobody; fi && exec mysqld --datadir=/var/lib/mysql --socket=/var/run/mysqld/mysqld.sock --pid-file=/tmp/mysqld.pid --bind-address=0.0.0.0 --port=3306 --skip-log-error"]

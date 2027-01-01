@@ -21,11 +21,12 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.agent.coding_loop import coding_agent_loop
-from app.api._refs import (
-    validate_conversation_ref as _validate_conversation_ref,
-    validate_project_ref as _validate_project_ref,
+from app.agent.coding_loop import (
+    _CONTINUABLE_STOP_REASONS,
+    _can_continue_task,
+    coding_agent_loop,
 )
+from app.api._refs import validate_conversation_ref as _validate_conversation_ref
 from app.api.workspace_routes import (
     changes as changes_routes,
     chats as chats_routes,
@@ -39,7 +40,7 @@ from app.api.workspace_routes import (
 from app.core.config import get_settings
 from app.core.exceptions import AscenException, NotFoundError
 from app.core.logging import logger, redact_secrets
-from app.database.models import CodeWorkspace, Task, User
+from app.database.models import CodeWorkspace, FileRecord, Task, User
 from app.database.session import SessionLocal, get_db
 from app.router.quota import quota_tracker
 from app.sandbox.docker_runner import docker_runner
@@ -89,7 +90,77 @@ router.include_router(previews_routes.router)
 _ACTIVE_WORKSPACE_RUNS: dict[str, str] = {}
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 
-_RUN_PROJECT_RE = re.compile(r"^\s*(?:run|start|preview)\s+(?:this\s+)?project\b", re.IGNORECASE)
+_RUN_PROJECT_RE = re.compile(
+    r"^\s*(?:now\s+)?(?:run|start|preview|launch)\s+(?:(?:this|the|my|our)\s+)?(?:project|app|application|program|server)\b",
+    re.IGNORECASE,
+)
+
+_STOP_PROJECT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:stop|halt|kill|shut\s*down|tear\s*down)\s+(?:it|all|(?:this|the|my|our)\s+(?:project|app|application|server|servers|service|services|containers?|preview|previews))(?:\s+please|\s+now)?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+async def _handle_stop_project_chat_intent(
+    db: Session,
+    *,
+    ws: CodeWorkspace,
+    user_id: str,
+    task_obj: Task,
+    chat_id: Optional[str],
+) -> None:
+    """Deterministically stops active workspace Docker services instead of letting the LLM hallucinate."""
+    active_services = [
+        s for s in service_manager.list_services(db, user_id=user_id, workspace_id=ws.id)
+        if s.get("status") in ("starting", "running", "awaiting_approval")
+    ]
+    stopped_names: list[str] = []
+    errors_out: list[str] = []
+    for svc in active_services:
+        try:
+            await service_manager.stop_service(
+                db, user_id=user_id, workspace_id=ws.id, service_id=svc["id"]
+            )
+            stopped_names.append(svc.get("service_name") or svc["id"][:8])
+        except Exception as exc:
+            errors_out.append(f"{svc.get('service_name') or svc['id'][:8]}: {exc}")
+
+    if stopped_names:
+        msg = f"Stopped {len(stopped_names)} workspace service(s): {', '.join(stopped_names)}."
+    elif errors_out:
+        msg = f"Could not stop workspace service(s): {'; '.join(errors_out[:5])}"
+    else:
+        msg = "No running or pending workspace services were found to stop."
+    if stopped_names and errors_out:
+        msg += f"\nIssues: {'; '.join(errors_out[:5])}"
+
+    hist = list(ws.conversation_history_json or [])
+    hist.append({
+        "role": "assistant",
+        "content": msg,
+        "changed_files": [],
+        "status": "completed",
+        "task_id": task_obj.id,
+        "ts": utcnow_iso(),
+    })
+    ws.conversation_history_json = hist
+    workspace_service.sync_active_chat(db, ws, chat_id=chat_id, last_task_id=task_obj.id, commit=False)
+    db.commit()
+    await task_manager.update_status(db, task_obj, "completed", event_message=msg)
+    try:
+        await task_event_bus.broadcast(
+            user_id,
+            "agent_completed",
+            {
+                "workspace_id": ws.id,
+                "task_id": task_obj.id,
+                "chat_id": chat_id,
+                "status": "completed",
+                "summary": msg,
+            },
+        )
+    except Exception:
+        pass
 
 
 async def _handle_run_project_chat_intent(
@@ -111,18 +182,106 @@ async def _handle_run_project_chat_intent(
     plan = prepare_execution_plan(bp, files, local_images=local_images)
     preview_res = await preview_manager.discover_and_verify_previews(db, ws, user_id)
 
+    from app.database.models import WorkspaceFileVersion
+
+    latest_edits = (
+        db.query(WorkspaceFileVersion.file_path, WorkspaceFileVersion.created_at)
+        .filter(WorkspaceFileVersion.workspace_id == ws.id)
+        .order_by(WorkspaceFileVersion.created_at.desc())
+        .limit(100)
+        .all()
+    )
+
+    def _service_has_newer_edits(svc_row: dict) -> bool:
+        started_raw = svc_row.get("started_at")
+        if not started_raw or not latest_edits:
+            return False
+        try:
+            from datetime import datetime, timezone
+            started_dt = datetime.fromisoformat(str(started_raw).replace("Z", "+00:00"))
+            if started_dt.tzinfo is None:
+                started_dt = started_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return False
+        subdir = str(svc_row.get("subdir") or ".").replace("\\", "/").strip("/")
+        prefix = "" if subdir in ("", ".") else f"{subdir}/"
+        for fpath, fts in latest_edits:
+            if not fts:
+                continue
+            edit_dt = fts if fts.tzinfo is not None else fts.replace(tzinfo=timezone.utc)
+            if edit_dt <= started_dt:
+                break
+            norm_fp = str(fpath or "").replace("\\", "/").lstrip("/")
+            if not prefix or norm_fp.startswith(prefix):
+                return True
+        return False
+
+    all_active_services = [
+        s for s in service_manager.list_services(db, user_id=user_id, workspace_id=ws.id)
+        if s.get("status") in ("starting", "running")
+    ]
+    # Reconcile stale running service rows that have no published host_port
+    # (e.g. interrupted restart or retried with allow_loopback_preview=False)
+    # so they never block fresh live preview approval cards.
+    running_services: list[dict] = []
+    for svc_row in all_active_services:
+        if (
+            svc_row.get("status") == "running"
+            and not svc_row.get("host_port")
+        ):
+            try:
+                await service_manager.stop_service(
+                    db, user_id=user_id, workspace_id=ws.id, service_id=svc_row["id"]
+                )
+            except Exception as exc:
+                logger.warning(f"Cleanup of stale preview service {svc_row.get('id')} skipped: {exc}")
+            continue
+        running_services.append(svc_row)
+
+    restarted_names: list[str] = []
+    if avail.get("available"):
+        for rsvc in running_services:
+            if rsvc.get("status") == "running" and _service_has_newer_edits(rsvc):
+                try:
+                    await service_manager.restart_service(
+                        db,
+                        user_id=user_id,
+                        workspace_id=ws.id,
+                        service_id=rsvc["id"],
+                    )
+                    restarted_names.append(rsvc["service_name"])
+                except Exception as exc:
+                    logger.warning(f"Auto-restart on run-project failed for {rsvc.get('service_name')}: {exc}")
+
+    if restarted_names:
+        preview_res = await preview_manager.discover_and_verify_previews(db, ws, user_id)
+
     preview_cards: list[dict] = [p.model_dump() for p in preview_res.previews]
     existing_active = {
+        (p.get("service_name"), p.get("app_root"))
+        for p in preview_cards
+    } | {
         (s["service_name"], s["subdir"])
-        for s in service_manager.list_services(db, user_id=user_id, workspace_id=ws.id)
+        for s in running_services
         if s.get("status") in ("starting", "running")
     }
 
     pending_count = 0
     errors_out: list[str] = list(plan.get("errors") or [])
+    skipped_services: list[str] = []
     if avail.get("available"):
         for svc in plan.get("services") or []:
             if not svc.get("executable") or not svc.get("preview_supported") or not svc.get("start_command"):
+                svc_label = svc.get("service_name") or svc.get("app_root") or "service"
+                if not svc.get("executable"):
+                    reason = "not executable"
+                elif not svc.get("start_command"):
+                    reason = "no start command detected"
+                elif not svc.get("container_port"):
+                    reason = "no container port detected"
+                else:
+                    reason = f"live preview not supported for {svc.get('project_type', 'unknown')}"
+                skipped_services.append(f"{svc_label} ({reason})")
                 continue
             key = (svc["service_name"], svc["app_root"])
             if key in existing_active:
@@ -179,6 +338,10 @@ async def _handle_run_project_chat_intent(
         f"**Project Analysis (`{bp.detected_project_type}`)**",
         f"- **Startup order**: {', '.join(plan['startup_order']) or 'none'}",
     ]
+    if restarted_names:
+        lines.append(
+            f"- **Reloaded Updated Service(s)**: {', '.join(restarted_names)} restarted to pick up your latest applied code changes."
+        )
     if verified_count:
         lines.append(f"- **Verified Live Previews**: {verified_count} active service(s) verified.")
     if pending_count:
@@ -190,6 +353,10 @@ async def _handle_run_project_chat_intent(
         lines.append(
             f"- **Execution Status**: Docker sandbox is unavailable (`{avail.get('reason', 'static_only')}`). "
             "No live preview URL can be generated without an isolated Docker container."
+        )
+    if skipped_services:
+        lines.append(
+            f"- **Skipped Service(s)**: {'; '.join(skipped_services)}."
         )
     if errors_out:
         lines.append(f"- **Issues**: {'; '.join(errors_out[:5])}")
@@ -242,6 +409,53 @@ def _safe_workspace_agent_error(exc: Exception) -> str:
     return f"An unexpected error occurred while running the coding agent ({exc_type})."
 
 
+def _resolve_workspace_image_attachments(
+    db: Session,
+    user_id: str,
+    attachment_ids: Optional[list[str]],
+) -> tuple[list[FileRecord], list[dict]]:
+    """Resolves user-owned uploaded image files (e.g. pasted/uploaded screenshots) preserving order."""
+    if not attachment_ids:
+        return [], []
+    dedup_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in attachment_ids:
+        fid = str(raw_id or "").strip()
+        if fid and fid not in seen:
+            seen.add(fid)
+            dedup_ids.append(fid)
+    if not dedup_ids:
+        return [], []
+    rows = (
+        db.query(FileRecord)
+        .filter(
+            FileRecord.id.in_(dedup_ids),
+            FileRecord.user_id == user_id,
+        )
+        .all()
+    )
+    by_id = {r.id: r for r in rows}
+    ordered: list[FileRecord] = []
+    meta: list[dict] = []
+    for fid in dedup_ids:
+        rec = by_id.get(fid)
+        if not rec:
+            continue
+        mime = (rec.mime_type or "").split(";", 1)[0].strip().lower()
+        if not mime.startswith("image/"):
+            continue
+        ordered.append(rec)
+        meta.append({
+            "type": "image",
+            "file_id": rec.id,
+            "name": rec.original_name,
+            "mime_type": mime,
+            "size_bytes": rec.size_bytes,
+            "url": f"/api/v1/files/{rec.id}/download",
+        })
+    return ordered, meta
+
+
 async def _run_workspace_agent_bg(
     *,
     workspace_id: str,
@@ -250,6 +464,7 @@ async def _run_workspace_agent_bg(
     instruction: str,
     active_file: Optional[str],
     attached_paths: list[str],
+    attachment_ids: Optional[list[str]] = None,
     chat_id: Optional[str] = None,
     resume: bool = False,
 ) -> None:
@@ -263,6 +478,12 @@ async def _run_workspace_agent_bg(
         except Exception:
             ws_files_dir = None
         task_obj = task_manager.get_task(db, user_id, task_id)
+        if not resume and _STOP_PROJECT_RE.match(instruction or ""):
+            operation = "stop_project_intent"
+            await _handle_stop_project_chat_intent(
+                db, ws=ws, user_id=user_id, task_obj=task_obj, chat_id=chat_id
+            )
+            return
         if not resume and _RUN_PROJECT_RE.match(instruction or ""):
             operation = "run_project_intent"
             await _handle_run_project_chat_intent(
@@ -277,6 +498,7 @@ async def _run_workspace_agent_bg(
             instruction=instruction,
             active_file=active_file,
             attached_paths=attached_paths,
+            attachment_ids=attachment_ids,
             existing_task=task_obj,
             chat_id=chat_id,
         )
@@ -398,6 +620,17 @@ def list_workspace_agent_runs(
         ctx = t.context_json or {}
         if ctx.get("workspace_id") != ws.id:
             continue
+        cp = t.checkpoint_json or {}
+        stop_reason = cp.get("stop_reason") or ctx.get("stop_reason")
+        if t.status in ("cancelled", "failed") and ctx.get("mode") == "iterative_coding_loop":
+            if ctx.get("continued_by_task_id") or stop_reason == "daily_user_tokens":
+                is_resumable = False
+            elif stop_reason in _CONTINUABLE_STOP_REASONS:
+                is_resumable = _can_continue_task(t, stop_reason=stop_reason)
+            else:
+                is_resumable = True
+        else:
+            is_resumable = False
         runs.append(
             {
                 "id": t.id,
@@ -406,7 +639,11 @@ def list_workspace_agent_runs(
                 "status": t.status,
                 "progress": t.progress,
                 "ai_action": ctx.get("ai_action"),
-                "resumable": t.status in ("cancelled", "failed") and ctx.get("mode") == "iterative_coding_loop",
+                "resumable": is_resumable,
+                "stop_reason": stop_reason,
+                "parent_task_id": ctx.get("parent_task_id"),
+                "continuation_index": int(ctx.get("continuation_index") or 0),
+                "continued_by_task_id": ctx.get("continued_by_task_id"),
                 "error_message": t.error_message,
                 "created_at": t.created_at.isoformat() if t.created_at else None,
                 "updated_at": t.updated_at.isoformat() if t.updated_at else None,
@@ -436,6 +673,15 @@ async def run_workspace_agent(
     else:
         active_chat = workspace_service.ensure_active_chat(db, ws)
 
+    image_files, image_attachments_meta = _resolve_workspace_image_attachments(
+        db, current_user.id, payload.attachment_ids
+    )
+    resolved_attachment_ids = [f.id for f in image_files]
+
+    task_context = {"workspace_id": ws.id, "chat_id": active_chat.id, "mode": "iterative_coding_loop"}
+    if resolved_attachment_ids:
+        task_context["attachment_ids"] = resolved_attachment_ids
+
     task = task_manager.create_task(
         db,
         user_id=current_user.id,
@@ -443,12 +689,11 @@ async def run_workspace_agent(
         description=payload.instruction.strip()[:500],
         task_type="code",
         priority=1,
-        project_id=ws.project_id,
         conversation_id=ws.conversation_id,
-        context_json={"workspace_id": ws.id, "chat_id": active_chat.id, "mode": "iterative_coding_loop"},
+        context_json=task_context,
     )
     hist = list(ws.conversation_history_json or [])
-    hist.append({
+    user_entry = {
         "role": "user",
         "content": payload.instruction.strip(),
         "attached_paths": list(payload.attached_paths or []),
@@ -456,7 +701,10 @@ async def run_workspace_agent(
         "status": "sent",
         "task_id": task.id,
         "ts": utcnow_iso(),
-    })
+    }
+    if image_attachments_meta:
+        user_entry["attachments"] = image_attachments_meta
+    hist.append(user_entry)
     ws.conversation_history_json = hist
     workspace_service.sync_active_chat(db, ws, chat_id=active_chat.id, last_task_id=task.id, commit=False)
     db.commit()
@@ -470,6 +718,7 @@ async def run_workspace_agent(
             instruction=payload.instruction.strip(),
             active_file=payload.active_file,
             attached_paths=list(payload.attached_paths or []),
+            attachment_ids=resolved_attachment_ids or None,
             chat_id=active_chat.id,
             resume=False,
         )
@@ -521,24 +770,66 @@ async def resume_workspace_agent(
             detail="An AI agent task is already running on this workspace.",
         )
 
-    instruction = (task.checkpoint_json or {}).get("original_request") or task.description or ""
-    chat_id = (task.context_json or {}).get("chat_id") or ws.active_chat_id
-    _ACTIVE_WORKSPACE_RUNS[ws.id] = task.id
-    bg = asyncio.create_task(
-        _run_workspace_agent_bg(
-            workspace_id=ws.id,
-            user_id=current_user.id,
-            task_id=task.id,
-            instruction=instruction,
-            active_file=None,
-            attached_paths=[],
-            chat_id=chat_id,
-            resume=True,
+    cp = dict(task.checkpoint_json or {})
+    ctx = dict(task.context_json or {})
+    stop_reason = str(cp.get("stop_reason") or ctx.get("stop_reason") or "")
+    chat_id = ctx.get("chat_id") or ws.active_chat_id
+
+    if stop_reason == "daily_user_tokens":
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Daily token budget exhausted. Continuation is unavailable until daily budget becomes available.",
         )
-    )
+
+    is_continuation = False
+    target_task = task
+    if stop_reason in _CONTINUABLE_STOP_REASONS:
+        try:
+            target_task = coding_agent_loop.create_continuation_task(
+                db,
+                user_id=current_user.id,
+                ws=ws,
+                parent_task=task,
+                chat_id=chat_id,
+            )
+            is_continuation = True
+        except AscenException as exc:
+            detail_msg = exc.message
+            if exc.error_code == "continuation_already_exists" and exc.internal_detail:
+                detail_msg = f"{exc.message} (existing continuation task_id: {exc.internal_detail})"
+            raise HTTPException(status_code=exc.status_code, detail=detail_msg)
+
+    instruction = (target_task.checkpoint_json or {}).get("original_request") or target_task.description or ""
+    target_ctx = dict(target_task.context_json or {})
+    resume_attachment_ids = target_ctx.get("attachment_ids") or None
+    _ACTIVE_WORKSPACE_RUNS[ws.id] = target_task.id
+    try:
+        bg = asyncio.create_task(
+            _run_workspace_agent_bg(
+                workspace_id=ws.id,
+                user_id=current_user.id,
+                task_id=target_task.id,
+                instruction=instruction,
+                active_file=None,
+                attached_paths=[],
+                attachment_ids=resume_attachment_ids,
+                chat_id=chat_id,
+                resume=True,
+            )
+        )
+    except Exception:
+        if _ACTIVE_WORKSPACE_RUNS.get(ws.id) == target_task.id:
+            _ACTIVE_WORKSPACE_RUNS.pop(ws.id, None)
+        raise
     _BACKGROUND_TASKS.add(bg)
     bg.add_done_callback(_BACKGROUND_TASKS.discard)
-    return {"workspace_id": ws.id, "task_id": task.id, "status": "resuming"}
+    resp = {"workspace_id": ws.id, "task_id": target_task.id, "status": "resuming"}
+    if is_continuation:
+        target_ctx = dict(target_task.context_json or {})
+        resp["parent_task_id"] = task.id
+        resp["continuation"] = True
+        resp["continuation_index"] = int(target_ctx.get("continuation_index") or 1)
+    return resp
 
 
 @router.get("/{workspace_id}/agent/usage")
@@ -568,18 +859,23 @@ def get_workspace_agent_usage(
     last_resumable_task_id: Optional[str] = None
     candidates = (
         db.query(Task)
-        .filter(
-            Task.user_id == current_user.id,
-            Task.status.in_(["cancelled", "failed"]),
-        )
+        .filter(Task.user_id == current_user.id)
         .order_by(Task.updated_at.desc())
-        .limit(30)
+        .limit(50)
         .all()
     )
     for t in candidates:
         ctx = t.context_json or {}
         if ctx.get("workspace_id") == ws.id and ctx.get("mode") == "iterative_coding_loop":
-            last_resumable_task_id = t.id
+            if t.status in ("cancelled", "failed"):
+                cp = t.checkpoint_json or {}
+                stop_reason = cp.get("stop_reason") or ctx.get("stop_reason")
+                if ctx.get("continued_by_task_id") or stop_reason == "daily_user_tokens":
+                    last_resumable_task_id = None
+                elif stop_reason in _CONTINUABLE_STOP_REASONS:
+                    last_resumable_task_id = t.id if _can_continue_task(t, stop_reason=stop_reason) else None
+                else:
+                    last_resumable_task_id = t.id
             break
 
     return {
@@ -659,7 +955,6 @@ async def run_workspace_ai_action(
         description=instruction[:500],
         task_type="code",
         priority=1,
-        project_id=ws.project_id,
         conversation_id=ws.conversation_id,
         context_json={
             "workspace_id": ws.id,

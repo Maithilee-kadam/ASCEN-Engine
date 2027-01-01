@@ -6,7 +6,17 @@ class ImageGenerationRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=2000)
     width: int = Field(default=768, ge=256, le=1024)
     height: int = Field(default=768, ge=256, le=1024)
-    project_id: Optional[str] = None
+
+
+class ImageTransformRequest(BaseModel):
+    reference_file_id: str = Field(min_length=1, max_length=64)
+    prompt: str = Field(default="", max_length=2000)
+    preset_id: str = Field(default="custom", max_length=64)
+    strength: float = Field(default=0.55, ge=0.15, le=0.92)
+    enhance_prompt: bool = Field(default=True)
+    allow_community_provider: bool = Field(default=False)
+    width: int = Field(default=768, ge=512, le=1024)
+    height: int = Field(default=768, ge=512, le=1024)
 
 
 class VisionAnalysisRequest(BaseModel):

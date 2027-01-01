@@ -12,9 +12,9 @@ class FileResponse(BaseModel):
     size_bytes: int
     category: str
     status: str = "ready"
-    project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     message_id: Optional[str] = None
+    workspace_id: Optional[str] = None
     extension: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     extracted_preview: Optional[str] = None
@@ -37,7 +37,7 @@ class GenerateFileEntry(BaseModel):
 class GenerateFilesRequest(BaseModel):
     files: list[GenerateFileEntry] = Field(min_length=1, max_length=20)
     conversation_id: Optional[str] = None
-    project_id: Optional[str] = None
+    workspace_id: Optional[str] = None
     package_as_zip: bool = False
     zip_filename: Optional[str] = Field(default=None, max_length=180)
 
@@ -57,3 +57,14 @@ class FileCleanupResponse(BaseModel):
     removed_orphan_files: int
     freed_bytes: int
     dry_run: bool
+
+
+class FilePreviewResponse(BaseModel):
+    file_id: str
+    original_name: str
+    extension: Optional[str] = None
+    mime_type: str
+    size_bytes: int
+    status: str = "ready"
+    download_url: str
+    preview: dict[str, Any]

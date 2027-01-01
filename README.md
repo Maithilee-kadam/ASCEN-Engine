@@ -8,8 +8,8 @@ Users interact with a clean, simple workspace without seeing technical model nam
 
 ## Features
 
-- **Simple, Modern UI**: White surface (with full Light & Dark themes), light blue and purple accents, rounded cards, responsive sidebar (`Home`, `Chat`, `Projects`, `Task Manager`, `Settings`).
-- **Home Dashboard**: Prompt box with file attachment, voice input, send button, and 4 quick actions (*Start a Chat*, *Create a Project*, *Generate Images*, *Analyze Files*).
+- **Simple, Modern UI**: White surface (with full Light & Dark themes), light blue and purple accents, rounded cards, responsive sidebar (`Home`, `Chat`, `Code Workspace`, `Docs & Data`, `Task Manager`, `API Keys`, `Settings`).
+- **Home Dashboard**: Prompt box with file attachment, voice input, send button, and 3 quick actions (*Start a Chat*, *Generate Images*, *Analyze Files*).
 - **AI Chat Interface**: Multi-conversation history, real-time processing status, file attachments, generated image & sandboxed website preview rendering, stop/cancel button, read-aloud button, and clear honest error messages when credentials are unavailable.
 - **Central Python AI Agent**: Understands instructions, classifies capabilities, decomposes complex requests into DAG steps with dependencies, runs independent steps in parallel and dependent steps in sequence, and preserves conversation context.
 - **Omni Router & Automatic Failover**: Provider-independent routing across hosted online APIs (**OpenRouter**, **Google Gemini**, **Hugging Face Inference Providers**, **Cohere** — Grok/xAI intentionally excluded), daily free-tier quota tracking, rate-limit handling, controlled retries, and **strict no-silent-paid-fallback** policy.
@@ -25,7 +25,7 @@ Users interact with a clean, simple workspace without seeing technical model nam
 Ascen_Engine/
 ├── backend/
 │   ├── app/
-│   │   ├── api/            # FastAPI routers (auth, chat, projects, tasks, files, multimodal, settings, ws, health)
+│   │   ├── api/            # FastAPI routers (auth, chat, tasks, files, multimodal, settings, ws, health, workspace)
 │   │   ├── agent/          # Planner & central AscenAgent orchestrator
 │   │   ├── core/           # Config, logging w/ secret redaction, exceptions, rate limiting
 │   │   ├── database/       # SQLAlchemy session, ORM models, initial model registry seed
@@ -45,7 +45,7 @@ Ascen_Engine/
 │   │   ├── components/     # Sidebar, PromptComposer, MessageBubble, AuthModal, ThemeToggle
 │   │   ├── context/        # AuthContext, ThemeContext
 │   │   ├── hooks/          # useTaskWebSocket
-│   │   ├── pages/          # HomePage, ChatPage, ProjectsPage, TaskManagerPage, SettingsPage
+│   │   ├── pages/          # HomePage, ChatPage, CodeWorkspacePage, DocumentsDataPage, TaskManagerPage, ApiKeysPage, SettingsPage
 │   │   ├── services/       # API client layer
 │   │   ├── App.jsx
 │   │   ├── main.jsx

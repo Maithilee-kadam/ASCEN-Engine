@@ -1,10 +1,12 @@
-import { Children, isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Children, createContext, isValidElement, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import {
   AlertCircle,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   Copy,
   Download,
@@ -15,6 +17,8 @@ import {
   Folder,
   ImageOff,
   Loader2,
+  Pencil,
+  Play,
   RefreshCw,
   Sparkles,
   Square,
@@ -22,7 +26,11 @@ import {
 } from 'lucide-react';
 import { api, buildFileUrl } from '../services/api';
 import { normalizeMarkdown } from '../utils/markdownNormalize';
+import { classifyCodeBlock } from '../utils/codeSnippetClassifier';
+import { AgentActivityTimeline, ClarificationCard } from './AgentActivityTimeline';
+import CodeExecutionCard from './CodeExecutionCard';
 import GeneratedFileCard from './GeneratedFileCard';
+import { ChartBlock, MermaidBlock } from './RichVisualBlocks';
 import {
   claimAudioPlayback,
   releaseAudioPlayback,
@@ -49,8 +57,67 @@ function isSafeHref(href) {
   }
 }
 
+const CodeRunContext = createContext(null);
+
+const RUNNABLE_LANGS = new Set([
+  'python', 'python3', 'py', 'py3',
+  'java', 'java17', 'jdk',
+  'c', 'c11', 'c17',
+  'cpp', 'c++', 'cc', 'cxx',
+  'javascript', 'js', 'node', 'nodejs', 'mjs', 'cjs',
+  'typescript', 'ts', 'mts',
+  'csharp', 'c#', 'cs', 'dotnet',
+  'go', 'golang',
+  'rust', 'rs',
+  'php', 'php8',
+  'ruby', 'rb',
+  'kotlin', 'kt',
+  'swift', 'dart', 'r', 'rscript',
+  'bash', 'sh', 'shell',
+  'sql', 'sqlite', 'sqlite3',
+]);
+
+function normalizeCodeForMatch(src) {
+  return String(src || '').replace(/\r\n/g, '\n').trim();
+}
+
+function findMatchingExecutionArtifact(artifacts, codeText) {
+  if (!Array.isArray(artifacts) || !codeText) return null;
+  const target = normalizeCodeForMatch(codeText);
+  if (!target) return null;
+  for (let i = artifacts.length - 1; i >= 0; i--) {
+    const art = artifacts[i];
+    if (art?.type !== 'code_execution' || !Array.isArray(art.files) || art.files.length === 0) {
+      continue;
+    }
+    if (normalizeCodeForMatch(art.files[0]?.content) === target) {
+      return art;
+    }
+  }
+  return null;
+}
+
 function CodeBlock({ language, copyText, children }) {
   const [copied, setCopied] = useState(false);
+  const [running, setRunning] = useState(false);
+  const runCtx = useContext(CodeRunContext);
+
+  const label = (language || '').replace(/svgcopy$/i, '').trim() || 'code';
+  const langKey = label.toLowerCase();
+  const isLangSupported = Boolean(runCtx?.onRunCode) && RUNNABLE_LANGS.has(langKey) && copyText.trim().length > 0;
+  const snippetInfo = useMemo(
+    () => (isLangSupported ? classifyCodeBlock(langKey, copyText) : { isSnippet: false, reason: '' }),
+    [isLangSupported, langKey, copyText]
+  );
+  const canRun = isLangSupported && !snippetInfo.isSnippet;
+  const matchedArtifact = useMemo(
+    () => findMatchingExecutionArtifact(runCtx?.artifacts, copyText),
+    [runCtx?.artifacts, copyText]
+  );
+  const isLiveRunning =
+    running ||
+    matchedArtifact?.status === 'running' ||
+    Boolean(matchedArtifact?.pending_input_request && matchedArtifact?.status === 'awaiting_input');
 
   const handleCopy = async () => {
     try {
@@ -62,7 +129,22 @@ function CodeBlock({ language, copyText, children }) {
     }
   };
 
-  const label = (language || '').replace(/svgcopy$/i, '').trim() || 'code';
+  // Execute IMMEDIATELY on the very first click — no upfront input box!
+  const executeNow = async () => {
+    if (!canRun || isLiveRunning) return;
+    setRunning(true);
+    try {
+      await runCtx.onRunCode({
+        language: langKey,
+        code: copyText,
+        messageId: runCtx.messageId,
+        conversationId: runCtx.conversationId,
+        replaceExecutionId: matchedArtifact?.execution_id || undefined,
+      });
+    } finally {
+      setRunning(false);
+    }
+  };
 
   return (
     <div
@@ -76,23 +158,71 @@ function CodeBlock({ language, copyText, children }) {
         >
           {label}
         </span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 font-medium text-slate-200 transition-colors"
-          aria-label="Copy code"
-        >
-          {copied ? (
-            <Check aria-hidden="true" className="h-3 w-3 text-emerald-400" />
-          ) : (
-            <Copy aria-hidden="true" className="h-3 w-3" />
+        <div className="flex items-center gap-1.5">
+          {snippetInfo.isSnippet && (
+            <span
+              data-testid="code-block-snippet-badge"
+              title={snippetInfo.reason}
+              className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800/90 px-2 py-0.5 text-[10px] font-medium text-slate-300"
+            >
+              Snippet
+            </span>
           )}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
-        </button>
+          {canRun && (
+            <button
+              type="button"
+              disabled={isLiveRunning}
+              onClick={executeNow}
+              data-testid="code-block-run-btn"
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 px-2.5 py-1 font-medium text-white transition-colors disabled:opacity-60"
+              aria-label={matchedArtifact ? `Run ${label} code again` : `Run ${label} code`}
+            >
+              {isLiveRunning ? (
+                <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />
+              ) : (
+                <Play aria-hidden="true" className="h-3 w-3 fill-current" />
+              )}
+              <span>{isLiveRunning ? 'Running...' : matchedArtifact ? 'Run Again' : 'Run'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 font-medium text-slate-200 transition-colors"
+            aria-label="Copy code"
+          >
+            {copied ? (
+              <Check aria-hidden="true" className="h-3 w-3 text-emerald-400" />
+            ) : (
+              <Copy aria-hidden="true" className="h-3 w-3" />
+            )}
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+        </div>
       </div>
       <pre className="m-0 overflow-x-auto bg-transparent p-3.5 text-xs leading-relaxed font-mono text-slate-100">
         {children}
       </pre>
+      {snippetInfo.isSnippet && (
+        <div
+          data-testid="code-block-snippet-note"
+          className="border-t border-slate-800/90 bg-slate-900/70 px-3.5 py-2 text-[11px] text-slate-400"
+        >
+          {snippetInfo.reason}
+        </div>
+      )}
+      {matchedArtifact && (
+        <CodeExecutionCard
+          artifact={matchedArtifact}
+          messageId={runCtx?.messageId}
+          conversationId={runCtx?.conversationId}
+          onRerun={runCtx?.onRerunCode}
+          onSubmitStdin={runCtx?.onSubmitStdin}
+          onCancelExecution={runCtx?.onCancelExecution}
+          isRunning={running}
+          embedded
+        />
+      )}
     </div>
   );
 }
@@ -147,14 +277,16 @@ const MARKDOWN_COMPONENTS = {
     if (!isSafeHref(href)) {
       return <span>{children}</span>;
     }
+    const isExternal = /^https?:\/\//i.test(String(href || '').trim());
     return (
       <a
         href={href}
         target="_blank"
         rel="noopener noreferrer"
-        className="font-medium text-blue-600 dark:text-sky-400 underline decoration-blue-300 dark:decoration-sky-700 underline-offset-2 hover:text-violet-600 dark:hover:text-violet-300"
+        className="inline-flex items-baseline gap-0.5 font-medium text-blue-600 dark:text-sky-400 underline decoration-blue-300 dark:decoration-sky-700 underline-offset-2 hover:text-violet-600 dark:hover:text-violet-300"
       >
-        {children}
+        <span>{children}</span>
+        {isExternal && <ExternalLink aria-hidden="true" className="h-2.5 w-2.5 self-center opacity-70 shrink-0" />}
       </a>
     );
   },
@@ -186,6 +318,14 @@ const MARKDOWN_COMPONENTS = {
     const language = langMatch ? langMatch[1] : '';
     const codeChildren = codeEl && isValidElement(codeEl) ? codeEl.props?.children : children;
     const copyText = extractPlainText(codeChildren).replace(/\n$/, '');
+
+    const langKey = language.toLowerCase();
+    if (langKey === 'chart') {
+      return <ChartBlock raw={copyText} />;
+    }
+    if (langKey === 'mermaid') {
+      return <MermaidBlock raw={copyText} />;
+    }
 
     return (
       <CodeBlock language={language} copyText={copyText}>
@@ -325,17 +465,341 @@ function ImageArtifactCard({ art }) {
   );
 }
 
-export default function MessageBubble({ message }) {
+function ProjectBundleCard({ art, onOpenWorkspace }) {
+  const [isOpeningWorkspace, setIsOpeningWorkspace] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
+  const openingWorkspaceRef = useRef(false);
+  const dlUrl = art.download_url || art.url;
+  const dlWithToken = dlUrl ? buildFileUrl(dlUrl) : '';
+  const href = dlWithToken
+    ? `${dlWithToken}${dlWithToken.includes('?') ? '&' : '?'}download=1`
+    : '';
+  const zipFilename = art.filename || art.name || 'project.zip';
+  const isZip =
+    (art.mime_type || '').toLowerCase() === 'application/zip' ||
+    zipFilename.toLowerCase().endsWith('.zip');
+  const canOpenInWorkspace = Boolean(onOpenWorkspace && art.file_id && isZip);
+
+  const handleOpenInWorkspace = async () => {
+    if (!canOpenInWorkspace || openingWorkspaceRef.current) return;
+    openingWorkspaceRef.current = true;
+    setIsOpeningWorkspace(true);
+    setWorkspaceError('');
+    try {
+      const projectName = zipFilename.replace(/\.zip$/i, '') || null;
+      const ws = await api.openWorkspaceFromFile(art.file_id, projectName);
+      if (ws?.id) {
+        onOpenWorkspace(ws.id);
+      } else {
+        setWorkspaceError('Could not open generated project in Code Workspace.');
+      }
+    } catch (err) {
+      setWorkspaceError(err?.message || 'Could not open generated project in Code Workspace.');
+    } finally {
+      openingWorkspaceRef.current = false;
+      setIsOpeningWorkspace(false);
+    }
+  };
+  const checks = art.verification?.checks || [];
+  const stages = art.verification?.stages || null;
+  const overallStatus = art.verification?.overall_status || null;
+  const strictStatus = art.verification_status || art.verification?.verification_status || null;
+  const blockers = Array.isArray(art.verification?.completion_blockers)
+    ? art.verification.completion_blockers
+    : [];
+  const isNeedsReview =
+    art.status === 'needs_review' ||
+    strictStatus === 'NEEDS_REVIEW' ||
+    overallStatus === 'FAILED' ||
+    blockers.length > 0;
+  const isUnverified =
+    art.status === 'completed_unverified' ||
+    strictStatus === 'UNCOMPILED' ||
+    strictStatus === 'PARTIALLY_VERIFIED' ||
+    overallStatus === 'PARTIALLY VERIFIED';
+  const badgeStatusText =
+    overallStatus === 'FAILED' || strictStatus === 'FAILED'
+      ? 'FAILED'
+      : isNeedsReview && (strictStatus === 'UNCOMPILED' || strictStatus === 'PARTIALLY_VERIFIED')
+      ? `NEEDS REVIEW · ${strictStatus}`
+      : isNeedsReview && overallStatus === 'PARTIALLY VERIFIED'
+      ? 'NEEDS REVIEW · PARTIALLY VERIFIED'
+      : isNeedsReview
+      ? 'NEEDS REVIEW'
+      : strictStatus === 'UNCOMPILED'
+      ? 'UNCOMPILED · STATIC ONLY'
+      : strictStatus === 'PARTIALLY_VERIFIED'
+      ? 'PARTIALLY VERIFIED'
+      : overallStatus || (isUnverified ? 'UNVERIFIED' : '');
+  const profile = art.verification?.profile || null;
+  const notExecReasons = art.verification?.not_executed_reasons || [];
+  const lc = art.verification?.lifecycle || null;
+  const execLogs = art.verification?.execution_logs || [];
+  const hasReportFile =
+    Array.isArray(art.files) &&
+    art.files.some((fp) => String(fp).toLowerCase().endsWith('verification_report.md'));
+  const stateBadge = (val) => {
+    if (val === true || val === 'passed' || val === 'PASSED') {
+      return 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border-emerald-200/70 dark:border-emerald-800/60';
+    }
+    if (val === false || val === 'failed' || val === 'FAILED') {
+      return 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 border-rose-200/70 dark:border-rose-800/60';
+    }
+    if (val === 'NOT APPLICABLE') {
+      return 'bg-slate-50 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border-slate-200/70 dark:border-slate-700';
+    }
+    return 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300 border-amber-200/70 dark:border-amber-800/60';
+  };
+  const stateLabel = (val) => {
+    if (val === 'PASSED' || val === 'FAILED' || val === 'NOT EXECUTED' || val === 'NOT APPLICABLE') {
+      return val;
+    }
+    if (val === true || val === 'passed') return 'PASSED';
+    if (val === false || val === 'failed') return 'FAILED';
+    if (val === 'skipped_no_sandbox') return 'NOT EXECUTED';
+    if (val === 'skipped_no_tests') return 'NOT APPLICABLE';
+    return 'NOT EXECUTED';
+  };
+  const stageEntries = stages
+    ? [
+        ['Generated', stages.generated],
+        ['Static', stages.static],
+        ['Dependencies', stages.dependencies],
+        ['Build', stages.build],
+        ['Tests', stages.tests],
+        ['Runtime', stages.runtime],
+      ]
+    : lc
+    ? [
+        ['Generated', lc.generated],
+        ['Static', lc.static_verified],
+        ['Build', lc.built],
+        ['Tests', lc.tested],
+        ['Runtime', lc.running],
+      ]
+    : [];
+  const badgeTone =
+    overallStatus === 'FULLY VERIFIED' && !isNeedsReview
+      ? 'PASSED'
+      : overallStatus === 'FAILED'
+      ? 'FAILED'
+      : 'NOT EXECUTED';
+  return (
+    <div
+      data-testid="project-bundle-card"
+      className={`rounded-2xl border p-4 space-y-3 max-w-xl ${
+        overallStatus === 'FAILED' || strictStatus === 'FAILED'
+          ? 'border-rose-200 dark:border-rose-800/60 bg-rose-50/40 dark:bg-slate-900'
+          : isNeedsReview || isUnverified
+          ? 'border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-slate-900'
+          : 'border-blue-200 dark:border-violet-800/50 bg-sky-50/40 dark:bg-slate-900'
+      }`}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          <FileArchive className="h-5 w-5 shrink-0 text-violet-600 dark:text-violet-400" />
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+              {zipFilename}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              {art.file_count ? <span>{art.file_count} files</span> : null}
+              {art.size_bytes ? <span>· {Math.round(art.size_bytes / 1024)} KB</span> : null}
+              {badgeStatusText && (
+                <span
+                  data-testid="project-verification-badge"
+                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${stateBadge(badgeTone)}`}
+                >
+                  {badgeStatusText}
+                </span>
+              )}
+              {hasReportFile && (
+                <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                  · includes VERIFICATION_REPORT.md
+                </span>
+              )}
+            </div>
+            {profile?.languages?.length > 0 && (
+              <div className="mt-0.5 text-[10px] text-slate-400">
+                {profile.architecture} · {profile.languages.join(', ')}
+              </div>
+            )}
+          </div>
+        </div>
+        {(canOpenInWorkspace || href) && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canOpenInWorkspace && (
+              <button
+                type="button"
+                onClick={handleOpenInWorkspace}
+                disabled={isOpeningWorkspace}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/50 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/40 disabled:opacity-60 transition-colors"
+              >
+                {isOpeningWorkspace ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Code2 className="h-3.5 w-3.5" />
+                )}
+                {isOpeningWorkspace ? 'Opening...' : 'Open in Workspace'}
+              </button>
+            )}
+            {href && (
+              <a
+                href={href}
+                download={zipFilename}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl ascen-gradient px-3 py-1.5 text-xs font-semibold text-white shadow-soft"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download ZIP
+              </a>
+            )}
+          </div>
+        )}
+      </div>
+      {workspaceError && (
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400"
+        >
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          <span>{workspaceError}</span>
+        </div>
+      )}
+      {blockers.length > 0 && (
+        <div
+          data-testid="project-completion-blockers"
+          className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 space-y-1"
+        >
+          <div className="font-semibold">Verification issues requiring review:</div>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {blockers.slice(0, 6).map((b, bi) => (
+              <li key={bi}>{b}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {stageEntries.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 text-[10px] font-medium">
+          {stageEntries.map(([label, val]) => (
+            <span
+              key={label}
+              className={`rounded-lg border px-2 py-0.5 ${stateBadge(val)}`}
+            >
+              {label}: {stateLabel(val)}
+            </span>
+          ))}
+        </div>
+      )}
+      {checks.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {checks.map((c) => (
+            <span
+              key={c.name}
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                c.passed
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+              }`}
+            >
+              {c.passed ? '✓' : '⚠'} {c.name.replace(/_/g, ' ')}
+            </span>
+          ))}
+        </div>
+      )}
+      {(notExecReasons.length > 0 || execLogs.some((l) => l.error_message || l.stderr)) && (
+        <details
+          open={isNeedsReview || overallStatus === 'FAILED'}
+          className="text-xs text-slate-600 dark:text-slate-300"
+        >
+          <summary className="cursor-pointer font-medium text-amber-700 dark:text-amber-300">
+            Verification details & reasons
+          </summary>
+          <div className="mt-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1.5 text-[11px]">
+            {notExecReasons.map((r, ri) => (
+              <div key={`ne-${ri}`} className="text-amber-700 dark:text-amber-300">
+                • {r}
+              </div>
+            ))}
+            {execLogs.map((l, li) => (
+              <div key={li} className="space-y-0.5">
+                <div className="font-semibold capitalize text-slate-700 dark:text-slate-200">
+                  {l.stage}: {l.status?.replace(/_/g, ' ')}
+                </div>
+                {l.error_message && <div className="text-slate-500">{l.error_message}</div>}
+                {l.stderr && <pre className="overflow-x-auto text-[10px] text-rose-600 dark:text-rose-400">{l.stderr}</pre>}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {art.files?.length > 0 && (
+        <details className="text-xs text-slate-600 dark:text-slate-300">
+          <summary className="cursor-pointer font-medium text-blue-700 dark:text-sky-300">
+            View generated file structure ({art.files.length})
+          </summary>
+          <ul className="mt-2 max-h-48 overflow-y-auto rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1 font-mono text-[11px]">
+            {art.files.map((fp) => (
+              <li key={fp} className="truncate">
+                {fp}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+export default function MessageBubble({
+  message,
+  conversationId,
+  onRegenerate,
+  disableRegenerate = false,
+  onRunCode,
+  onRerunCode,
+  onSubmitStdin,
+  onCancelExecution,
+  isEditing = false,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
+  editError = '',
+  editSubmitting = false,
+  disableEdit = false,
+  onSwitchVersion,
+  onOpenWorkspace,
+  onQuickReply,
+}) {
   const isUser = message.role === 'user';
   const [previewHtml, setPreviewHtml] = useState(null);
   const [ttsState, setTtsState] = useState('idle'); // idle | loading | playing
   const [ttsError, setTtsError] = useState('');
+  const [editDraft, setEditDraft] = useState(message.content || '');
+  const [localEditError, setLocalEditError] = useState('');
+  const editTextareaRef = useRef(null);
   const audioRef = useRef(null);
   const audioSourceRef = useRef(null);
   const audioUrlRef = useRef(null);
   const cachedAudioRef = useRef(null); // { text, blob }
   const ttsAbortRef = useRef(null);
   const ownerIdRef = useRef(message.id || `msg-${Math.random().toString(36).slice(2)}`);
+
+  useEffect(() => {
+    if (isEditing) {
+      setEditDraft(message.content || '');
+      setLocalEditError('');
+      requestAnimationFrame(() => {
+        const el = editTextareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+          el.style.height = 'auto';
+          el.style.height = `${Math.min(el.scrollHeight, 320)}px`;
+        }
+      });
+    }
+  }, [isEditing, message.id, message.content]);
 
   const stopPlayback = useCallback((clearError = false) => {
     if (ttsAbortRef.current) {
@@ -516,63 +980,197 @@ export default function MessageBubble({ message }) {
   };
 
   if (isUser) {
-    return (
-      <div className="flex justify-end">
-        <div className="max-w-[85%] sm:max-w-[75%] space-y-2">
-          <div className="rounded-3xl rounded-br-lg ascen-gradient px-5 py-3.5 text-sm leading-relaxed text-white shadow-soft whitespace-pre-wrap">
-            {message.content}
-          </div>
-          {message.attachments?.length > 0 && (
-            <div className="flex flex-wrap justify-end gap-1.5">
-              {message.attachments.map((att) => {
-                const isFolder = att.type === 'workspace_folder';
-                const count = att.file_count;
-                return (
-                  <a
-                    key={att.file_id || att.workspace_id || att.name}
-                    href={buildFileUrl(att.url)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs hover:underline ${
-                      isFolder
-                        ? 'bg-violet-50 dark:bg-slate-800 border-violet-200 dark:border-violet-700/60 text-violet-700 dark:text-violet-300'
-                        : 'bg-sky-50 dark:bg-slate-800 border-sky-200 dark:border-slate-700 text-blue-700 dark:text-sky-300'
-                    }`}
+    const canEdit =
+      Boolean(onStartEdit) &&
+      Boolean(message.id) &&
+      !String(message.id).startsWith('temp-') &&
+      !disableEdit;
+    const versionCount = Number(message.version_count || 1);
+    const versionIndex = Number(message.version_index || 1);
+    const versionIds = Array.isArray(message.version_ids) ? message.version_ids : [];
+    const hasVersions = versionCount > 1 && versionIds.length > 1 && Boolean(onSwitchVersion);
+    const prevVersionId = hasVersions && versionIndex > 1 ? versionIds[versionIndex - 2] : null;
+    const nextVersionId = hasVersions && versionIndex < versionCount ? versionIds[versionIndex] : null;
+
+    const trimmedDraft = (editDraft || '').trim();
+    const displayEditErr = localEditError || editError;
+
+    const handleSubmitEdit = () => {
+      if (editSubmitting) return;
+      if (!trimmedDraft) {
+        setLocalEditError('Message cannot be empty.');
+        return;
+      }
+      setLocalEditError('');
+      onSaveEdit?.(message.id, trimmedDraft);
+    };
+
+    const handleEditKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!editSubmitting) onCancelEdit?.();
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        handleSubmitEdit();
+      }
+    };
+
+    const renderAttachments = () =>
+      message.attachments?.length > 0 ? (
+        <div className="flex flex-wrap justify-end gap-1.5">
+          {message.attachments.map((att) => {
+            const isFolder = att.type === 'workspace_folder';
+            const count = att.file_count;
+            return (
+              <a
+                key={att.file_id || att.workspace_id || att.name}
+                href={buildFileUrl(att.url)}
+                target="_blank"
+                rel="noreferrer"
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs hover:underline ${
+                  isFolder
+                    ? 'bg-violet-50 dark:bg-slate-800 border-violet-200 dark:border-violet-700/60 text-violet-700 dark:text-violet-300'
+                    : 'bg-sky-50 dark:bg-slate-800 border-sky-200 dark:border-slate-700 text-blue-700 dark:text-sky-300'
+                }`}
+              >
+                {isFolder ? (
+                  <Folder className="h-3 w-3 shrink-0" />
+                ) : (
+                  <FileText className="h-3 w-3 shrink-0" />
+                )}
+                <span className="max-w-[160px] truncate">{att.name}</span>
+                {isFolder && typeof count === 'number' && (
+                  <span className="opacity-75">
+                    · {count} {count === 1 ? 'file' : 'files'}
+                  </span>
+                )}
+              </a>
+            );
+          })}
+        </div>
+      ) : null;
+
+    if (isEditing) {
+      return (
+        <div className="flex justify-end">
+          <div className="w-full max-w-[92%] sm:max-w-[78%] space-y-2">
+            <div
+              data-testid="user-message-editor"
+              className="rounded-3xl border border-blue-300 dark:border-violet-500/60 bg-white dark:bg-slate-900 p-3.5 shadow-soft space-y-2.5"
+            >
+              <textarea
+                ref={editTextareaRef}
+                value={editDraft}
+                disabled={editSubmitting}
+                aria-label="Edit message"
+                data-testid="edit-message-textarea"
+                rows={2}
+                onChange={(e) => {
+                  setEditDraft(e.target.value);
+                  if (localEditError) setLocalEditError('');
+                  e.target.style.height = 'auto';
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 320)}px`;
+                }}
+                onKeyDown={handleEditKeyDown}
+                placeholder="Edit your message..."
+                className="w-full resize-none rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40 dark:focus:ring-violet-500/50 disabled:opacity-60"
+              />
+              {displayEditErr && (
+                <p
+                  role="alert"
+                  data-testid="edit-message-error"
+                  className="text-xs text-rose-600 dark:text-rose-400 px-1"
+                >
+                  {displayEditErr}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <span className="hidden sm:inline text-[11px] text-slate-400 dark:text-slate-500 px-1">
+                  Ctrl+Enter to save · Esc to cancel
+                </span>
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    disabled={editSubmitting}
+                    onClick={() => onCancelEdit?.()}
+                    data-testid="cancel-edit-btn"
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors disabled:opacity-50"
                   >
-                    {isFolder ? (
-                      <Folder className="h-3 w-3 shrink-0" />
-                    ) : (
-                      <FileText className="h-3 w-3 shrink-0" />
-                    )}
-                    <span className="max-w-[160px] truncate">{att.name}</span>
-                    {isFolder && typeof count === 'number' && (
-                      <span className="opacity-75">
-                        · {count} {count === 1 ? 'file' : 'files'}
-                      </span>
-                    )}
-                  </a>
-                );
-              })}
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={editSubmitting || !trimmedDraft}
+                    onClick={handleSubmitEdit}
+                    data-testid="save-edit-btn"
+                    className="inline-flex items-center gap-1.5 rounded-xl ascen-gradient px-3.5 py-1.5 text-xs font-semibold text-white shadow-soft hover:opacity-95 transition-opacity disabled:opacity-50"
+                  >
+                    {editSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{editSubmitting ? 'Regenerating...' : 'Save & Regenerate'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+            {renderAttachments()}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="group flex justify-end">
+        <div className="max-w-[85%] sm:max-w-[75%] space-y-1.5">
+          <div className="flex items-start justify-end gap-1.5">
+            {onStartEdit && Boolean(message.id) && !String(message.id).startsWith('temp-') && (
+              <button
+                type="button"
+                disabled={!canEdit}
+                onClick={() => onStartEdit(message)}
+                aria-label="Edit message"
+                title="Edit message"
+                data-testid="edit-message-btn"
+                className="mt-2 shrink-0 rounded-lg p-1.5 text-slate-400 hover:text-blue-600 dark:hover:text-violet-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus:opacity-100 disabled:pointer-events-none disabled:opacity-30"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <div className="rounded-3xl rounded-br-lg ascen-gradient px-5 py-3.5 text-sm leading-relaxed text-white shadow-soft whitespace-pre-wrap">
+              {message.content}
+            </div>
+          </div>
+          {renderAttachments()}
+          {hasVersions && (
+            <div
+              data-testid="message-version-switcher"
+              className="flex items-center justify-end gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 pr-1"
+            >
+              <button
+                type="button"
+                disabled={!prevVersionId || disableEdit}
+                onClick={() => prevVersionId && onSwitchVersion(prevVersionId)}
+                aria-label="Previous version"
+                title="Previous version"
+                data-testid="version-prev-btn"
+                className="rounded-md p-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-30 disabled:pointer-events-none transition-colors"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <span className="tabular-nums select-none" data-testid="version-indicator">
+                {versionIndex} / {versionCount}
+              </span>
+              <button
+                type="button"
+                disabled={!nextVersionId || disableEdit}
+                onClick={() => nextVersionId && onSwitchVersion(nextVersionId)}
+                aria-label="Next version"
+                title="Next version"
+                data-testid="version-next-btn"
+                className="rounded-md p-0.5 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-30 disabled:pointer-events-none transition-colors"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
-        </div>
-      </div>
-    );
-  }
-
-  if (message.status === 'failed' || message.status === 'cancelled') {
-    return (
-      <div className="flex justify-start">
-        <div className="max-w-[90%] sm:max-w-[80%] flex items-start gap-3 rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-          <div>
-            <div className="font-medium mb-0.5">
-              {message.status === 'cancelled' ? 'Task stopped' : 'Unable to complete request'}
-            </div>
-            <p className="text-xs leading-relaxed opacity-90">
-              {message.error_message || 'Please try again in a moment.'}
-            </p>
-          </div>
         </div>
       </div>
     );
@@ -591,12 +1189,59 @@ export default function MessageBubble({ message }) {
     return true;
   });
 
+  if (message.status === 'failed' || message.status === 'cancelled') {
+    const preservedArtifacts = artifacts.filter(
+      (art) => art?.type === 'project_bundle' || art?.type === 'generated_file' || art?.type === 'file'
+    );
+    return (
+      <div className="flex justify-start">
+        <div className="max-w-[90%] sm:max-w-[80%] space-y-2.5">
+          <div className="flex items-start gap-3 rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <div className="font-medium mb-0.5">
+                {message.status === 'cancelled' ? 'Task stopped' : 'Unable to complete request'}
+              </div>
+              <p className="text-xs leading-relaxed opacity-90">
+                {message.error_message || 'Please try again in a moment.'}
+              </p>
+            </div>
+          </div>
+          {preservedArtifacts.map((art, idx) =>
+            art.type === 'generated_file' ? (
+              <GeneratedFileCard
+                key={art.file_id || `genfile-${idx}`}
+                artifact={art}
+                onOpenWorkspace={onOpenWorkspace}
+              />
+            ) : (
+              <ProjectBundleCard
+                key={art.file_id || `bundle-${idx}`}
+                art={art}
+                onOpenWorkspace={onOpenWorkspace}
+              />
+            )
+          )}
+        </div>
+      </div>
+    );
+  }
+
   const hasImageArtifact = artifacts.some((art) => art?.type === 'image');
   const displayContent = isLeakedToolJson(message.content)
     ? hasImageArtifact
       ? ''
       : 'Unable to execute that internal action directly. Please rephrase your request.'
     : message.content;
+
+  // Avoid rendering an orphaned sparkle avatar before the first streamed token arrives
+  if (
+    !displayContent &&
+    artifacts.length === 0 &&
+    (message.status === 'streaming' || message.status === 'completed')
+  ) {
+    return null;
+  }
 
   return (
     <div className="flex justify-start gap-3">
@@ -606,17 +1251,65 @@ export default function MessageBubble({ message }) {
 
       <div className="max-w-[88%] sm:max-w-[78%] space-y-3">
         {displayContent && (
-          <div className="rounded-3xl rounded-tl-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-5 py-3.5 text-sm leading-relaxed text-slate-800 dark:text-slate-100 shadow-card">
-            <RichMessageContent content={displayContent} />
-          </div>
+          <CodeRunContext.Provider
+            value={{ onRunCode, onRerunCode, onSubmitStdin, onCancelExecution, messageId: message.id, conversationId, artifacts }}
+          >
+            <div className="rounded-3xl rounded-tl-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-5 py-3.5 text-sm leading-relaxed text-slate-800 dark:text-slate-100 shadow-card">
+              <RichMessageContent content={displayContent} />
+            </div>
+          </CodeRunContext.Provider>
         )}
 
         {/* Artifacts: Generated Files, Images, Project Bundles & Interactive HTML Previews */}
         {artifacts.length > 0 && (
           <div className="space-y-2.5">
             {artifacts.map((art, idx) => {
+              if (art.type === 'agent_trace') {
+                return <AgentActivityTimeline key={`trace-${idx}`} trace={art} />;
+              }
+
+              if (art.type === 'clarification') {
+                return (
+                  <ClarificationCard
+                    key={`clarif-${idx}`}
+                    artifact={art}
+                    disabled={disableRegenerate}
+                    onSelectOption={onQuickReply}
+                  />
+                );
+              }
+
+              if (art.type === 'code_execution') {
+                // Skip rendering a second duplicate card if already embedded directly below its matching code block
+                const artCode = normalizeCodeForMatch(art.files?.[0]?.content);
+                if (
+                  artCode &&
+                  displayContent &&
+                  normalizeCodeForMatch(displayContent).includes(artCode)
+                ) {
+                  return null;
+                }
+                return (
+                  <CodeExecutionCard
+                    key={art.execution_id || `exec-${idx}`}
+                    artifact={art}
+                    messageId={message.id}
+                    conversationId={conversationId}
+                    onRerun={onRerunCode}
+                    onSubmitStdin={onSubmitStdin}
+                    onCancelExecution={onCancelExecution}
+                  />
+                );
+              }
+
               if (art.type === 'generated_file') {
-                return <GeneratedFileCard key={art.file_id || `genfile-${idx}`} artifact={art} />;
+                return (
+                  <GeneratedFileCard
+                    key={art.file_id || `genfile-${idx}`}
+                    artifact={art}
+                    onOpenWorkspace={onOpenWorkspace}
+                  />
+                );
               }
 
               if (art.type === 'image') {
@@ -664,163 +1357,12 @@ export default function MessageBubble({ message }) {
               }
 
               if (art.type === 'project_bundle' || art.type === 'file') {
-                const dlUrl = art.download_url || art.url;
-                const dlWithToken = dlUrl ? buildFileUrl(dlUrl) : '';
-                const href = dlWithToken
-                  ? `${dlWithToken}${dlWithToken.includes('?') ? '&' : '?'}download=1`
-                  : '';
-                const checks = art.verification?.checks || [];
-                const stages = art.verification?.stages || null;
-                const overallStatus = art.verification?.overall_status || null;
-                const profile = art.verification?.profile || null;
-                const notExecReasons = art.verification?.not_executed_reasons || [];
-                const lc = art.verification?.lifecycle || null;
-                const execLogs = art.verification?.execution_logs || [];
-                const stateBadge = (val) => {
-                  if (val === true || val === 'passed' || val === 'PASSED') {
-                    return 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border-emerald-200/70 dark:border-emerald-800/60';
-                  }
-                  if (val === false || val === 'failed' || val === 'FAILED') {
-                    return 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 border-rose-200/70 dark:border-rose-800/60';
-                  }
-                  if (val === 'NOT APPLICABLE') {
-                    return 'bg-slate-50 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border-slate-200/70 dark:border-slate-700';
-                  }
-                  return 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300 border-amber-200/70 dark:border-amber-800/60';
-                };
-                const stateLabel = (val) => {
-                  if (val === 'PASSED' || val === 'FAILED' || val === 'NOT EXECUTED' || val === 'NOT APPLICABLE') {
-                    return val;
-                  }
-                  if (val === true || val === 'passed') return 'PASSED';
-                  if (val === false || val === 'failed') return 'FAILED';
-                  if (val === 'skipped_no_sandbox') return 'NOT EXECUTED';
-                  if (val === 'skipped_no_tests') return 'NOT APPLICABLE';
-                  return 'NOT EXECUTED';
-                };
-                const stageEntries = stages
-                  ? [
-                      ['Generated', stages.generated],
-                      ['Static', stages.static],
-                      ['Dependencies', stages.dependencies],
-                      ['Build', stages.build],
-                      ['Tests', stages.tests],
-                      ['Runtime', stages.runtime],
-                    ]
-                  : lc
-                  ? [
-                      ['Generated', lc.generated],
-                      ['Static', lc.static_verified],
-                      ['Build', lc.built],
-                      ['Tests', lc.tested],
-                      ['Runtime', lc.running],
-                    ]
-                  : [];
                 return (
-                  <div
+                  <ProjectBundleCard
                     key={art.file_id || `bundle-${idx}`}
-                    className="rounded-2xl border border-blue-200 dark:border-violet-800/50 bg-sky-50/40 dark:bg-slate-900 p-4 space-y-3 max-w-xl"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <FileArchive className="h-5 w-5 shrink-0 text-violet-600 dark:text-violet-400" />
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                            {art.filename || art.name || 'project.zip'}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                            {art.file_count ? <span>{art.file_count} files</span> : null}
-                            {art.size_bytes ? <span>· {Math.round(art.size_bytes / 1024)} KB</span> : null}
-                            {overallStatus && (
-                              <span className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${stateBadge(overallStatus === 'FULLY VERIFIED' ? 'PASSED' : overallStatus === 'FAILED' ? 'FAILED' : 'NOT EXECUTED')}`}>
-                                {overallStatus}
-                              </span>
-                            )}
-                          </div>
-                          {profile?.languages?.length > 0 && (
-                            <div className="mt-0.5 text-[10px] text-slate-400">
-                              {profile.architecture} · {profile.languages.join(', ')}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                      {href && (
-                        <a
-                          href={href}
-                          download={art.filename || art.name || 'project.zip'}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl ascen-gradient px-3 py-1.5 text-xs font-semibold text-white shadow-soft"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          Download ZIP
-                        </a>
-                      )}
-                    </div>
-                    {stageEntries.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 text-[10px] font-medium">
-                        {stageEntries.map(([label, val]) => (
-                          <span
-                            key={label}
-                            className={`rounded-lg border px-2 py-0.5 ${stateBadge(val)}`}
-                          >
-                            {label}: {stateLabel(val)}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {checks.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {checks.map((c) => (
-                          <span
-                            key={c.name}
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                              c.passed
-                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                                : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-                            }`}
-                          >
-                            {c.passed ? '✓' : '⚠'} {c.name.replace(/_/g, ' ')}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {(notExecReasons.length > 0 || execLogs.some((l) => l.error_message || l.stderr)) && (
-                      <details className="text-xs text-slate-600 dark:text-slate-300">
-                        <summary className="cursor-pointer font-medium text-amber-700 dark:text-amber-300">
-                          Verification details & reasons
-                        </summary>
-                        <div className="mt-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1.5 text-[11px]">
-                          {notExecReasons.map((r, ri) => (
-                            <div key={`ne-${ri}`} className="text-amber-700 dark:text-amber-300">
-                              • {r}
-                            </div>
-                          ))}
-                          {execLogs.map((l, li) => (
-                            <div key={li} className="space-y-0.5">
-                              <div className="font-semibold capitalize text-slate-700 dark:text-slate-200">
-                                {l.stage}: {l.status?.replace(/_/g, ' ')}
-                              </div>
-                              {l.error_message && <div className="text-slate-500">{l.error_message}</div>}
-                              {l.stderr && <pre className="overflow-x-auto text-[10px] text-rose-600 dark:text-rose-400">{l.stderr}</pre>}
-                            </div>
-                          ))}
-                        </div>
-                      </details>
-                    )}
-                    {art.files?.length > 0 && (
-                      <details className="text-xs text-slate-600 dark:text-slate-300">
-                        <summary className="cursor-pointer font-medium text-blue-700 dark:text-sky-300">
-                          View generated file structure ({art.files.length})
-                        </summary>
-                        <ul className="mt-2 max-h-48 overflow-y-auto rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1 font-mono text-[11px]">
-                          {art.files.map((fp) => (
-                            <li key={fp} className="truncate">
-                              {fp}
-                            </li>
-                          ))}
-                        </ul>
-                      </details>
-                    )}
-                  </div>
+                    art={art}
+                    onOpenWorkspace={onOpenWorkspace}
+                  />
                 );
               }
 
@@ -992,6 +1534,35 @@ export default function MessageBubble({ message }) {
                   </>
                 )}
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    navigator.clipboard?.writeText(displayContent);
+                  } catch {
+                    // ignore clipboard errors
+                  }
+                }}
+                aria-label="Copy response"
+                title="Copy response"
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Copy className="h-3 w-3" />
+                <span>Copy</span>
+              </button>
+              {onRegenerate && (
+                <button
+                  type="button"
+                  disabled={disableRegenerate}
+                  onClick={() => onRegenerate(message)}
+                  aria-label="Regenerate response"
+                  title="Regenerate response"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-400 hover:text-violet-600 dark:hover:text-violet-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-40"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Regenerate</span>
+                </button>
+              )}
             </div>
             {ttsError && (
               <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-400">

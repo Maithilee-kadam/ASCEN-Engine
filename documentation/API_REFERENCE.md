@@ -16,22 +16,15 @@ Base prefix: `/api/v1` (Interactive OpenAPI docs available at `/docs`).
 - `GET /api/v1/settings/status` — Safe readiness status (`service_ready`, upload limit, preferences). Intentionally omits model names, provider names, and API keys.
 
 ## Conversations & Chat
-- `GET /api/v1/conversations` — List user conversations (optional `?project_id=`).
+- `GET /api/v1/conversations` — List user conversations.
 - `POST /api/v1/conversations` — Create conversation.
 - `GET /api/v1/conversations/{id}` — Conversation detail with messages.
 - `PATCH /api/v1/conversations/{id}` — Rename conversation.
 - `DELETE /api/v1/conversations/{id}` — Delete conversation.
 - `POST /api/v1/conversations/{id}/messages` — Run `AscenAgent` on user message with optional `attachment_ids` and `mode` (`auto`, `image`, `analyze`, `plan`).
 
-## Projects
-- `GET /api/v1/projects`
-- `POST /api/v1/projects`
-- `GET /api/v1/projects/{id}`
-- `PATCH /api/v1/projects/{id}`
-- `DELETE /api/v1/projects/{id}`
-
 ## Tasks
-- `GET /api/v1/tasks` — List user tasks (`?status_filter=&project_id=&include_subtasks=false`).
+- `GET /api/v1/tasks` — List user tasks (`?status_filter=&include_subtasks=false`).
 - `POST /api/v1/tasks` — Create task (optional `requires_approval`, `dependencies`, `auto_run`).
 - `GET /api/v1/tasks/{id}` — Task detail with execution history and subtasks.
 - `POST /api/v1/tasks/{id}/run` — Execute a pending approved task.

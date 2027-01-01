@@ -51,7 +51,7 @@ Frontend `npm audit`:
 - Single-use rotating refresh tokens stored in `auth_sessions`; revoked access token `jti` claims checked via `revoked_tokens`.
 - `POST /api/v1/auth/change-password` revokes both all refresh sessions and the caller's active access token.
 - Auth mutation endpoints (`/auth/login`, `/auth/register`, `/auth/change-password`) are rate-limited to `20 req/min` per IP.
-- Cross-user ownership enforced across conversations, messages, projects, tasks, uploaded/generated files, API keys, and sandbox cancellations.
+- Cross-user ownership enforced across conversations, messages, tasks, uploaded/generated files, API keys, and sandbox cancellations.
 - Future production milestone: migrate SPA tokens from `localStorage` to `HttpOnly; Secure; SameSite=Strict` cookies with CSRF protection.
 
 ---

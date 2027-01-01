@@ -1,12 +1,13 @@
 import {
   Code2,
   FileSpreadsheet,
-  FolderKanban,
   Home,
+  Image as ImageIcon,
   KeyRound,
   ListChecks,
   LogOut,
   MessageSquare,
+  Plug,
   Settings,
   Sparkles,
   X,
@@ -17,10 +18,11 @@ const NAV_ITEMS = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'chat', label: 'Chat', icon: MessageSquare },
   { id: 'code-workspace', label: 'Code Workspace', icon: Code2 },
+  { id: 'image-gen', label: 'Image Studio', icon: ImageIcon },
   { id: 'docs-data', label: 'Docs & Data', icon: FileSpreadsheet },
-  { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'tasks', label: 'Task Manager', icon: ListChecks },
   { id: 'api-keys', label: 'API Keys', icon: KeyRound },
+  { id: 'mcp-servers', label: 'MCP Servers', icon: Plug },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

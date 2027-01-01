@@ -319,7 +319,14 @@ def has_any_configured_chat_provider(user_id: Optional[str] = None) -> bool:
     with _CACHE_LOCK:
         if owner_id:
             return any(
-                k[0] in (owner_id, _SYSTEM_USER_ID) and bool(v[1].strip())
+                k[0] in (owner_id, _SYSTEM_USER_ID)
+                and bool(v[1].strip())
+                and ("chat" in v[2])
                 for k, v in _DYNAMIC_KEYS.items()
             )
-        return any(k[0] == _SYSTEM_USER_ID and bool(v[1].strip()) for k, v in _DYNAMIC_KEYS.items())
+        return any(
+            k[0] == _SYSTEM_USER_ID
+            and bool(v[1].strip())
+            and ("chat" in v[2])
+            for k, v in _DYNAMIC_KEYS.items()
+        )

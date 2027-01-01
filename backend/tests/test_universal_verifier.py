@@ -34,15 +34,24 @@ class MockDockerRunner(DockerSandboxRunner):
         return {"available": False, "mode": "static_only", "reason": "Docker CLI is not installed on this host."}
 
     async def execute_in_sandbox(self, *, user_id, workspace_dir, config, execution_id=None):
+        import json as _json
+        from app.sandbox.universal_verifier import _API_RUNTIME_RESULT_MARKER
+
         cmd_str = " ".join(config.command)
         self.commands.append(config.command)
         failed = bool(self.fail_stage_substring and self.fail_stage_substring in cmd_str)
+        stdout = "" if failed else "OK"
+        if not failed and (
+            "ascen-spring-api.log" in cmd_str
+            or (config.timeout_seconds == 60 and any(k in cmd_str for k in ("exec(base64", "eval(Buffer.from")))
+        ):
+            stdout = f"{_API_RUNTIME_RESULT_MARKER}{_json.dumps({'status': 'PASSED', 'stack': 'mock', 'duration_ms': 10, 'checks': [{'status': 'PASSED', 'stack': 'mock', 'path': '/', 'method': 'GET', 'category': 'endpoint_get', 'expected_status': [200], 'actual_status': 200}]})}\n"
         return ExecutionResult(
             execution_id=execution_id or "mock-exec",
             status="failed" if failed else "passed",
             isolated=True,
             exit_code=1 if failed else 0,
-            stdout="" if failed else "OK",
+            stdout=stdout,
             stderr=f"Simulated failure for {self.fail_stage_substring}" if failed else "",
             image=config.image,
             network_enabled=config.allow_network,
@@ -112,7 +121,7 @@ async def test_seven_project_types_without_docker_report_not_executed():
 @pytest.mark.asyncio
 async def test_mocked_docker_full_verification_and_failure_modes(tmp_path: Path):
     files = {
-        "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+        "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/health')\ndef health(): return {'ok': True}\n",
         "requirements.txt": "fastapi\npytest\n",
         "tests/test_api.py": "def test_ok(): assert True\n",
     }
@@ -138,8 +147,8 @@ async def test_mocked_docker_full_verification_and_failure_modes(tmp_path: Path)
     assert rep_tf["stages"]["tests"] == STATUS_FAILED
     assert rep_tf["overall_status"] == "FAILED"
 
-    # 4. Runtime startup failure in isolated Docker
-    eng_run_fail = UniversalVerificationEngine(runner=MockDockerRunner(available=True, fail_stage_substring="from app.main import app"))
+    # 4. Runtime startup failure in isolated Docker (Stage 4.1 real HTTP probe command)
+    eng_run_fail = UniversalVerificationEngine(runner=MockDockerRunner(available=True, fail_stage_substring="exec(base64"))
     rep_rf = await eng_run_fail.verify(user_id="u1", files=files, project_name="fail-run", workspace_dir=tmp_path, allow_network=True)
     assert rep_rf["stages"]["runtime"] == STATUS_FAILED
     assert rep_rf["overall_status"] == "FAILED"
@@ -154,7 +163,9 @@ async def test_repair_loop_uses_failover_and_packages_verification_report_in_zip
     db_session, restore_providers, tmp_path: Path, monkeypatch
 ):
     from app.core.config import get_settings
+    from app.sandbox.universal_verifier import universal_verifier
     monkeypatch.setattr(get_settings(), "STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setattr(universal_verifier, "runner", MockDockerRunner(available=False))
 
     user = User(email="repairqa@example.com", full_name="Repair QA", password_hash="x")
     db_session.add(user)
@@ -182,7 +193,10 @@ async def test_repair_loop_uses_failover_and_packages_verification_report_in_zip
         async def generate_chat(self, messages, model_id, timeout_seconds=45.0, temperature=0.7, max_tokens=1500):
             self.calls.append({"preview": messages[-1].content[:60]})
             return ProviderChatResponse(
-                content="=== FILE: app/main.py ===\n```python\nfrom fastapi import FastAPI\napp = FastAPI()\n```",
+                content=(
+                    "=== FILE: app/main.py ===\n```python\nfrom fastapi import FastAPI\napp = FastAPI()\n```\n"
+                    "=== FILE: requirements.txt ===\n```txt\nfastapi\n```"
+                ),
                 provider=self.name,
                 model_id=model_id,
             )
@@ -201,7 +215,7 @@ async def test_repair_loop_uses_failover_and_packages_verification_report_in_zip
         goal="Create a FastAPI REST API for a notes app",
         generate_assets=False,
     )
-    assert res.status == "completed"
+    assert res.status == "completed_unverified"
     assert len(gem_mock.calls) >= 1  # Failover repair model executed!
     assert res.verification["stages"]["static"] == STATUS_PASSED
     assert res.verification["overall_status"] == "PARTIALLY VERIFIED"
@@ -216,3 +230,66 @@ async def test_repair_loop_uses_failover_and_packages_verification_report_in_zip
         report_md = zf.read(report_entry).decode("utf-8")
         assert "PARTIALLY VERIFIED" in report_md
         assert "NOT EXECUTED" in report_md
+
+
+def test_python_undefined_names_catches_missing_session_import_without_false_positives():
+    from app.sandbox.universal_verifier import ProjectProfile, PythonAdapter, _find_python_undefined_names
+
+    broken_files = {
+        "backend/app/routers/overdue.py": (
+            "from fastapi import APIRouter, Depends\n"
+            "from typing import List\n"
+            "router = APIRouter()\n"
+            "@router.get('/overdue')\n"
+            "def get_overdue(db: Session = Depends(lambda: None)):\n"
+            "    return []\n"
+        ),
+        "backend/app/valid_scopes.py": (
+            "from typing import List\n"
+            "class Svc:\n"
+            "    DEFAULT = 1\n"
+            "    VALUE = DEFAULT + 1\n"
+            "    def run(self, items: List[int]) -> int:\n"
+            "        fn = lambda x, y=1: x + y\n"
+            "        total = sum(fn(i) for i in items if i > 0)\n"
+            "        return total + later_global()\n"
+            "def later_global() -> int:\n"
+            "    try:\n"
+            "        return 1\n"
+            "    except ValueError as err:\n"
+            "        return len(str(err))\n"
+        ),
+        "backend/app/future_ann.py": (
+            "from __future__ import annotations\n"
+            "def fn(x: ForwardOnlyType) -> None:\n"
+            "    return None\n"
+        ),
+        "backend/app/wildcard.py": (
+            "from math import *\n"
+            "def area(r):\n"
+            "    return pi * r * r\n"
+        ),
+        "requirements.txt": "fastapi\nuvicorn\nsqlalchemy\n",
+    }
+    issues = _find_python_undefined_names(broken_files)
+    assert len(issues) == 1
+    assert "backend/app/routers/overdue.py:5" in issues[0]
+    assert "Session" in issues[0]
+    assert "from sqlalchemy.orm import Session" in issues[0]
+
+    adapter = PythonAdapter()
+    profile = ProjectProfile(project_name="test-api", architecture="backend", languages=["python"], backend_frameworks=["fastapi"])
+    checks = adapter.static_checks(broken_files, profile)
+    undef_check = next(c for c in checks if c["name"] == "python_undefined_names")
+    assert undef_check["required"] is True
+    assert undef_check["passed"] is False
+    assert "Session" in undef_check["detail"]
+
+    fixed_files = dict(broken_files)
+    fixed_files["backend/app/routers/overdue.py"] = (
+        "from sqlalchemy.orm import Session\n" + fixed_files["backend/app/routers/overdue.py"]
+    )
+    assert _find_python_undefined_names(fixed_files) == []
+    fixed_checks = adapter.static_checks(fixed_files, profile)
+    fixed_undef = next(c for c in fixed_checks if c["name"] == "python_undefined_names")
+    assert fixed_undef["passed"] is True

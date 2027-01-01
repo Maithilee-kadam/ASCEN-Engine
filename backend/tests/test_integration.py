@@ -18,31 +18,23 @@ def test_full_end_to_end_chat_file_and_preview_flow(client, restore_providers):
 
     headers, token = register_and_login(client, "e2e@example.com", "E2E User")
 
-    # 1. Create project
-    proj = client.post(
-        "/api/v1/projects",
-        headers=headers,
-        json={"name": "Launch Site"},
-    ).json()
-
-    # 2. Upload document attached to project
+    # 1. Upload document
     upload = client.post(
         "/api/v1/files/upload",
         headers=headers,
-        data={"project_id": proj["id"]},
         files={"file": ("brief.txt", io.BytesIO(b"Build a minimal launch page."), "text/plain")},
     )
     assert upload.status_code == 201
     file_id = upload.json()["id"]
 
-    # 3. Create conversation inside project
+    # 2. Create conversation
     conv = client.post(
         "/api/v1/conversations",
         headers=headers,
-        json={"title": "New Conversation", "project_id": proj["id"]},
+        json={"title": "New Conversation"},
     ).json()
 
-    # 4. Send message with attachment
+    # 3. Send message with attachment
     send_resp = client.post(
         f"/api/v1/conversations/{conv['id']}/messages",
         headers=headers,

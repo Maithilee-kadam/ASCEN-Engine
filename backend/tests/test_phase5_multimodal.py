@@ -243,51 +243,19 @@ def test_unified_orchestrator_routes_video_and_audio(client, db_session):
     assert "Remember to check the login validation." in (aud_rec.extracted_text or "")
 
 
-def test_video_project_ownership_and_max_frames_limit(client, db_session):
-    from app.database.models import Project
-
+def test_video_upload_and_max_frames_limit(client, db_session):
     alice_headers, _ = register_and_login(client, "vproj_alice@example.com", "Alice")
-    bob_headers, _ = register_and_login(client, "vproj_bob@example.com", "Bob")
-    alice = db_session.query(User).filter(User.email == "vproj_alice@example.com").first()
-    bob = db_session.query(User).filter(User.email == "vproj_bob@example.com").first()
 
-    alice_proj = Project(user_id=alice.id, name="Alice Project")
-    bob_proj = Project(user_id=bob.id, name="Bob Project")
-    db_session.add_all([alice_proj, bob_proj])
-    db_session.commit()
-    db_session.refresh(alice_proj)
-    db_session.refresh(bob_proj)
-
-    # 1. Upload without project_id succeeds
-    no_proj = client.post(
+    # 1. Video upload succeeds
+    uploaded = client.post(
         "/api/v1/multimodal/video/upload",
         files={"file": ("free.mp4", _VALID_MP4, "video/mp4")},
         headers=alice_headers,
     )
-    assert no_proj.status_code == 201, no_proj.text
-    file_id = no_proj.json()["file_id"]
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["file_id"]
 
-    # 2. Upload with own project_id succeeds
-    own_proj = client.post(
-        "/api/v1/multimodal/video/upload",
-        files={"file": ("own.mp4", _VALID_MP4, "video/mp4")},
-        data={"project_id": alice_proj.id},
-        headers=alice_headers,
-    )
-    assert own_proj.status_code == 201, own_proj.text
-
-    # 3. Upload referencing another user's project_id is rejected (404) and NOT saved
-    before_count = db_session.query(FileRecord).count()
-    cross_proj = client.post(
-        "/api/v1/multimodal/video/upload",
-        files={"file": ("stolen.mp4", _VALID_MP4, "video/mp4")},
-        data={"project_id": bob_proj.id},
-        headers=alice_headers,
-    )
-    assert cross_proj.status_code == 404
-    assert db_session.query(FileRecord).count() == before_count
-
-    # 4. max_frames API limit aligned to 12 (13 -> 422, 12 -> 200)
+    # 2. max_frames API limit aligned to 12 (13 -> 422, 12 -> 200)
     assert client.post(f"/api/v1/multimodal/video/{file_id}/summarize?max_frames=13", headers=alice_headers).status_code == 422
     assert client.post(
         f"/api/v1/multimodal/video/{file_id}/ask",

@@ -82,6 +82,93 @@ def test_natural_language_image_classification_and_prompt_extraction():
     assert classify_capability("Create a React component to display a photo gallery") == "code"
 
 
+def test_image_prompts_with_software_nouns_never_route_to_project_generation():
+    """Image prompts mentioning dashboard/app/system/React must stay image_generation."""
+    from app.agent.coding_classifier import classify_coding_request
+    from app.router.classifier import is_image_generation_request
+
+    image_prompts = [
+        "Generate a image modern futuristic AI technology dashboard design with a dark theme, glowing blue accents, clean cards, charts, and professional typography.",
+        "Generate an image of a modern futuristic AI technology dashboard design with a dark theme, glowing blue accents, clean cards, charts, and professional typography.",
+        "Generate a modern futuristic AI technology dashboard design image",
+        "Generate a logo for my task management app",
+        "Create a picture of a hospital management system dashboard",
+        "Draw a dashboard UI mockup with charts",
+        "Generate an image of a React web app dashboard",
+    ]
+    for p in image_prompts:
+        assert is_image_generation_request(p) is True, f"Expected image request: {p}"
+        assert classify_capability(p) == "image_generation", f"Wrong capability for: {p}"
+        assert is_full_project_goal(p) is False, f"Image prompt hijacked as project goal: {p}"
+        assert classify_coding_request(p).is_project_generation is False, f"Image prompt hijacked in coding classifier: {p}"
+
+    # Prompt extraction must not leave broken fragments like "n image of..." or drop asset nouns
+    extracted_an = extract_image_prompt(
+        "Generate an image of a modern futuristic AI technology dashboard design with a dark theme."
+    )
+    assert extracted_an.lower().startswith("modern futuristic ai technology dashboard")
+    assert "dashboard ui mockup with charts" in extract_image_prompt("Draw a dashboard UI mockup with charts").lower()
+    assert "logo for my task management app" in extract_image_prompt("Generate a logo for my task management app").lower()
+
+    # Real software build prompts that merely mention images/logos must STILL route to project generation
+    project_prompts = [
+        "Build a full-stack React management system with image upload",
+        "Build a React dashboard app and generate a logo for it",
+        "Build an e-commerce website with product images and shopping cart",
+        "Create a dashboard app with charts and dark theme",
+        "Create a web app that generates images using AI",
+    ]
+    for p in project_prompts:
+        assert is_image_generation_request(p) is False, f"Project prompt misclassified as image: {p}"
+        assert is_full_project_goal(p) is True, f"Project prompt lost project routing: {p}"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_generates_image_for_dashboard_image_prompt(db_session, tmp_path, monkeypatch):
+    """End-to-end: exact user prompt generates an image artifact, NEVER a React project ZIP."""
+    from app.core.config import get_settings
+    from app.database.models import User
+
+    monkeypatch.setattr(get_settings(), "STORAGE_DIR", str(tmp_path / "storage"))
+    user = User(email="imgdash@example.com", full_name="Img Dash", password_hash="x", role="user")
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+    conv = Conversation(user_id=user.id, title="Dashboard Image")
+    db_session.add(conv)
+    db_session.commit()
+    db_session.refresh(conv)
+
+    async def _fake_generate(db, *, user_id, prompt, width=768, height=768, **kwargs):
+        return None, {
+            "type": "image",
+            "status": "ready",
+            "filename": "dashboard.png",
+            "mime_type": "image/png",
+            "metadata": {"width": width, "height": height, "prompt": prompt},
+        }
+
+    agent = AscenAgent()
+    monkeypatch.setattr(agent.images, "generate_artifact", _fake_generate)
+
+    prompt = (
+        "Generate a image modern futuristic AI technology dashboard design with a dark theme, "
+        "glowing blue accents, clean cards, charts, and professional typography."
+    )
+    res = await agent.handle_user_request(
+        db_session,
+        user_id=user.id,
+        conversation=conv,
+        prompt=prompt,
+        attached_files=[],
+    )
+    assert res.status == "completed"
+    assert len(res.artifacts) == 1
+    assert res.artifacts[0]["type"] == "image"
+    assert res.artifacts[0]["metadata"]["prompt"].lower().startswith("modern futuristic ai technology dashboard")
+    assert "project_bundle" not in str(res.artifacts)
+
+
 def test_code_intent_classification():
     assert classify_code_intent("What is dependency injection?") == "question"
     assert classify_code_intent("Explain how useEffect works in React") == "explanation"
@@ -326,9 +413,13 @@ school-management-system/
 
 @pytest.mark.asyncio
 async def test_autonomous_school_project_generation_saves_verified_zip(
-    client, db_session, restore_providers
+    client, db_session, restore_providers, monkeypatch
 ):
     from app.integrations.base import ProviderChatResponse
+    from app.sandbox.universal_verifier import universal_verifier
+    from tests.test_universal_verifier import MockDockerRunner
+
+    monkeypatch.setattr(universal_verifier, "runner", MockDockerRunner(available=False))
 
     class ProjectMockProvider(MockAIProvider):
         async def generate_chat(self, messages, model_id, timeout_seconds=45.0, temperature=0.7, max_tokens=1500):
@@ -350,39 +441,97 @@ spring.datasource.url=jdbc:h2:mem:schooldb
 === FILE: backend/src/main/java/com/example/school/SchoolApplication.java ===
 ```java
 package com.example.school;
-public class SchoolApplication {}
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+@SpringBootApplication
+public class SchoolApplication {
+  public static void main(String[] args) { SpringApplication.run(SchoolApplication.class, args); }
+}
 ```
 === FILE: backend/src/main/java/com/example/school/entity/Student.java ===
 ```java
 package com.example.school.entity;
-public class Student {}
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.Id;
+@Entity
+public class Student {
+  @Id @GeneratedValue private Long id;
+  private String name;
+  private String email;
+  private String grade;
+  public Long getId() { return id; }
+  public void setId(Long id) { this.id = id; }
+  public String getName() { return name; }
+  public void setName(String name) { this.name = name; }
+  public String getEmail() { return email; }
+  public void setEmail(String email) { this.email = email; }
+  public String getGrade() { return grade; }
+  public void setGrade(String grade) { this.grade = grade; }
+}
 ```
 === FILE: backend/src/main/java/com/example/school/repository/StudentRepository.java ===
 ```java
 package com.example.school.repository;
-public interface StudentRepository {}
+import com.example.school.entity.Student;
+import org.springframework.data.jpa.repository.JpaRepository;
+public interface StudentRepository extends JpaRepository<Student, Long> {}
 ```
 === FILE: backend/src/main/java/com/example/school/service/StudentService.java ===
 ```java
 package com.example.school.service;
-public class StudentService {}
+import com.example.school.entity.Student;
+import com.example.school.repository.StudentRepository;
+import java.util.List;
+import org.springframework.stereotype.Service;
+@Service
+public class StudentService {
+  private final StudentRepository studentRepository;
+  public StudentService(StudentRepository studentRepository) { this.studentRepository = studentRepository; }
+  public List<Student> listAll() { return studentRepository.findAll(); }
+  public Student getById(Long id) { return studentRepository.findById(id).orElseThrow(); }
+  public Student create(Student student) { return studentRepository.save(student); }
+  public Student update(Long id, Student updated) {
+    Student existing = studentRepository.findById(id).orElseThrow();
+    existing.setName(updated.getName());
+    existing.setEmail(updated.getEmail());
+    existing.setGrade(updated.getGrade());
+    return studentRepository.save(existing);
+  }
+  public void delete(Long id) { studentRepository.deleteById(id); }
+}
 ```
 === FILE: backend/src/main/java/com/example/school/controller/StudentController.java ===
 ```java
 package com.example.school.controller;
+import com.example.school.entity.Student;
+import com.example.school.service.StudentService;
+import java.util.List;
+import org.springframework.web.bind.annotation.*;
 @RestController @RequestMapping("/api/students")
 public class StudentController {
-  @GetMapping public void list() {}
-  @GetMapping("/{id}") public void get() {}
-  @PostMapping public void create() {}
-  @PutMapping("/{id}") public void update() {}
-  @DeleteMapping("/{id}") public void delete() {}
+  private final StudentService service;
+  public StudentController(StudentService service) { this.service = service; }
+  @GetMapping public List<Student> list() { return service.listAll(); }
+  @GetMapping("/{id}") public Student get(@PathVariable Long id) { return service.getById(id); }
+  @PostMapping public Student create(@RequestBody Student student) { return service.create(student); }
+  @PutMapping("/{id}") public Student update(@PathVariable Long id, @RequestBody Student student) { return service.update(id, student); }
+  @DeleteMapping("/{id}") public void delete(@PathVariable Long id) { service.delete(id); }
 }
 ```
 === FILE: backend/src/main/java/com/example/school/config/CorsConfig.java ===
 ```java
 package com.example.school.config;
-public class CorsConfig { public void addCorsMappings() {} }
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+@Configuration
+public class CorsConfig implements WebMvcConfigurer {
+  @Override
+  public void addCorsMappings(CorsRegistry registry) {
+    registry.addMapping("/api/**").allowedOrigins("http://localhost:5173").allowedMethods("GET","POST","PUT","DELETE");
+  }
+}
 ```
 """
             elif "react-vite" in prompt_txt.lower():
@@ -409,22 +558,71 @@ export default App;
 ```
 === FILE: frontend/src/App.jsx ===
 ```jsx
-import StudentsPage from './pages/StudentsPage';
-export default StudentsPage;
+import SchoolPage from './pages/SchoolPage';
+export default SchoolPage;
 ```
 === FILE: frontend/src/services/studentApi.js ===
 ```js
-export const listStudents = () => fetch('/api/students');
+export const listStudents = () => fetch('/api/students').then((r) => r.json());
+export const createStudent = (data) => fetch('/api/students', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then((r) => r.json());
+export const updateStudent = (id, data) => fetch(`/api/students/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then((r) => r.json());
+export const deleteStudent = (id) => fetch(`/api/students/${id}`, { method: 'DELETE' });
 ```
 === FILE: frontend/src/components/StudentForm.jsx ===
 ```jsx
-export default function StudentForm() { return null; }
+import React from 'react';
+export default function StudentForm({ name, onChangeName, isEditing = false }) {
+  return (
+    <>
+      <input value={name} onChange={(e) => onChangeName(e.target.value)} placeholder="Student name" />
+      <button type="submit">{isEditing ? 'Update Student' : 'Add Student'}</button>
+    </>
+  );
+}
 ```
-=== FILE: frontend/src/pages/StudentsPage.jsx ===
+=== FILE: frontend/src/pages/SchoolPage.jsx ===
 ```jsx
+import React, { useEffect, useState } from 'react';
 import StudentForm from '../components/StudentForm';
-import { listStudents } from '../services/studentApi';
-export default function StudentsPage() { listStudents(); return StudentForm(); }
+import { listStudents, createStudent, updateStudent, deleteStudent } from '../services/studentApi';
+export default function SchoolPage() {
+  const [students, setStudents] = useState([]);
+  const [name, setName] = useState('');
+  const [editing, setEditing] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const load = async () => {
+    try { setLoading(true); setError(''); setStudents(await listStudents()); }
+    catch (e) { setError('Failed to load students'); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { load(); }, []);
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (editing) { await updateStudent(editing.id, { name }); setEditing(null); }
+    else { await createStudent({ name }); }
+    setName('');
+    await load();
+  };
+  const handleDelete = async (id) => { await deleteStudent(id); await load(); };
+  if (loading) return <p>Loading...</p>;
+  if (error) return <p role="alert">{error}</p>;
+  return (
+    <div>
+      <form onSubmit={handleSubmit}>
+        <StudentForm name={name} onChangeName={setName} isEditing={Boolean(editing)} />
+      </form>
+      {students.length === 0 ? <p>No students found.</p> : (
+        <ul>{students.map((s) => (
+          <li key={s.id}>{s.name}
+            <button onClick={() => { setEditing(s); setName(s.name); }}>Edit</button>
+            <button onClick={() => handleDelete(s.id)}>Delete</button>
+          </li>
+        ))}</ul>
+      )}
+    </div>
+  );
+}
 ```
 """
             else:
@@ -446,13 +644,15 @@ export default function StudentsPage() { listStudents(); return StudentForm(); }
     )
     assert res.status_code == 200, res.text
     msg = res.json()["assistant_message"]
-    assert msg["status"] == "completed", msg
+    assert msg["status"] == "completed_unverified", msg
     assert len(msg["artifacts"]) == 1
     bundle = msg["artifacts"][0]
     assert bundle["type"] == "project_bundle"
     assert bundle["filename"] == "school-management-system.zip"
     assert bundle["file_count"] >= 16
     assert bundle["verification"]["passed"] is True
+    assert bundle["verification"]["verification_status"] == "UNCOMPILED"
+    assert bundle["verification"]["fully_verified"] is False
 
     # Download ZIP and verify real contents inside!
     dl = client.get(f"{bundle['download_url']}?download=1", headers=headers)

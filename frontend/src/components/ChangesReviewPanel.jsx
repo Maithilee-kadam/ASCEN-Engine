@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
   FileDiff,
   FolderGit2,
   GitBranch,
@@ -14,6 +16,10 @@ import {
   X,
 } from 'lucide-react';
 import MonacoCodeEditor from './MonacoCodeEditor';
+import {
+  extractReviewDiagnostics,
+  formatWarningCategory,
+} from '../utils/workspaceReviewUtils';
 
 const ACTION_META = {
   create: { label: 'A', name: 'Added', cls: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70' },
@@ -54,14 +60,19 @@ export default function ChangesReviewPanel({
   onUndo,
   busyAction = '',
   hasUnsavedDraftForPath,
+  feedback = null,
 }) {
   const [showLargeDiff, setShowLargeDiff] = useState(false);
+  const [actionFilter, setActionFilter] = useState('all'); // 'all' | 'create' | 'update' | 'delete' | 'rename'
+  const [showDiagnostics, setShowDiagnostics] = useState(true);
 
   const pendingEdits = useMemo(() => {
     const staged = workspace?.staged_changes;
     if (!staged || staged.status !== 'pending') return [];
     return staged.edits || [];
   }, [workspace?.staged_changes]);
+
+  const diagnostics = useMemo(() => extractReviewDiagnostics(workspace), [workspace]);
 
   const diffStats = workspace?.diff_stats || {};
   const statByPath = useMemo(() => {
@@ -70,10 +81,26 @@ export default function ChangesReviewPanel({
     return map;
   }, [diffStats.files]);
 
+  const filteredEdits = useMemo(() => {
+    if (actionFilter === 'all') return pendingEdits;
+    return pendingEdits.filter((e) => e.action === actionFilter);
+  }, [pendingEdits, actionFilter]);
+
+  useEffect(() => {
+    if (actionFilter === 'all') return;
+    if (!filteredEdits.length && pendingEdits.length > 0) {
+      setActionFilter('all');
+      return;
+    }
+    if (selectedPath && !filteredEdits.some((e) => e.path === selectedPath) && pendingEdits.some((e) => e.path === selectedPath)) {
+      setActionFilter('all');
+    }
+  }, [actionFilter, filteredEdits, pendingEdits, selectedPath]);
+
   const activeEdit = useMemo(() => {
-    if (!pendingEdits.length) return null;
-    return pendingEdits.find((e) => e.path === selectedPath) || pendingEdits[0];
-  }, [pendingEdits, selectedPath]);
+    if (!filteredEdits.length) return null;
+    return filteredEdits.find((e) => e.path === selectedPath) || filteredEdits[0];
+  }, [filteredEdits, selectedPath]);
 
   const activeStats = activeEdit ? statByPath.get(activeEdit.path) || {} : {};
   const totalFiles = diffStats.total_files ?? pendingEdits.length;
@@ -149,26 +176,138 @@ export default function ChangesReviewPanel({
         </div>
 
         {totalFiles > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-            {(diffStats.added_files || 0) > 0 && (
-              <span className="rounded border border-emerald-800/60 bg-emerald-950/50 px-1.5 py-0.5 text-emerald-300">
-                +{diffStats.added_files} added
+          <div className="flex flex-wrap items-center gap-1 text-[10px]" role="tablist" aria-label="Filter changed files">
+            {[
+              ['all', `All (${pendingEdits.length})`, 'border-slate-700 bg-slate-800 text-slate-200'],
+              ...(diffStats.added_files ? [['create', `+${diffStats.added_files} Added`, 'border-emerald-800/60 bg-emerald-950/50 text-emerald-300']] : []),
+              ...(diffStats.modified_files ? [['update', `${diffStats.modified_files} Modified`, 'border-amber-800/60 bg-amber-950/50 text-amber-300']] : []),
+              ...(diffStats.deleted_files ? [['delete', `${diffStats.deleted_files} Deleted`, 'border-rose-800/60 bg-rose-950/50 text-rose-300']] : []),
+              ...(diffStats.renamed_files ? [['rename', `${diffStats.renamed_files} Renamed`, 'border-sky-800/60 bg-sky-950/50 text-sky-300']] : []),
+            ].map(([key, label, cls]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={actionFilter === key}
+                onClick={() => setActionFilter(key)}
+                className={`rounded border px-1.5 py-0.5 transition-opacity ${cls} ${
+                  actionFilter === key ? 'ring-1 ring-white/40 opacity-100 font-semibold' : 'opacity-70 hover:opacity-100'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {feedback?.text && (
+          <div
+            role={feedback.type === 'err' ? 'alert' : 'status'}
+            className={`rounded border px-2 py-1 text-[10px] ${
+              feedback.type === 'err'
+                ? 'border-rose-800/70 bg-rose-950/50 text-rose-200'
+                : 'border-emerald-800/70 bg-emerald-950/50 text-emerald-200'
+            }`}
+          >
+            {feedback.text}
+          </div>
+        )}
+
+        {pendingEdits.length > 0 && diagnostics.hasAlerts && (
+          <div
+            role="region"
+            aria-label="Pre-approval verification and integration diagnostics"
+            className={`rounded border text-[10px] overflow-hidden ${
+              diagnostics.failureCount > 0
+                ? 'border-rose-800/70 bg-rose-950/30'
+                : 'border-amber-800/70 bg-amber-950/30'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setShowDiagnostics((prev) => !prev)}
+              aria-expanded={showDiagnostics}
+              className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left hover:bg-white/5"
+            >
+              <span className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <AlertTriangle
+                  className={`h-3 w-3 shrink-0 ${
+                    diagnostics.failureCount > 0 ? 'text-rose-400' : 'text-amber-400'
+                  }`}
+                />
+                {diagnostics.failureCount > 0 && (
+                  <span className="font-semibold text-rose-200">
+                    {diagnostics.failureCount} verification failure{diagnostics.failureCount === 1 ? '' : 's'}
+                  </span>
+                )}
+                {diagnostics.warningCount > 0 && (
+                  <span className="font-semibold text-amber-200">
+                    {diagnostics.warningCount} integration warning{diagnostics.warningCount === 1 ? '' : 's'}
+                  </span>
+                )}
+                {diagnostics.failureCount === 0 && diagnostics.warningCount > 0 && (
+                  <span className="text-[9px] text-amber-300/80">
+                    Advisory — does not block Apply
+                  </span>
+                )}
               </span>
-            )}
-            {(diffStats.modified_files || 0) > 0 && (
-              <span className="rounded border border-amber-800/60 bg-amber-950/50 px-1.5 py-0.5 text-amber-300">
-                {diffStats.modified_files} modified
-              </span>
-            )}
-            {(diffStats.deleted_files || 0) > 0 && (
-              <span className="rounded border border-rose-800/60 bg-rose-950/50 px-1.5 py-0.5 text-rose-300">
-                {diffStats.deleted_files} deleted
-              </span>
-            )}
-            {(diffStats.renamed_files || 0) > 0 && (
-              <span className="rounded border border-sky-800/60 bg-sky-950/50 px-1.5 py-0.5 text-sky-300">
-                {diffStats.renamed_files} renamed
-              </span>
+              {showDiagnostics ? (
+                <ChevronUp className="h-3 w-3 shrink-0 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+              )}
+            </button>
+
+            {showDiagnostics && (
+              <div className="max-h-36 overflow-y-auto border-t border-slate-800/70 divide-y divide-slate-800/60 px-2 py-1 space-y-1">
+                {diagnostics.requiredFailures.map((chk, idx) => (
+                  <div key={`fail-${chk.name || idx}`} className="pt-1 first:pt-0 text-rose-200">
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded border border-rose-700/70 bg-rose-900/50 px-1 py-0 text-[9px] font-semibold uppercase tracking-wide text-rose-200">
+                        Failure
+                      </span>
+                      <span className="font-mono text-[10px] truncate">{chk.name}</span>
+                    </div>
+                    {chk.detail && (
+                      <p className="mt-0.5 text-[9.5px] text-rose-300/90 leading-snug">{chk.detail}</p>
+                    )}
+                  </div>
+                ))}
+                {diagnostics.integrationWarnings.map((w, idx) => {
+                  const inPending = pendingEdits.some((e) => e.path === w.file_path);
+                  return (
+                    <div key={`warn-${w.file_path}-${w.category}-${idx}`} className="pt-1 first:pt-0 text-amber-100">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded border border-amber-700/70 bg-amber-900/50 px-1 py-0 text-[9px] font-semibold text-amber-200">
+                          {formatWarningCategory(w.category)}
+                        </span>
+                        {inPending ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowLargeDiff(false);
+                              onSelectPath?.(w.file_path);
+                            }}
+                            className="font-mono text-[10px] text-amber-200 underline decoration-amber-600/70 hover:text-white truncate"
+                          >
+                            {w.file_path}
+                          </button>
+                        ) : (
+                          <span className="font-mono text-[10px] text-amber-200 truncate">
+                            {w.file_path}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[9.5px] text-amber-200/90 leading-snug">{w.message}</p>
+                      {w.suggested_action && (
+                        <p className="mt-0.5 text-[9px] text-slate-300 leading-snug">
+                          Suggestion: {w.suggested_action}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
@@ -229,7 +368,11 @@ export default function ChangesReviewPanel({
         <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
           {/* Clickable changed file list */}
           <div className="max-h-48 overflow-y-auto border-b border-slate-800 divide-y divide-slate-800/70 shrink-0">
-            {pendingEdits.map((ed) => {
+            {filteredEdits.length === 0 ? (
+              <div className="px-3 py-3 text-center text-[10px] text-slate-500">
+                No {ACTION_META[actionFilter]?.name?.toLowerCase() || ''} files in this batch.
+              </div>
+            ) : filteredEdits.map((ed) => {
               const st = statByPath.get(ed.path) || {};
               const meta = ACTION_META[ed.action] || ACTION_META.update;
               const isSelected = activeEdit?.path === ed.path;

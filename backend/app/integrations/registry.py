@@ -1,6 +1,7 @@
 from typing import Dict, Optional
 from app.integrations.base import BaseAIProvider
 from app.integrations.aihorde import AIHordeProvider
+from app.integrations.cloudflare import CloudflareWorkersAIProvider
 from app.integrations.cohere import CohereProvider
 from app.integrations.gemini import GeminiProvider
 from app.integrations.huggingface import HuggingFaceProvider
@@ -26,6 +27,7 @@ class ProviderRegistry:
         self.register(CohereProvider())
         self.register(PollinationsProvider())
         self.register(AIHordeProvider())
+        self.register(CloudflareWorkersAIProvider())
 
     def register(self, provider: BaseAIProvider) -> None:
         self._providers[provider.name] = provider
@@ -56,6 +58,7 @@ class ProviderRegistry:
             "cohere": CohereProvider,
             "pollinations": PollinationsProvider,
             "aihorde": AIHordeProvider,
+            "cloudflare": CloudflareWorkersAIProvider,
         }
         factory = type_map.get(adapter_type)
         if factory:
@@ -84,6 +87,12 @@ class ProviderRegistry:
                 requires_api_key=bool(cfg.get("requires_api_key", True)),
             )
         return None
+
+    def lookup_catalog(self, raw_name: str):
+        """Looks up a verified integration definition by custom provider name/alias."""
+        from app.integrations.provider_catalog import lookup_catalog_provider
+
+        return lookup_catalog_provider(raw_name)
 
     def configured_providers(self) -> list[str]:
         return [name for name, prov in self._providers.items() if prov.is_configured()]

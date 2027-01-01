@@ -1,0 +1,9 @@
+FROM postgres:16.4-alpine
+# Prepare socket and data directories owned by unprivileged 65534:65534 (no runtime chown)
+RUN mkdir -p /var/lib/postgresql/data /var/run/postgresql \
+    && chown -R 65534:65534 /var/lib/postgresql /var/run/postgresql \
+    && chmod 0700 /var/lib/postgresql/data \
+    && chmod 0775 /var/run/postgresql
+USER 65534:65534
+ENV PGDATA=/var/lib/postgresql/data
+ENTRYPOINT ["sh", "-c", "if [ ! -f \"$PGDATA/PG_VERSION\" ]; then initdb --username=ascen_ver --auth-local=trust --auth-host=md5 --pwfile=/dev/null >/dev/null 2>&1 || initdb --username=ascen_ver --auth=trust >/dev/null; fi && exec postgres -D \"$PGDATA\" -k /var/run/postgresql -h 0.0.0.0"]

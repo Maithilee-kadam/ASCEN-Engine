@@ -30,7 +30,12 @@ CONTENT_WIDTH = PAGE_WIDTH - MARGIN_LEFT - MARGIN_RIGHT
 # Approximate average character width factor for standard Type1 fonts (Helvetica/Courier)
 _CHAR_WIDTH_HELVETICA = 0.505
 _CHAR_WIDTH_HELVETICA_BOLD = 0.545
+_CHAR_WIDTH_HELVETICA_OBLIQUE = 0.505
 _CHAR_WIDTH_COURIER = 0.600
+
+_INLINE_RUN_RE = re.compile(
+    r"(\[([^\]]+)\]\(([^)]+)\)|\*\*(.+?)\*\*|__(.+?)__|\*(?!\s)(.+?)(?<!\s)\*|`([^`]+)`)"
+)
 
 # Map common Unicode punctuation/symbols to PDF WinAnsiEncoding / ASCII equivalents
 _UNICODE_REPLACEMENTS = str.maketrans(
@@ -99,11 +104,96 @@ def _strip_inline_md(text: str) -> str:
 
 def _estimate_width(text: str, font_size: float, font_key: str = "F1") -> float:
     factor = _CHAR_WIDTH_HELVETICA
-    if font_key == "F2":
+    if font_key in ("F2", "F5"):
         factor = _CHAR_WIDTH_HELVETICA_BOLD
     elif font_key == "F3":
         factor = _CHAR_WIDTH_COURIER
+    elif font_key == "F4":
+        factor = _CHAR_WIDTH_HELVETICA_OBLIQUE
     return len(text) * font_size * factor
+
+
+def _parse_inline_runs(text: str, base_font: str = "F1") -> list[tuple[str, str]]:
+    """Parses inline Markdown (**bold**, *italic*, `code`, [label](url)) into (segment, font_key) runs."""
+    raw = text or ""
+    runs: list[tuple[str, str]] = []
+    pos = 0
+    for m in _INLINE_RUN_RE.finditer(raw):
+        if m.start() > pos:
+            runs.append((raw[pos : m.start()], base_font))
+        link_label, link_url = m.group(2), m.group(3)
+        bold_txt = m.group(4) or m.group(5)
+        italic_txt = m.group(6)
+        code_txt = m.group(7)
+        if link_label is not None and link_url is not None:
+            runs.append((f"{link_label} ({link_url})", base_font))
+        elif bold_txt is not None:
+            runs.append((bold_txt, "F2"))
+        elif italic_txt is not None:
+            runs.append((italic_txt, "F4"))
+        elif code_txt is not None:
+            runs.append((code_txt, "F3"))
+        pos = m.end()
+    if pos < len(raw):
+        runs.append((raw[pos:], base_font))
+    return runs or [("", base_font)]
+
+
+def _wrap_styled_runs(
+    text: str,
+    max_width: float,
+    font_size: float,
+    base_font: str = "F1",
+) -> list[list[tuple[str, str]]]:
+    """Wraps inline styled runs cleanly across lines while preserving bold/italic/code fonts."""
+    raw_runs = _parse_inline_runs(text, base_font=base_font)
+    # Break runs into (token, font_key, is_space) pieces so spaces don't lead wrapped lines
+    tokens: list[tuple[str, str, bool]] = []
+    for seg, fkey in raw_runs:
+        norm = _normalize_pdf_text(seg)
+        parts = re.split(r"(\s+)", norm)
+        for p in parts:
+            if not p:
+                continue
+            tokens.append((p, fkey, p.isspace()))
+
+    lines: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    cur_w = 0.0
+
+    def _flush() -> None:
+        nonlocal current, cur_w
+        while current and current[-1][0].isspace():
+            current.pop()
+        if current:
+            lines.append(current)
+        current = []
+        cur_w = 0.0
+
+    for tok, fkey, is_sp in tokens:
+        if is_sp and not current:
+            continue
+        tok_size = font_size - 0.8 if fkey == "F3" and font_size >= 9.0 else font_size
+        tw = _estimate_width(" " if is_sp else tok, tok_size, fkey)
+        if not is_sp and cur_w + tw > max_width and current:
+            _flush()
+        if not is_sp and tw > max_width:
+            max_chars = max(8, int(max_width / max(tok_size * _CHAR_WIDTH_COURIER, 1.0)))
+            rem = tok
+            while len(rem) > max_chars:
+                current.append((rem[:max_chars], fkey))
+                _flush()
+                rem = rem[max_chars:]
+            if rem:
+                current.append((rem, fkey))
+                cur_w = _estimate_width(rem, tok_size, fkey)
+        else:
+            val = " " if is_sp else tok
+            current.append((val, fkey))
+            cur_w += tw
+
+    _flush()
+    return lines or [[("", base_font)]]
 
 
 def _wrap_text(text: str, max_width: float, font_size: float, font_key: str = "F1") -> list[str]:
@@ -138,10 +228,11 @@ def _wrap_text(text: str, max_width: float, font_size: float, font_key: str = "F
 
 @dataclass
 class _PdfBlock:
-    kind: str  # h1 | h2 | h3 | p | bullet | number | code | table | quote | hr
+    kind: str  # h1 | h2 | h3 | h4 | p | bullet | number | code | table | quote | hr
     text: str = ""
     items: list[Any] | None = None
     index: int = 0
+    level: int = 0
 
 
 def _parse_markdown_blocks(content: str) -> list[_PdfBlock]:
@@ -183,7 +274,7 @@ def _parse_markdown_blocks(content: str) -> list[_PdfBlock]:
         # Headings
         hm = re.match(r"^(#{1,4})\s+(.*)$", stripped)
         if hm:
-            lvl = min(len(hm.group(1)), 3)
+            lvl = min(len(hm.group(1)), 4)
             blocks.append(_PdfBlock(kind=f"h{lvl}", text=_strip_inline_md(hm.group(2))))
             num_counter = 0
             i += 1
@@ -218,24 +309,26 @@ def _parse_markdown_blocks(content: str) -> list[_PdfBlock]:
             num_counter = 0
             continue
 
-        # Bullet list item
-        bm = re.match(r"^[-*+]\s+(.*)$", stripped)
+        # Bullet list item (supports nested indentation)
+        bm = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
         if bm:
-            blocks.append(_PdfBlock(kind="bullet", text=_strip_inline_md(bm.group(1))))
+            indent_lvl = min(len(bm.group(1).replace("\t", "    ")) // 2, 3)
+            blocks.append(_PdfBlock(kind="bullet", text=bm.group(2).strip(), level=indent_lvl))
             num_counter = 0
             i += 1
             continue
 
         # Numbered list item
-        nm = re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
+        nm = re.match(r"^(\s*)(\d+)[.)]\s+(.*)$", raw)
         if nm:
+            indent_lvl = min(len(nm.group(1).replace("\t", "    ")) // 2, 3)
             num_counter += 1
-            blocks.append(_PdfBlock(kind="number", text=_strip_inline_md(nm.group(2)), index=num_counter))
+            blocks.append(_PdfBlock(kind="number", text=nm.group(3).strip(), index=num_counter, level=indent_lvl))
             i += 1
             continue
 
-        # Paragraph (collect consecutive plain lines)
-        para_lines: list[str] = [_strip_inline_md(stripped)]
+        # Paragraph (collect consecutive plain lines while keeping inline markdown formatting)
+        para_lines: list[str] = [stripped]
         i += 1
         while i < len(lines):
             nxt = lines[i].strip()
@@ -247,7 +340,7 @@ def _parse_markdown_blocks(content: str) -> list[_PdfBlock]:
                 or ("|" in nxt and i + 1 < len(lines) and re.match(r"^\|?\s*:?-{2,}", lines[i + 1].strip()))
             ):
                 break
-            para_lines.append(_strip_inline_md(nxt))
+            para_lines.append(nxt)
             i += 1
         blocks.append(_PdfBlock(kind="p", text=" ".join(para_lines)))
 
@@ -288,6 +381,31 @@ class _PdfLayoutEngine:
             f"BT /{font_key} {size:.2f} Tf {r:.3f} {g:.3f} {b:.3f} rg "
             f"1 0 0 1 {x:.2f} {y:.2f} Tm ({esc}) Tj ET"
         )
+
+    def _draw_styled_line(
+        self,
+        runs: list[tuple[str, str]],
+        x: float,
+        y: float,
+        size: float = 10.2,
+        color: tuple[float, float, float] = (0.11, 0.14, 0.20),
+    ) -> None:
+        # Merge adjacent runs that share the same font_key so PDF text extraction keeps exact single spacing
+        merged: list[tuple[str, str]] = []
+        for seg, fkey in runs:
+            if not seg:
+                continue
+            if merged and merged[-1][1] == fkey:
+                merged[-1] = (merged[-1][0] + seg, fkey)
+            else:
+                merged.append((seg, fkey))
+
+        cur_x = x
+        for seg, fkey in merged:
+            seg_size = size - 0.8 if fkey == "F3" and size >= 9.0 else size
+            seg_color = (0.26, 0.22, 0.72) if fkey == "F3" else color
+            self._draw_text(seg, cur_x, y, font_key=fkey, size=seg_size, color=seg_color)
+            cur_x += _estimate_width(seg, seg_size, fkey)
 
     def _draw_rect(
         self,
@@ -357,17 +475,18 @@ class _PdfLayoutEngine:
             self.y -= 16.0
             return
 
-        if block.kind in ("h1", "h2", "h3"):
+        if block.kind in ("h1", "h2", "h3", "h4"):
             cfg = {
                 "h1": (16.0, 22.0, 14.0, 6.0, True),
                 "h2": (13.0, 18.0, 12.0, 4.0, True),
                 "h3": (11.2, 15.5, 9.0, 3.0, False),
+                "h4": (10.3, 14.2, 7.0, 2.0, False),
             }[block.kind]
             size, lead, space_before, space_after, rule = cfg
             lines = _wrap_text(block.text, CONTENT_WIDTH, size, "F2")
             self._ensure_space(space_before + len(lines) * lead + 18.0)
             self.y -= space_before
-            color = (0.12, 0.17, 0.38) if block.kind != "h3" else (0.18, 0.24, 0.38)
+            color = (0.12, 0.17, 0.38) if block.kind in ("h1", "h2") else (0.22, 0.28, 0.42)
             for line in lines:
                 self._draw_text(line, MARGIN_LEFT, self.y - size, font_key="F2", size=size, color=color)
                 self.y -= lead
@@ -385,33 +504,36 @@ class _PdfLayoutEngine:
 
         if block.kind == "p":
             size, lead = 10.2, 14.8
-            lines = _wrap_text(block.text, CONTENT_WIDTH, size, "F1")
-            for line in lines:
+            styled_lines = _wrap_styled_runs(block.text, CONTENT_WIDTH, size, base_font="F1")
+            for runs in styled_lines:
                 self._ensure_space(lead)
-                self._draw_text(line, MARGIN_LEFT, self.y - size, font_key="F1", size=size)
+                self._draw_styled_line(runs, MARGIN_LEFT, self.y - size, size=size)
                 self.y -= lead
             self.y -= 6.0
             return
 
         if block.kind in ("bullet", "number"):
             size, lead = 10.0, 14.4
+            nested_offset = float(block.level) * 14.0
             marker = "-" if block.kind == "bullet" else f"{block.index}."
-            indent = 16.0
-            lines = _wrap_text(block.text, CONTENT_WIDTH - indent, size, "F1")
+            if block.kind == "bullet" and block.level > 0:
+                marker = "o" if block.level == 1 else "-"
+            indent = 16.0 + nested_offset
+            styled_lines = _wrap_styled_runs(block.text, CONTENT_WIDTH - indent, size, base_font="F1")
             self._ensure_space(lead)
-            for idx, line in enumerate(lines):
+            for idx, runs in enumerate(styled_lines):
                 if idx > 0:
                     self._ensure_space(lead)
                 if idx == 0:
                     self._draw_text(
                         marker,
-                        MARGIN_LEFT + 3.0,
+                        MARGIN_LEFT + 3.0 + nested_offset,
                         self.y - size,
                         font_key="F2",
                         size=size,
                         color=(0.24, 0.38, 0.85),
                     )
-                self._draw_text(line, MARGIN_LEFT + indent, self.y - size, font_key="F1", size=size)
+                self._draw_styled_line(runs, MARGIN_LEFT + indent, self.y - size, size=size)
                 self.y -= lead
             self.y -= 2.5
             return
@@ -582,11 +704,12 @@ def _assemble_pdf(page_streams: list[bytes], title: str) -> bytes:
     catalog_id = add_obj(b"")
     # 2: Pages (placeholder)
     pages_id = add_obj(b"")
-    # 3-5: Standard Type1 fonts
+    # 3-6: Standard Type1 fonts (Regular, Bold, Monospace, Italic)
     f1_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
     f2_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
     f3_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
-    # 6: Info metadata
+    f4_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>")
+    # 7: Info metadata
     info_id = add_obj(
         f"<< /Title ({_pdf_escape(title or 'Document')}) /Producer (ASCEN Engine PDF Generator) >>".encode("ascii")
     )
@@ -603,7 +726,7 @@ def _assemble_pdf(page_streams: list[bytes], title: str) -> bytes:
         page_body = (
             f"<< /Type /Page /Parent {pages_id} 0 R "
             f"/MediaBox [0 0 {PAGE_WIDTH:.0f} {PAGE_HEIGHT:.0f}] "
-            f"/Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R /F3 {f3_id} 0 R >> >> "
+            f"/Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R /F3 {f3_id} 0 R /F4 {f4_id} 0 R >> >> "
             f"/Contents {content_id} 0 R >>"
         ).encode("ascii")
         page_ids.append(add_obj(page_body))

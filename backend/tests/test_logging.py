@@ -171,3 +171,80 @@ def test_filter_redacts_prepopulated_exc_text():
     assert r"C:\Users\Charlie" not in record.exc_text
     assert "[REDACTED_KEY]" in record.exc_text
     assert "<USER_HOME>" in record.exc_text
+
+
+def test_http_request_logging_and_correlation_headers(client, caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="ascen_engine"):
+        resp = client.get(
+            "/api/v1/health?token=secret_query_token_123",
+            headers={"X-Request-ID": "reqtest1"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.headers.get("x-request-id") == "reqtest1"
+    assert resp.headers.get("x-response-time-ms") is not None
+
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert "[API ->] req=reqtest1 GET /api/v1/health?token=[REDACTED]" in joined
+    assert "[API <-] req=reqtest1 GET /api/v1/health?token=[REDACTED] status=200" in joined
+    assert "secret_query_token_123" not in joined
+
+
+def test_http_validation_error_logged_without_secret_values(client, caplog):
+    import logging
+
+    leaked_pw = "SuperSecretPassword!999"
+    with caplog.at_level(logging.INFO, logger="ascen_engine"):
+        resp = client.post(
+            "/api/v1/auth/register",
+            json={"email": "bad-email", "password": leaked_pw},
+        )
+
+    assert resp.status_code == 422
+    assert resp.headers.get("x-request-id")
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert "[VALIDATION]" in joined
+    assert "status=422" in joined
+    assert leaked_pw not in joined
+
+
+def test_task_lifecycle_events_are_logged(client, caplog):
+    import logging
+    from tests.conftest import register_and_login
+
+    headers, _ = register_and_login(client, "log_task_user@example.com", "Log Tester")
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger="ascen_engine"):
+        created = client.post(
+            "/api/v1/tasks",
+            headers=headers,
+            json={"title": "Verify logging", "description": "Check task events", "priority": 2},
+        )
+        assert created.status_code == 201
+        task_id = created.json()["id"]
+
+        cancelled = client.post(f"/api/v1/tasks/{task_id}/cancel", headers=headers)
+        assert cancelled.status_code == 200
+
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"[TASK] created id={task_id}" in joined
+    assert f"[TASK_EVENT] task={task_id} event=created" in joined
+    assert f"[TASK] cancel_requested id={task_id}" in joined
+    assert f"[TASK_STATUS] task={task_id} status=cancelled" in joined
+
+
+def test_setup_logging_enables_httpx_info_and_redactor(monkeypatch):
+    def _emit(_log: logging.Logger) -> None:
+        httpx_log = logging.getLogger("httpx")
+        assert httpx_log.level == logging.INFO
+        httpx_log.info(
+            'HTTP Request: POST https://generativelanguage.googleapis.com/v1beta/models/g:generate?key=AIzaSyTestSecretKey1234567890 "HTTP/1.1 200 OK"'
+        )
+
+    output = _capture_setup_logging_output(monkeypatch, _emit)
+    assert "HTTP Request: POST" in output
+    assert "AIzaSyTestSecretKey1234567890" not in output
+    assert "key=[REDACTED]" in output

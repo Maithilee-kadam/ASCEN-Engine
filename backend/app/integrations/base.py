@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 import httpx
 from app.core.exceptions import (
     ConfigurationError,
@@ -100,6 +100,9 @@ class BaseAIProvider(ABC):
 
     name: str = "base"
     supports_tools: bool = False
+    supports_streaming: bool = False
+    supports_image_edit: bool = False
+    requires_community_consent: bool = False
 
     @abstractmethod
     def is_configured(self) -> bool:
@@ -265,6 +268,8 @@ class BaseAIProvider(ABC):
             "per day",
             "daily quota",
             "daily limit",
+            "daily free allocation",
+            "10,000 neurons",
             "generate_content_free_tier_requests",
             "free_tier_requests",
         )
@@ -331,6 +336,33 @@ class BaseAIProvider(ABC):
             retryable=False,
         )
 
+    async def stream_chat(
+        self,
+        messages: list[ChatMessage],
+        model_id: str,
+        timeout_seconds: float = 45.0,
+        temperature: float = 0.7,
+        max_tokens: int = 1500,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Optional progressive streaming interface.
+
+        Default implementation wraps `generate_chat()` so providers without native
+        streaming fall back seamlessly without duplicating router logic.
+        Yields:
+          - `{"type": "chunk", "text": "<delta>"}`
+          - `{"type": "done", "response": ProviderChatResponse}`
+        """
+        response = await self.generate_chat(
+            messages=messages,
+            model_id=model_id,
+            timeout_seconds=timeout_seconds,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if response.content:
+            yield {"type": "chunk", "text": response.content}
+        yield {"type": "done", "response": response}
+
     async def generate_image(
         self,
         prompt: str,
@@ -340,6 +372,19 @@ class BaseAIProvider(ABC):
         timeout_seconds: float = 60.0,
     ) -> ProviderImageResponse:
         raise NotImplementedError(f"{self.name} does not support image generation.")
+
+    async def edit_image(
+        self,
+        prompt: str,
+        reference_image_bytes: bytes,
+        reference_mime_type: str,
+        model_id: str,
+        width: int = 768,
+        height: int = 768,
+        strength: float = 0.55,
+        timeout_seconds: float = 90.0,
+    ) -> ProviderImageResponse:
+        raise NotImplementedError(f"{self.name} does not support reference-image transformation.")
 
     async def transcribe_audio(
         self,

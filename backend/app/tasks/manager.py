@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from sqlalchemy.orm import Session
 from app.core.exceptions import NotFoundError
+from app.core.logging import logger
 from app.database.models import Task, TaskExecutionHistory
 from app.tasks.events import task_event_bus
 
@@ -117,7 +118,6 @@ def serialize_task(task: Task) -> dict[str, Any]:
     """Serializes task safely without internal provider/model identifiers."""
     return {
         "id": task.id,
-        "project_id": task.project_id,
         "conversation_id": task.conversation_id,
         "parent_task_id": task.parent_task_id,
         "title": task.title,
@@ -149,7 +149,6 @@ class TaskManager:
         description: str = "",
         task_type: str = "general",
         priority: int = 2,
-        project_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         parent_task_id: Optional[str] = None,
         dependencies: Optional[list[str]] = None,
@@ -162,7 +161,6 @@ class TaskManager:
             description=description,
             task_type=task_type,
             priority=priority,
-            project_id=project_id,
             conversation_id=conversation_id,
             parent_task_id=parent_task_id,
             dependencies=list(dependencies or []),
@@ -175,6 +173,15 @@ class TaskManager:
         db.add(task)
         db.commit()
         db.refresh(task)
+        logger.info(
+            "[TASK] created id=%s type=%s priority=%s parent=%s requires_approval=%s title=%r",
+            task.id,
+            task.task_type,
+            task.priority,
+            task.parent_task_id or "-",
+            task.requires_approval,
+            task.title,
+        )
         self.add_history(
             db,
             task_id=task.id,
@@ -217,6 +224,17 @@ class TaskManager:
         )
         db.add(entry)
         db.commit()
+        logger.info(
+            "[TASK_EVENT] task=%s event=%s status=%s attempt=%s latency_ms=%s provider=%s model=%s msg=%r",
+            task_id,
+            event_type,
+            status,
+            attempt,
+            latency_ms if latency_ms is not None else "-",
+            provider_internal or "-",
+            model_internal or "-",
+            (message or "")[:240],
+        )
         return entry
 
     async def update_status(
@@ -237,9 +255,9 @@ class TaskManager:
             task.progress = max(0, min(100, int(progress)))
         if status == "running" and task.started_at is None:
             task.started_at = _utcnow()
-        if status in ("completed", "failed", "cancelled"):
+        if status in ("completed", "completed_unverified", "needs_review", "failed", "cancelled"):
             task.completed_at = _utcnow()
-            if status == "completed" and progress is None:
+            if status in ("completed", "completed_unverified") and progress is None:
                 task.progress = 100
         if result_text is not None:
             task.result_text = result_text
@@ -252,6 +270,13 @@ class TaskManager:
 
         db.commit()
         db.refresh(task)
+        logger.info(
+            "[TASK_STATUS] task=%s status=%s progress=%s msg=%r",
+            task.id,
+            task.status,
+            task.progress,
+            (event_message or error_message or "")[:240],
+        )
 
         if event_message:
             self.add_history(
@@ -275,6 +300,7 @@ class TaskManager:
         if task.status in ("completed", "failed", "cancelled"):
             return task
 
+        logger.info("[TASK] cancel_requested id=%s", task.id)
         cancellation_registry.cancel(task.id, user_id=user_id)
         subtasks = (
             db.query(Task)
@@ -305,6 +331,7 @@ class TaskManager:
         task.approved = True
         db.commit()
         db.refresh(task)
+        logger.info("[TASK] approved id=%s status=%s", task.id, task.status)
         self.add_history(
             db,
             task_id=task.id,

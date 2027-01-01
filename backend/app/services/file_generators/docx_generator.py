@@ -12,7 +12,12 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
 
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _INLINE_TOKEN_RE = re.compile(r"(\*\*(.+?)\*\*|__(.+?)__|\*(?!\s)(.+?)(?<!\s)\*|`([^`]+)`)")
+
+
+def _clean_xml(text: Any) -> str:
+    return _ILLEGAL_XML_RE.sub("", str(text if text is not None else ""))
 
 
 def _set_cell_shading(cell: Any, fill_hex: str) -> None:
@@ -45,10 +50,11 @@ def _add_bottom_border(paragraph: Any, color_hex: str = "CBD5E1") -> None:
 
 
 def _append_inline_runs(paragraph: Any, text: str, base_size: float = 10.5) -> None:
+    safe_text = _clean_xml(text)
     pos = 0
-    for m in _INLINE_TOKEN_RE.finditer(text or ""):
+    for m in _INLINE_TOKEN_RE.finditer(safe_text):
         if m.start() > pos:
-            r = paragraph.add_run(text[pos : m.start()])
+            r = paragraph.add_run(safe_text[pos : m.start()])
             r.font.size = Pt(base_size)
         bold_txt = m.group(2) or m.group(3)
         italic_txt = m.group(4)
@@ -67,8 +73,8 @@ def _append_inline_runs(paragraph: Any, text: str, base_size: float = 10.5) -> N
             r.font.size = Pt(max(base_size - 1.0, 8.5))
             r.font.color.rgb = RGBColor(0x43, 0x38, 0xCA)
         pos = m.end()
-    if pos < len(text or ""):
-        r = paragraph.add_run(text[pos:])
+    if pos < len(safe_text):
+        r = paragraph.add_run(safe_text[pos:])
         r.font.size = Pt(base_size)
 
 
@@ -134,6 +140,7 @@ def build_docx_bytes(content: str, *, title: str = "", subtitle: str = "") -> tu
             break
 
     if inferred_title:
+        inferred_title = _clean_xml(inferred_title)
         title_p = doc.add_paragraph()
         title_p.paragraph_format.space_after = Pt(4 if subtitle else 10)
         run = title_p.add_run(inferred_title)
@@ -171,7 +178,7 @@ def build_docx_bytes(content: str, *, title: str = "", subtitle: str = "") -> tu
             cp.paragraph_format.space_after = Pt(6)
             cp.paragraph_format.left_indent = Inches(0.15)
             _set_paragraph_shading(cp, "F1F5F9", border_left_hex="6366F1")
-            crun = cp.add_run("\n".join(code_lines))
+            crun = cp.add_run(_clean_xml("\n".join(code_lines)))
             crun.font.name = "Consolas"
             crun.font.size = Pt(9.0)
             crun.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
@@ -194,7 +201,7 @@ def build_docx_bytes(content: str, *, title: str = "", subtitle: str = "") -> tu
             h = doc.add_heading(level=lvl)
             h.paragraph_format.space_before = Pt(10 if lvl <= 2 else 7)
             h.paragraph_format.space_after = Pt(4)
-            hrun = h.add_run(re.sub(r"\*\*|__|`|\\*", "", hm.group(2).strip()))
+            hrun = h.add_run(_clean_xml(re.sub(r"\*\*|__|`|\*", "", hm.group(2).strip())))
             hrun.font.color.rgb = RGBColor(0x1E, 0x2A, 0x68) if lvl <= 2 else RGBColor(0x33, 0x41, 0x55)
             paragraph_count += 1
             i += 1

@@ -476,7 +476,8 @@ def build_attachment_artifact(record: FileRecord) -> dict[str, Any]:
     ext = Path(record.original_name).suffix.lower()
     meta = dict(record.metadata_json or {})
     download_url = f"/api/v1/files/{record.id}/download"
-    return {
+    ws_id = record.workspace_id or meta.get("workspace_id")
+    artifact = {
         "type": "generated_file",
         "status": record.status or "ready",
         "file_id": record.id,
@@ -489,9 +490,13 @@ def build_attachment_artifact(record: FileRecord) -> dict[str, Any]:
         "size_bytes": record.size_bytes,
         "url": download_url,
         "download_url": download_url,
+        "preview_url": f"/api/v1/files/{record.id}/preview",
         "metadata": meta,
         "created_at": record.created_at.isoformat() if record.created_at else None,
     }
+    if ws_id:
+        artifact["workspace_id"] = str(ws_id)
+    return artifact
 
 
 class FileGenerationService:
@@ -589,13 +594,15 @@ class FileGenerationService:
         spec: GeneratedFileSpec,
         conversation_id: Optional[str] = None,
         message_id: Optional[str] = None,
-        project_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> tuple[FileRecord, dict[str, Any]]:
         """Generates, validates, saves to isolated user storage, and persists metadata.
 
         Cleans up partial disk files automatically if persistence fails.
         """
         safe_name, ext, mime_type, raw, meta, preview = self.render_bytes(spec)
+        if workspace_id:
+            meta["workspace_id"] = str(workspace_id)
 
         stored_name = f"{uuid.uuid4().hex}{ext}"
         target = resolve_user_storage_path(user_id, stored_name)
@@ -608,9 +615,9 @@ class FileGenerationService:
 
             record = FileRecord(
                 user_id=user_id,
-                project_id=project_id,
                 conversation_id=conversation_id,
                 message_id=message_id,
+                workspace_id=str(workspace_id) if workspace_id else None,
                 original_name=safe_name,
                 stored_name=stored_name,
                 mime_type=mime_type,
@@ -642,7 +649,7 @@ class FileGenerationService:
         specs: list[GeneratedFileSpec],
         conversation_id: Optional[str] = None,
         message_id: Optional[str] = None,
-        project_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> tuple[list[FileRecord], list[dict[str, Any]]]:
         """Generates multiple files in one request, cleaning up on failure."""
         if not specs:
@@ -662,7 +669,7 @@ class FileGenerationService:
                     spec=spec,
                     conversation_id=conversation_id,
                     message_id=message_id,
-                    project_id=project_id,
+                    workspace_id=workspace_id,
                 )
                 records.append(rec)
                 artifacts.append(art)
@@ -710,7 +717,10 @@ class FileGenerationService:
         # Also inspect historical message artifacts for records created before conversation_id tracking
         msgs = (
             db.query(Message)
-            .filter(Message.conversation_id == conversation_id)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.is_active.is_(True),
+            )
             .order_by(Message.created_at.asc())
             .all()
         )
@@ -757,7 +767,6 @@ class FileGenerationService:
         user_id: str,
         conversation_id: str,
         filename: str = "conversation_files.zip",
-        project_id: Optional[str] = None,
     ) -> tuple[FileRecord, dict[str, Any]]:
         """Packages all generated files from a conversation into a safe downloadable ZIP."""
         files = self.list_conversation_generated_files(
@@ -821,7 +830,6 @@ class FileGenerationService:
             target.write_bytes(zip_bytes)
             record = FileRecord(
                 user_id=user_id,
-                project_id=project_id,
                 conversation_id=conversation_id,
                 original_name=safe_zip_name,
                 stored_name=stored_name,

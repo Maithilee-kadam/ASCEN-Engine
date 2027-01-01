@@ -463,3 +463,140 @@ def test_repeated_resume_and_invalid_status_guards(client, db_session, monkeypat
         assert r_other.status_code == 400
     finally:
         ws_api._ACTIVE_WORKSPACE_RUNS.clear()
+
+
+def test_gemini_converts_unsigned_foreign_tool_history_to_text():
+    from app.integrations.gemini import GeminiProvider
+
+    msgs = [
+        ChatMessage(role="system", content="sys"),
+        ChatMessage(role="user", content="Analyze project"),
+        ChatMessage(
+            role="assistant",
+            content="Checking files.",
+            tool_calls=[
+                ToolCall(
+                    id="or_1",
+                    name="read_file",
+                    arguments={"path": "app.py"},
+                    thought_signature=None,
+                    raw_provider="openrouter",
+                    raw_model_id="openrouter/free",
+                )
+            ],
+            provider_metadata={"provider": "openrouter", "model_id": "openrouter/free"},
+        ),
+        ChatMessage(
+            role="tool",
+            content="",
+            tool_results=[ToolResult(call_id="or_1", name="read_file", content={"ok": True, "content": "print(1)"})],
+        ),
+    ]
+    _, contents = GeminiProvider()._build_tool_contents(msgs, model_id="gemini-3.1-flash-lite")
+    assert all("functionCall" not in p and "functionResponse" not in p for c in contents for p in c["parts"])
+    assert [c["role"] for c in contents] == ["user", "model", "user"]
+    assert "Prior tool call: read_file" in contents[1]["parts"][0]["text"]
+    assert "Prior tool result read_file" in contents[2]["parts"][0]["text"]
+
+
+def test_workspace_tool_schemas_have_items_on_all_arrays():
+    from app.agent.workspace_tools import WORKSPACE_TOOL_DEFINITIONS
+
+    def _check(schema: dict, path: str) -> None:
+        if schema.get("type") == "array":
+            assert isinstance(schema.get("items"), dict), f"Missing 'items' at {path}"
+            _check(schema["items"], f"{path}.items")
+        for prop_name, prop_schema in (schema.get("properties") or {}).items():
+            if isinstance(prop_schema, dict):
+                _check(prop_schema, f"{path}.{prop_name}")
+
+    for td in WORKSPACE_TOOL_DEFINITIONS:
+        _check(td.parameters, td.name)
+
+
+def test_failed_provider_attempts_do_not_burn_turns_and_max_turns_fails_honestly(client, db_session):
+    from app.core.exceptions import AllProvidersFailedError, AscenException
+
+    headers, _ = register_and_login(client, "turns@example.com", "Turns User")
+    ws_data = _upload_demo_ws(client, headers, name="TurnsWS")
+    user = db_session.query(User).filter(User.email == "turns@example.com").first()
+    ws = workspace_service.get_user_workspace(db_session, user.id, ws_data["id"])
+
+    class AlwaysFailRouter:
+        async def route_with_tools(self, *args, **kwargs):
+            raise AllProvidersFailedError(internal_detail="boom")
+
+    loop = CodingAgentLoop(router=AlwaysFailRouter())
+    with patch("app.agent.coding_loop.task_event_bus.broadcast", new=AsyncMock()):
+        with pytest.raises(AllProvidersFailedError):
+            asyncio.run(
+                loop.run(
+                    db_session,
+                    ws=ws,
+                    user_id=user.id,
+                    instruction="Analyze project",
+                    chat_id=ws.active_chat_id,
+                    max_turns_override=2,
+                )
+            )
+    task = db_session.query(Task).filter(Task.user_id == user.id).first()
+    assert task.status == "failed"
+    assert (task.checkpoint_json or {}).get("turns_used") == 0
+
+    # If a task is already at max_turns with no summary/edits, resuming fails honestly instead of completing
+    cp = dict(task.checkpoint_json or {})
+    cp["turns_used"] = 2
+    task.checkpoint_json = cp
+    db_session.commit()
+
+    with patch("app.agent.coding_loop.task_event_bus.broadcast", new=AsyncMock()):
+        with pytest.raises(AscenException) as exc_info:
+            asyncio.run(
+                loop.run(
+                    db_session,
+                    ws=ws,
+                    user_id=user.id,
+                    instruction="Analyze project",
+                    existing_task=task,
+                    chat_id=ws.active_chat_id,
+                    max_turns_override=2,
+                )
+            )
+    assert exc_info.value.error_code == "max_turns_exceeded"
+    db_session.refresh(task)
+    assert task.status == "failed"
+
+
+def test_last_resumable_task_id_clears_after_newer_completed_task(client, db_session):
+    from datetime import datetime, timedelta, timezone
+
+    headers, _ = register_and_login(client, "resumable_clear@example.com", "Resumable User")
+    ws_data = _upload_demo_ws(client, headers, name="ResumableClearWS")
+    user = db_session.query(User).filter(User.email == "resumable_clear@example.com").first()
+    ws = workspace_service.get_user_workspace(db_session, user.id, ws_data["id"])
+    now = datetime.now(timezone.utc)
+    older_failed = Task(
+        user_id=user.id,
+        title="Older failed",
+        description="old",
+        task_type="code",
+        status="failed",
+        context_json={"workspace_id": ws.id, "mode": "iterative_coding_loop"},
+        checkpoint_json={"turns_used": 1},
+        updated_at=now - timedelta(minutes=10),
+    )
+    newer_completed = Task(
+        user_id=user.id,
+        title="Newer completed",
+        description="new",
+        task_type="code",
+        status="completed",
+        context_json={"workspace_id": ws.id, "mode": "iterative_coding_loop"},
+        updated_at=now,
+    )
+    db_session.add_all([older_failed, newer_completed])
+    db_session.commit()
+
+    usage = client.get(f"/api/v1/workspaces/{ws.id}/agent/usage", headers=headers)
+    assert usage.status_code == 200, usage.text
+    assert usage.json()["last_resumable_task_id"] is None

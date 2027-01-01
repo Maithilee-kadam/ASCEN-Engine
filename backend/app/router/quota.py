@@ -25,8 +25,9 @@ class QuotaTracker:
             UsageRecord.usage_date == day,
             UsageRecord.success.is_(True),
         )
-        if model_id:
-            query = query.filter(UsageRecord.model_id == model_id)
+        normalized_model_id = model_id.strip() if isinstance(model_id, str) else ""
+        if normalized_model_id:
+            query = query.filter(UsageRecord.model_id == normalized_model_id)
         return int(query.scalar() or 0)
 
     def has_quota(

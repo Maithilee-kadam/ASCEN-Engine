@@ -64,6 +64,7 @@ class HuggingFaceProvider(BaseAIProvider):
                 internal_detail=f"Hugging Face returned empty choices for {model_id}."
             )
         content = (choices[0].get("message", {}).get("content") or "").strip()
+        finish_reason = choices[0].get("finish_reason")
         usage = data.get("usage") or {}
         p_tok = usage.get("prompt_tokens")
         c_tok = usage.get("completion_tokens")
@@ -76,6 +77,10 @@ class HuggingFaceProvider(BaseAIProvider):
             tokens_out=int(c_tok) if isinstance(c_tok, (int, float)) else None,
             total_tokens=int(t_tok) if isinstance(t_tok, (int, float)) else None,
             latency_ms=latency_ms,
+            raw_metadata={
+                "finish_reason": finish_reason,
+                "truncated": str(finish_reason or "").lower() in ("length", "max_tokens"),
+            },
         )
 
     async def generate_image(

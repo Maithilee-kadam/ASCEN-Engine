@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -13,7 +13,10 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { AgentActivityTimeline } from '../components/AgentActivityTimeline';
 import AIStatusPanel, { EMPTY_MODEL_STATUS } from '../components/AIStatusPanel';
+import BlueprintPreviewModal from '../components/BlueprintPreviewModal';
+import GenerationProgress from '../components/GenerationProgress';
 import MessageBubble from '../components/MessageBubble';
 import PromptComposer from '../components/PromptComposer';
 import { api } from '../services/api';
@@ -75,13 +78,106 @@ function editBadge(action) {
   };
 }
 
+const CONTEXT_REF_RE = /\b(this|that|it|above|previous|last|same|explanation|answer|topic|difference|summary|content)\b/i;
+
+function stripMarkdownForVisualPrompt(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ') // drop code & mermaid blocks
+    .replace(/^\s*\|.*\|\s*$/gm, ' ') // drop markdown table separator/rows noise
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/[#*_`>~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildContextualImagePrompt(rawPrompt, messages) {
+  const trimmed = String(rawPrompt || '').trim();
+  const isVagueRef =
+    CONTEXT_REF_RE.test(trimmed) &&
+    trimmed.split(/\s+/).length <= 12;
+  if (!isVagueRef || !Array.isArray(messages) || messages.length === 0) {
+    return trimmed;
+  }
+
+  let lastUser = null;
+  let lastAssistant = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.status === 'failed' || m.status === 'cancelled') continue;
+    const text = (m.content || '').trim();
+    if (!text) continue;
+    if (!lastAssistant && m.role === 'assistant') lastAssistant = text;
+    else if (!lastUser && m.role === 'user') lastUser = text;
+    if (lastUser && lastAssistant) break;
+  }
+
+  if (!lastUser && !lastAssistant) return trimmed;
+
+  const topic = stripMarkdownForVisualPrompt(lastUser || '')
+    .replace(/^(?:please\s+)?(?:give\s+me|tell\s+me|explain|show\s+me|what\s+is|describe)\s+(?:the\s+|a\s+)?/i, '')
+    .replace(/[?.!]+$/g, '')
+    .slice(0, 100)
+    .trim();
+
+  // Pull ONLY short, clean concept names/headings (never raw table rows or `:---:` separators)
+  const rawLines = String(lastAssistant || '')
+    .replace(/```[\s\S]*?```/g, '\n')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\|[\s:|-]+\|?$/.test(l) && !/[:|-]{3,}/.test(l));
+
+  const labels = [];
+  const seen = new Set();
+  const pushLabel = (val) => {
+    const clean = String(val || '')
+      .replace(/[#*_`>~]+/g, '')
+      .replace(/^\d+[.)]\s*/, '')
+      .replace(/\s*\((?:the\s+)?[^)]{1,24}\)\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const low = clean.toLowerCase();
+    if (!clean || clean.length < 2 || clean.length > 42) return;
+    if (/^(feature|comparison table|to understand|here is|summary|note|focus|example|key distinctions|visualization)/i.test(low)) return;
+    if (seen.has(low)) return;
+    seen.add(low);
+    labels.push(clean);
+  };
+
+  for (const line of rawLines) {
+    if (labels.length >= 4) break;
+    if (line.startsWith('|')) {
+      // Only take table header names (skip body sentences)
+      if (labels.length === 0) {
+        const cols = line.split('|').map((c) => c.trim()).filter(Boolean);
+        cols.forEach(pushLabel);
+      }
+      continue;
+    }
+    const boldMatches = line.match(/\*\*([^*]{2,36})\*\*/g);
+    if (boldMatches && boldMatches.length <= 2) {
+      boldMatches.forEach((bm) => pushLabel(bm.replace(/\*\*/g, '')));
+      continue;
+    }
+    if (line.startsWith('#')) {
+      pushLabel(line);
+    }
+  }
+
+  const labelStr = labels.length ? ` (${labels.slice(0, 4).join(', ')})` : '';
+  return (
+    `Clean, modern minimalist flat vector illustration representing ${topic || 'the topic'}${labelStr}. ` +
+    'Symbolic visual icons, clear hierarchy, layered geometric composition, vibrant balanced colors, purely visual, no text, no words, no letters, no captions, no tables.'
+  ).slice(0, 420);
+}
+
 export default function ChatPage({
   initialPayload,
   onConsumeInitialPayload,
-  activeProjectId,
   initialConversationId,
   liveTaskEvent,
   onActiveConversationChange,
+  onOpenImageStudio,
+  onOpenWorkspace,
 }) {
   const [conversations, setConversations] = useState([]);
   const [activeConvId, setActiveConvId] = useState(null);
@@ -89,6 +185,16 @@ export default function ChatPage({
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState([]);
   const [isSending, setIsSending] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [liveAgentTrace, setLiveAgentTrace] = useState(null);
+  const [streamEnabled, setStreamEnabled] = useState(() => {
+    try {
+      const raw = localStorage.getItem('ascen_chat_streaming');
+      return raw === null ? true : raw === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [statusLabel, setStatusLabel] = useState('');
   const [activeTaskId, setActiveTaskId] = useState(null);
   const [modelStatus, setModelStatus] = useState(EMPTY_MODEL_STATUS);
@@ -102,9 +208,16 @@ export default function ChatPage({
   const [undoingWs, setUndoingWs] = useState(false);
   const [wsNotice, setWsNotice] = useState('');
   const [error, setError] = useState('');
+  const [blueprintDraft, setBlueprintDraft] = useState(null);
+  const [editingMessageId, setEditingMessageId] = useState(null);
+  const [editError, setEditError] = useState('');
+  const [isEditSubmitting, setIsEditSubmitting] = useState(false);
   const [loadingConvs, setLoadingConvs] = useState(true);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const abortRef = useRef(null);
-  const messagesEndRef = useRef(null);
+  const editSubmitLockRef = useRef(false);
+  const messagesContainerRef = useRef(null);
+  const scrollModeRef = useRef('none'); // 'none' | 'instant' | 'smooth'
   const consumedPayloadRef = useRef(null);
   const activeConvIdRef = useRef(null);
   const attachedWorkspaceRef = useRef(null);
@@ -128,7 +241,7 @@ export default function ChatPage({
   const loadConversations = useCallback(async () => {
     setLoadingConvs(true);
     try {
-      const list = await api.listConversations(activeProjectId || undefined);
+      const list = await api.listConversations();
       setConversations(list);
       return list;
     } catch (err) {
@@ -137,7 +250,7 @@ export default function ChatPage({
     } finally {
       setLoadingConvs(false);
     }
-  }, [activeProjectId]);
+  }, []);
 
   const loadConversationDetail = useCallback(async (id) => {
     const reqSeq = ++loadSeqRef.current;
@@ -145,7 +258,9 @@ export default function ChatPage({
     activeConvIdRef.current = id;
     setActiveConvId(id);
     onActiveConversationChange?.(id);
+    scrollModeRef.current = 'instant';
     setMessages([]);
+    setLoadingMessages(true);
     setModelStatus(EMPTY_MODEL_STATUS);
     attachedWorkspaceRef.current = null;
     setAttachedWorkspace(null);
@@ -156,6 +271,8 @@ export default function ChatPage({
     setApprovedDeletions({});
     setWsNotice('');
     setLoadingStatus(true);
+    setEditingMessageId(null);
+    setEditError('');
     setError('');
     try {
       const [detail, st, wsList] = await Promise.all([
@@ -167,7 +284,9 @@ export default function ChatPage({
       if (loadSeqRef.current !== reqSeq || activeConvIdRef.current !== id) {
         return;
       }
+      scrollModeRef.current = 'instant';
       setMessages(detail.messages || []);
+      setLoadingMessages(false);
       setModelStatus(st || EMPTY_MODEL_STATUS);
       const alreadySentWsIds = new Set(
         (detail.messages || [])
@@ -205,6 +324,7 @@ export default function ChatPage({
       setError(err.message);
     } finally {
       if (loadSeqRef.current === reqSeq) {
+        setLoadingMessages(false);
         setLoadingStatus(false);
       }
     }
@@ -226,8 +346,16 @@ export default function ChatPage({
     });
   }, [loadConversations, initialConversationId, initialPayload, loadConversationDetail]);
 
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  useLayoutEffect(() => {
+    const container = messagesContainerRef.current;
+    const mode = scrollModeRef.current;
+    if (!container || mode === 'none') return;
+    if (mode === 'instant') {
+      container.scrollTop = container.scrollHeight;
+    } else if (mode === 'smooth') {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    }
+    scrollModeRef.current = 'none';
   }, [messages, isSending]);
 
   // Reflect real-time task progress events scoped to this active conversation
@@ -255,8 +383,12 @@ export default function ChatPage({
     activeConvIdRef.current = null;
     setActiveConvId(null);
     onActiveConversationChange?.(null);
+    setEditingMessageId(null);
+    setEditError('');
     setError('');
+    scrollModeRef.current = 'none';
     setMessages([]);
+    setLoadingMessages(false);
     setAttachments([]);
     setPrompt('');
     attachedWorkspaceRef.current = null;
@@ -282,7 +414,9 @@ export default function ChatPage({
         activeConvIdRef.current = null;
         setActiveConvId(null);
         onActiveConversationChange?.(null);
+        scrollModeRef.current = 'none';
         setMessages([]);
+        setLoadingMessages(false);
         attachedWorkspaceRef.current = null;
         setAttachedWorkspace(null);
         conversationWorkspaceRef.current = null;
@@ -291,6 +425,8 @@ export default function ChatPage({
         setShowDiffReview(false);
         setApprovedDeletions({});
         setWsNotice('');
+        setEditingMessageId(null);
+        setEditError('');
         setLoadingStatus(false);
         setModelStatus(EMPTY_MODEL_STATUS);
       }
@@ -323,7 +459,6 @@ export default function ChatPage({
           if (!convId) {
             const created = await api.createConversation({
               title: folderName,
-              project_id: activeProjectId || null,
             });
             convId = created.id;
             setConversations((prev) => [created, ...prev]);
@@ -368,7 +503,7 @@ export default function ChatPage({
       uploadPromiseRef.current = runUpload;
       await runUpload;
     },
-    [activeProjectId, onActiveConversationChange]
+    [onActiveConversationChange]
   );
 
   const handleRemoveAttachedWorkspace = useCallback(() => {
@@ -470,13 +605,25 @@ export default function ChatPage({
   };
 
   const executeSend = useCallback(
-    async (text, files = [], mode = 'auto', forceNew = false, overrideWorkspace = null) => {
+    async (text, files = [], mode = 'auto', forceNew = false, overrideWorkspace = null, options = {}) => {
       const trimmed = (text || '').trim();
       if (!trimmed || isSending) return;
-      setError('');
-      setIsSending(true);
       const isImgReq = mode === 'image' || /\b(generate|create|make|render|draw|paint|sketch|illustrate)\b.{0,45}\b(image|picture|photo|illustration|artwork|drawing|painting|logo|poster|wallpaper)\b/i.test(trimmed);
-      setStatusLabel(isImgReq ? 'Generating your image...' : 'Understanding your request...');
+      if (isImgReq && onOpenImageStudio) {
+        onOpenImageStudio(buildContextualImagePrompt(trimmed, messages));
+        return;
+      }
+      setError('');
+      scrollModeRef.current = 'smooth';
+      setIsSending(true);
+      const isDocReq = !isImgReq && /\b(generate|create|make|export|convert|save|produce|build|prepare|package|bundle)\b.{0,65}\b(pdf|docx|word\s+doc|pptx|powerpoint|presentation|slides?|xlsx|excel|spreadsheet|csv|markdown|txt|text\s+file|zip|archive)\b/i.test(trimmed);
+      setStatusLabel(
+        isImgReq
+          ? 'Generating your image...'
+          : isDocReq
+          ? 'Generating your document...'
+          : 'Understanding your request...'
+      );
 
       let convId = forceNew ? null : activeConvIdRef.current;
       const startSeq = loadSeqRef.current;
@@ -498,7 +645,6 @@ export default function ChatPage({
           setModelStatus(EMPTY_MODEL_STATUS);
           const created = await api.createConversation({
             title: contextWs?.name || 'New Conversation',
-            project_id: activeProjectId || null,
           });
           convId = created.id;
           setConversations((prev) => [created, ...prev]);
@@ -536,22 +682,170 @@ export default function ChatPage({
           ],
           status: 'completed',
         };
+        scrollModeRef.current = 'smooth';
         setMessages((prev) => [...prev, optimisticUserMsg]);
 
         const controller = new AbortController();
         abortRef.current = controller;
 
-        const resp = await api.sendMessage(
-          convId,
-          {
-            content: trimmed,
-            attachment_ids: files.map((f) => f.id),
-            workspace_id: contextWsId,
-            include_workspace_attachment: Boolean(composerWs),
-            mode,
-          },
-          controller.signal
+        const msgPayload = {
+          content: trimmed,
+          attachment_ids: files.map((f) => f.id),
+          workspace_id: contextWsId,
+          include_workspace_attachment: Boolean(composerWs),
+          mode,
+          allow_network: Boolean(options?.allowNetwork),
+        };
+        const hasMediaUpload = files.some((f) =>
+          (f.mime_type || '').startsWith('image/') ||
+          (f.mime_type || '').startsWith('audio/') ||
+          (f.mime_type || '').startsWith('video/')
         );
+        const shouldTryStream =
+          streamEnabled &&
+          !hasMediaUpload &&
+          !isImgReq &&
+          !isDocReq &&
+          mode !== 'image' &&
+          mode !== 'analyze' &&
+          typeof api.streamMessage === 'function';
+
+        let resp = null;
+        let activeStreamMsgId = null;
+        let streamFailedGracefully = false;
+
+        if (shouldTryStream) {
+          setIsStreaming(true);
+          setLiveAgentTrace(null);
+          setStatusLabel(contextWs ? 'Inspecting workspace...' : 'Streaming response...');
+          try {
+            const streamResult = await api.streamMessage(convId, msgPayload, {
+              signal: controller.signal,
+              onEvent: (eventName, data) => {
+                if (loadSeqRef.current !== startSeq || activeConvIdRef.current !== convId) return;
+                if (eventName === 'start' && data?.mode === 'stream' && data?.message_id) {
+                  activeStreamMsgId = data.message_id;
+                  scrollModeRef.current = 'smooth';
+                  setMessages((prev) => {
+                    const withoutOpt = prev.filter((m) => m.id !== optimisticUserMsg.id);
+                    const nextUser = data.user_message || optimisticUserMsg;
+                    return [
+                      ...withoutOpt,
+                      nextUser,
+                      {
+                        id: activeStreamMsgId,
+                        role: 'assistant',
+                        content: '',
+                        artifacts: [],
+                        status: 'completed',
+                      },
+                    ];
+                  });
+                } else if (eventName === 'agent_plan' && Array.isArray(data?.steps)) {
+                  setStatusLabel('Working through plan...');
+                  setLiveAgentTrace((prev) => ({
+                    steps: data.steps,
+                    tool_calls: prev?.tool_calls || [],
+                    had_errors: Boolean(prev?.had_errors),
+                  }));
+                } else if (eventName === 'agent_tool_call' && data?.tool) {
+                  setStatusLabel(`Running ${data.tool}...`);
+                  setLiveAgentTrace((prev) => {
+                    const existing = prev?.tool_calls || [];
+                    return {
+                      steps: prev?.steps || [],
+                      tool_calls: [
+                        ...existing,
+                        {
+                          call_id: data.call_id,
+                          tool: data.tool,
+                          status: 'running',
+                          parallel: Boolean(data.parallel),
+                          summary: 'Running...',
+                        },
+                      ],
+                      had_errors: Boolean(prev?.had_errors),
+                    };
+                  });
+                } else if (eventName === 'agent_tool_result' && data?.tool) {
+                  setLiveAgentTrace((prev) => {
+                    const list = Array.isArray(prev?.tool_calls) ? [...prev.tool_calls] : [];
+                    const idx = data.call_id
+                      ? list.findIndex((c) => c.call_id === data.call_id)
+                      : -1;
+                    const updated = {
+                      call_id: data.call_id,
+                      tool: data.tool,
+                      status: data.ok === false ? 'error' : 'done',
+                      ok: data.ok !== false,
+                      summary: data.summary || '',
+                      duration_ms: data.duration_ms,
+                      parallel: Boolean(data.parallel),
+                    };
+                    if (idx >= 0) list[idx] = updated;
+                    else list.push(updated);
+                    return {
+                      steps: prev?.steps || [],
+                      tool_calls: list,
+                      had_errors: list.some((c) => c.ok === false),
+                    };
+                  });
+                } else if (eventName === 'chunk' && data?.delta && data?.message_id) {
+                  scrollModeRef.current = 'smooth';
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === data.message_id
+                        ? { ...m, content: `${m.content || ''}${data.delta}` }
+                        : m
+                    )
+                  );
+                } else if (eventName === 'error') {
+                  streamFailedGracefully = true;
+                  const errText = data?.error || 'Streaming interrupted before completion.';
+                  if (data?.assistant_message) {
+                    setMessages((prev) =>
+                      prev.map((m) => (m.id === data.assistant_message.id ? data.assistant_message : m))
+                    );
+                  } else if (activeStreamMsgId) {
+                    setMessages((prev) =>
+                      prev.map((m) =>
+                        m.id === activeStreamMsgId
+                          ? { ...m, status: 'failed', error_message: errText }
+                          : m
+                      )
+                    );
+                  } else {
+                    setError(errText);
+                  }
+                }
+              },
+            });
+            if (streamResult?.done) {
+              resp = streamResult.done;
+            }
+          } catch (streamErr) {
+            if (streamErr?.name === 'AbortError') {
+              throw streamErr;
+            }
+            if (streamErr?.canFallback && !activeStreamMsgId) {
+              setIsStreaming(false);
+              resp = await api.sendMessage(convId, msgPayload, controller.signal);
+            } else {
+              throw streamErr;
+            }
+          } finally {
+            setIsStreaming(false);
+          }
+        } else {
+          resp = await api.sendMessage(convId, msgPayload, controller.signal);
+        }
+
+        if (streamFailedGracefully && !resp) {
+          return;
+        }
+        if (!resp) {
+          return;
+        }
 
         setConversations((prev) =>
           prev.map((c) => (c.id === resp.conversation.id ? resp.conversation : c))
@@ -562,11 +856,17 @@ export default function ChatPage({
           if (resp.model_status) {
             setModelStatus(resp.model_status);
           }
-          setMessages((prev) => [
-            ...prev.filter((m) => m.id !== optimisticUserMsg.id),
-            resp.user_message,
-            resp.assistant_message,
-          ]);
+          scrollModeRef.current = 'smooth';
+          setMessages((prev) => {
+            const cleaned = prev.filter(
+              (m) =>
+                m.id !== optimisticUserMsg.id &&
+                m.id !== activeStreamMsgId &&
+                m.id !== resp.user_message?.id &&
+                m.id !== resp.assistant_message?.id
+            );
+            return [...cleaned, resp.user_message, resp.assistant_message];
+          });
           // Preserve persistent conversationWorkspace for follow-up messages!
           if (contextWs) {
             setDetachedWorkspaceId(convId, null);
@@ -611,6 +911,7 @@ export default function ChatPage({
         }
         if (err.name === 'AbortError') {
           if (activeConvIdRef.current === convId) {
+            scrollModeRef.current = 'smooth';
             setMessages((prev) => [
               ...prev,
               {
@@ -622,16 +923,31 @@ export default function ChatPage({
             ]);
           }
         } else if (activeConvIdRef.current === convId || !convId) {
-          setError(err.message || 'Could not process your request.');
+          const msg = err.message || 'Could not process your request.';
+          setError(msg);
+          if (convId) {
+            scrollModeRef.current = 'smooth';
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `err-${Date.now()}`,
+                role: 'assistant',
+                status: 'failed',
+                error_message: `${msg} Please retry if this request was interrupted.`,
+              },
+            ]);
+          }
         }
       } finally {
         setIsSending(false);
+        setIsStreaming(false);
+        setLiveAgentTrace(null);
         setStatusLabel('');
         setActiveTaskId(null);
         abortRef.current = null;
       }
     },
-    [activeConvId, activeProjectId, isSending]
+    [activeConvId, isSending, streamEnabled, onOpenImageStudio, messages]
   );
 
   // Handle prompt submitted directly from Home Dashboard (StrictMode-safe)
@@ -658,12 +974,558 @@ export default function ChatPage({
     }
   };
 
-  const handleSendClick = () => {
+  const handleStartEdit = useCallback(
+    (msg) => {
+      if (isSending || editSubmitLockRef.current || !msg || msg.role !== 'user') return;
+      setEditError('');
+      setEditingMessageId(msg.id);
+    },
+    [isSending]
+  );
+
+  const handleCancelEdit = useCallback(() => {
+    if (editSubmitLockRef.current) return;
+    setEditingMessageId(null);
+    setEditError('');
+  }, []);
+
+  const handleSaveEdit = useCallback(
+    async (messageId, newContent) => {
+      const convId = activeConvIdRef.current;
+      const trimmed = (newContent || '').trim();
+      if (!convId || !messageId) return;
+      if (!trimmed) {
+        setEditError('Message cannot be empty.');
+        return;
+      }
+      if (isSending || editSubmitLockRef.current) return;
+
+      const startSeq = loadSeqRef.current;
+      editSubmitLockRef.current = true;
+      setIsEditSubmitting(true);
+      setIsSending(true);
+      setEditError('');
+      setError('');
+      setStatusLabel('Generating updated response...');
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const originalMsg = messages.find((m) => m.id === messageId);
+      const hasMediaUpload = (originalMsg?.attachments || []).some(
+        (a) =>
+          (a?.mime_type || '').startsWith('image/') ||
+          (a?.mime_type || '').startsWith('audio/') ||
+          (a?.mime_type || '').startsWith('video/')
+      );
+      const hasWorkspaceAtt = Boolean(conversationWorkspaceRef.current);
+      const shouldTryStream =
+        streamEnabled &&
+        !hasWorkspaceAtt &&
+        !hasMediaUpload &&
+        typeof api.streamEditMessage === 'function';
+
+      let resp = null;
+      let activeStreamMsgId = null;
+      let streamStarted = false;
+      let streamFailedGracefully = false;
+
+      try {
+        if (shouldTryStream) {
+          setIsStreaming(true);
+          try {
+            const streamResult = await api.streamEditMessage(
+              convId,
+              messageId,
+              { content: trimmed, mode: 'auto' },
+              {
+                signal: controller.signal,
+                onEvent: (eventName, data) => {
+                  if (loadSeqRef.current !== startSeq || activeConvIdRef.current !== convId) {
+                    return;
+                  }
+                  if (eventName === 'start' && data?.mode === 'stream' && data?.message_id) {
+                    streamStarted = true;
+                    activeStreamMsgId = data.message_id;
+                    setEditingMessageId(null);
+                    setEditError('');
+                    scrollModeRef.current = 'smooth';
+                    const baseMsgs = Array.isArray(data.messages) ? data.messages : [];
+                    setMessages([
+                      ...baseMsgs.filter((m) => m.id !== activeStreamMsgId),
+                      {
+                        id: activeStreamMsgId,
+                        role: 'assistant',
+                        content: '',
+                        artifacts: [],
+                        status: 'streaming',
+                      },
+                    ]);
+                  } else if (eventName === 'chunk' && data?.delta && data?.message_id) {
+                    setStatusLabel('Streaming updated response...');
+                    scrollModeRef.current = 'smooth';
+                    setMessages((prev) =>
+                      prev.map((m) =>
+                        m.id === data.message_id
+                          ? { ...m, content: `${m.content || ''}${data.delta}` }
+                          : m
+                      )
+                    );
+                  } else if (eventName === 'error') {
+                    streamFailedGracefully = true;
+                    const errText =
+                      data?.error || 'Unable to regenerate response. Please try again.';
+                    if (data?.rolled_back) {
+                      if (Array.isArray(data.messages)) {
+                        setMessages(data.messages);
+                      }
+                      setEditingMessageId(messageId);
+                      setEditError(errText);
+                    } else if (data?.assistant_message) {
+                      setMessages((prev) =>
+                        prev.map((m) =>
+                          m.id === data.assistant_message.id ? data.assistant_message : m
+                        )
+                      );
+                    } else if (activeStreamMsgId) {
+                      setMessages((prev) =>
+                        prev.map((m) =>
+                          m.id === activeStreamMsgId
+                            ? { ...m, status: 'failed', error_message: errText }
+                            : m
+                        )
+                      );
+                    } else {
+                      setEditError(errText);
+                    }
+                  }
+                },
+              }
+            );
+            if (streamResult?.done) {
+              resp = streamResult.done;
+            }
+          } catch (streamErr) {
+            if (streamErr?.name === 'AbortError') throw streamErr;
+            if (streamErr?.canFallback && !streamStarted) {
+              setIsStreaming(false);
+              resp = await api.editMessage(
+                convId,
+                messageId,
+                { content: trimmed, mode: 'auto' },
+                controller.signal
+              );
+            } else {
+              throw streamErr;
+            }
+          } finally {
+            setIsStreaming(false);
+          }
+        } else {
+          resp = await api.editMessage(
+            convId,
+            messageId,
+            { content: trimmed, mode: 'auto' },
+            controller.signal
+          );
+        }
+
+        if (streamFailedGracefully && !resp) {
+          return;
+        }
+        if (!resp) {
+          return;
+        }
+
+        if (resp.conversation) {
+          setConversations((prev) =>
+            prev.map((c) => (c.id === resp.conversation.id ? resp.conversation : c))
+          );
+        }
+        if (loadSeqRef.current === startSeq && activeConvIdRef.current === convId) {
+          setEditingMessageId(null);
+          setEditError('');
+          setActiveTaskId(resp.task_id || null);
+          if (resp.model_status) {
+            setModelStatus(resp.model_status);
+          }
+          scrollModeRef.current = 'smooth';
+          if (Array.isArray(resp.messages)) {
+            setMessages(resp.messages);
+          }
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          if (streamStarted && activeConvIdRef.current === convId) {
+            api
+              .getConversation(convId)
+              .then((detail) => {
+                if (loadSeqRef.current === startSeq && activeConvIdRef.current === convId) {
+                  setMessages(detail.messages || []);
+                }
+              })
+              .catch(() => {});
+          }
+        } else if (loadSeqRef.current === startSeq && activeConvIdRef.current === convId) {
+          const msg =
+            err?.message || 'Could not regenerate response. Your original message was preserved.';
+          if (!streamStarted) {
+            setEditError(msg);
+          } else {
+            setError(msg);
+          }
+        }
+      } finally {
+        editSubmitLockRef.current = false;
+        setIsEditSubmitting(false);
+        setIsSending(false);
+        setIsStreaming(false);
+        setStatusLabel('');
+        setActiveTaskId(null);
+        abortRef.current = null;
+      }
+    },
+    [isSending, streamEnabled, messages]
+  );
+
+  const handleSwitchMessageVersion = useCallback(
+    async (targetVersionId) => {
+      const convId = activeConvIdRef.current;
+      if (!convId || !targetVersionId || isSending || editSubmitLockRef.current) return;
+      const startSeq = loadSeqRef.current;
+      setError('');
+      setEditingMessageId(null);
+      setEditError('');
+      try {
+        const detail = await api.activateMessageVersion(convId, targetVersionId);
+        if (loadSeqRef.current === startSeq && activeConvIdRef.current === convId) {
+          scrollModeRef.current = 'none';
+          setMessages(detail.messages || []);
+          api
+            .conversationStatus(convId)
+            .then((st) => {
+              if (loadSeqRef.current === startSeq && activeConvIdRef.current === convId && st) {
+                setModelStatus(st);
+              }
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        if (loadSeqRef.current === startSeq && activeConvIdRef.current === convId) {
+          setError(err?.message || 'Could not switch message version.');
+        }
+      }
+    },
+    [isSending]
+  );
+
+  const handleRegenerate = useCallback(
+    (assistantMsg) => {
+      if (isSending) return;
+      const idx = messages.findIndex((m) => m.id === assistantMsg.id);
+      if (idx <= 0) return;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (messages[i].role === 'user' && messages[i].content) {
+          executeSend(messages[i].content, [], 'auto');
+          return;
+        }
+      }
+    },
+    [isSending, messages, executeSend]
+  );
+
+  const upsertExecutionArtifact = useCallback((messageId, targetExecId, updater) => {
+    scrollModeRef.current = 'none';
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== messageId) return m;
+        const prevArts = Array.isArray(m.artifacts) ? m.artifacts : [];
+        let found = false;
+        const nextArts = prevArts.map((a) => {
+          if (a?.type === 'code_execution' && a.execution_id === targetExecId) {
+            found = true;
+            return updater(a);
+          }
+          return a;
+        });
+        if (!found) {
+          const created = updater(null);
+          return created ? { ...m, artifacts: [...prevArts, created] } : m;
+        }
+        return { ...m, artifacts: nextArts };
+      })
+    );
+  }, []);
+
+  const executeCodeStream = useCallback(
+    async ({ payload, messageId, replaceExecutionId, syncNarrative = false }) => {
+      setError('');
+      let currentExecId = replaceExecutionId || null;
+      let liveStarted = false;
+
+      const fallbackBatch = async () => {
+        const result = await api.runCode(payload);
+        const matchId = replaceExecutionId || result.execution_id;
+        scrollModeRef.current = 'none';
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== messageId) return m;
+            const prevArts = Array.isArray(m.artifacts) ? m.artifacts : [];
+            let replaced = false;
+            const nextArts = prevArts.map((a) => {
+              if (a?.type === 'code_execution' && a.execution_id === matchId) {
+                replaced = true;
+                return { ...result, pending_input_request: null };
+              }
+              return a;
+            });
+            return {
+              ...m,
+              content:
+                syncNarrative && typeof result.message_content === 'string' && result.message_content
+                  ? result.message_content
+                  : m.content,
+              artifacts: replaced ? nextArts : [...prevArts, { ...result, pending_input_request: null }],
+            };
+          })
+        );
+      };
+
+      try {
+        if (typeof api.streamRunCode !== 'function') {
+          await fallbackBatch();
+          return;
+        }
+        await api.streamRunCode(payload, {
+          onEvent: (eventName, data) => {
+            if (eventName === 'start' && data?.execution_id) {
+              liveStarted = true;
+              const matchTarget = currentExecId || data.execution_id;
+              const nextExecId = data.execution_id;
+              upsertExecutionArtifact(messageId, matchTarget, (existing) => ({
+                ...(existing || {}),
+                type: 'code_execution',
+                execution_id: nextExecId,
+                conversation_id: payload.conversation_id,
+                message_id: messageId,
+                language: data.language || payload.language || existing?.language || 'python',
+                language_label: data.language_label || existing?.language_label || 'Python',
+                runtime_version: data.runtime_version || existing?.runtime_version || null,
+                files:
+                  data.files ||
+                  existing?.files ||
+                  payload.files ||
+                  (payload.code
+                    ? [{
+                        name:
+                          data.entry_file ||
+                          payload.entry_file ||
+                          ({
+                            python: 'main.py', javascript: 'main.js', js: 'main.js', node: 'main.js',
+                            typescript: 'main.ts', ts: 'main.ts', java: 'Main.java',
+                            c: 'main.c', cpp: 'main.cpp', 'c++': 'main.cpp', go: 'main.go',
+                            rust: 'main.rs', php: 'main.php', ruby: 'main.rb', bash: 'main.sh',
+                            sh: 'main.sh', sql: 'query.sql', kotlin: 'Main.kt', csharp: 'Program.cs',
+                          }[String(data.language || payload.language || '').toLowerCase()] || 'main.txt'),
+                        content: payload.code,
+                      }]
+                    : []),
+                entry_file: data.entry_file || existing?.entry_file || payload.entry_file || 'main.txt',
+                status: 'running',
+                compile_status: 'not_applicable',
+                stdout: '',
+                stderr: '',
+                exit_code: null,
+                duration_ms: 0,
+                isolated: Boolean(data.isolated ?? true),
+                pending_input_request: null,
+                error_message: null,
+              }));
+              currentExecId = nextExecId;
+            } else if (eventName === 'stdout' && data?.delta && (data?.execution_id || currentExecId)) {
+              const targetId = data.execution_id || currentExecId;
+              upsertExecutionArtifact(messageId, targetId, (existing) =>
+                existing ? { ...existing, stdout: `${existing.stdout || ''}${data.delta}` } : null
+              );
+            } else if (eventName === 'stderr' && data?.delta && (data?.execution_id || currentExecId)) {
+              const targetId = data.execution_id || currentExecId;
+              upsertExecutionArtifact(messageId, targetId, (existing) =>
+                existing ? { ...existing, stderr: `${existing.stderr || ''}${data.delta}` } : null
+              );
+            } else if (eventName === 'input_request' && (data?.execution_id || currentExecId)) {
+              const targetId = data.execution_id || currentExecId;
+              upsertExecutionArtifact(messageId, targetId, (existing) =>
+                existing
+                  ? {
+                      ...existing,
+                      status: 'awaiting_input',
+                      badge_label: 'Input Required',
+                      tone: 'info',
+                      pending_input_request: {
+                        prompt: data.prompt || '',
+                        input_seq: data.input_seq || 1,
+                      },
+                    }
+                  : null
+              );
+            } else if (eventName === 'done' && data) {
+              const targetId = currentExecId || data.execution_id;
+              scrollModeRef.current = 'none';
+              setMessages((prev) =>
+                prev.map((m) => {
+                  if (m.id !== messageId) return m;
+                  const prevArts = Array.isArray(m.artifacts) ? m.artifacts : [];
+                  let replaced = false;
+                  const nextArts = prevArts.map((a) => {
+                    if (
+                      a?.type === 'code_execution' &&
+                      (a.execution_id === targetId || a.execution_id === data.execution_id || (replaceExecutionId && a.execution_id === replaceExecutionId))
+                    ) {
+                      replaced = true;
+                      return { ...data, pending_input_request: null };
+                    }
+                    return a;
+                  });
+                  return {
+                    ...m,
+                    content:
+                      syncNarrative && typeof data.message_content === 'string' && data.message_content
+                        ? data.message_content
+                        : m.content,
+                    artifacts: replaced ? nextArts : [...prevArts, { ...data, pending_input_request: null }],
+                  };
+                })
+              );
+            } else if (eventName === 'error') {
+              setError(data?.error || 'Could not execute code.');
+            }
+          },
+        });
+      } catch (err) {
+        if (err?.canFallback && !liveStarted) {
+          await fallbackBatch();
+        } else {
+          setError(err?.message || 'Could not execute code.');
+        }
+      }
+    },
+    [upsertExecutionArtifact]
+  );
+
+  const handleRunCode = useCallback(
+    async ({ language, code, messageId, conversationId, replaceExecutionId }) => {
+      await executeCodeStream({
+        payload: {
+          language,
+          code,
+          conversation_id: conversationId || activeConvIdRef.current,
+          message_id: messageId,
+          replace_execution_id: replaceExecutionId || undefined,
+          defer_if_stdin_required: false,
+        },
+        messageId,
+        replaceExecutionId,
+        syncNarrative: false,
+      });
+    },
+    [executeCodeStream]
+  );
+
+  const handleRerunCode = useCallback(
+    async ({ artifact, messageId, conversationId, cliArgs, stdinData }) => {
+      await executeCodeStream({
+        payload: {
+          language: artifact.language,
+          files: artifact.files,
+          entry_file: artifact.entry_file || undefined,
+          cli_args: Array.isArray(cliArgs) && cliArgs.length > 0 ? cliArgs : undefined,
+          stdin_data: typeof stdinData === 'string' && stdinData.length > 0 ? stdinData : undefined,
+          conversation_id: conversationId || activeConvIdRef.current,
+          message_id: messageId,
+          replace_execution_id: artifact.execution_id,
+          defer_if_stdin_required: false,
+        },
+        messageId,
+        replaceExecutionId: artifact.execution_id,
+        syncNarrative: true,
+      });
+    },
+    [executeCodeStream]
+  );
+
+  const handleSubmitCodeStdin = useCallback(
+    async ({ executionId, input, messageId }) => {
+      await api.sendCodeStdin(executionId, input);
+      upsertExecutionArtifact(messageId, executionId, (existing) =>
+        existing
+          ? {
+              ...existing,
+              status: 'running',
+              badge_label: null,
+              tone: null,
+              pending_input_request: null,
+            }
+          : null
+      );
+    },
+    [upsertExecutionArtifact]
+  );
+
+  const handleCancelCodeExecution = useCallback(async ({ executionId }) => {
+    try {
+      await api.cancelCodeExecution(executionId);
+    } catch (err) {
+      setError(err?.message || 'Could not stop execution.');
+    }
+  }, []);
+
+  const handleSendClick = async () => {
     const text = prompt;
     const files = attachments;
+    const trimmed = (text || '').trim();
+    if (!trimmed || isSending) return;
     setPrompt('');
     setAttachments([]);
+
+    const hasWorkspace = Boolean(attachedWorkspaceRef.current || conversationWorkspaceRef.current);
+    const hasMedia = files.some((f) =>
+      (f.mime_type || '').startsWith('image/') ||
+      (f.mime_type || '').startsWith('audio/') ||
+      (f.mime_type || '').startsWith('video/')
+    );
+    const isImgOrDoc =
+      /\b(generate|create|make|render|draw|paint|sketch|illustrate)\b.{0,45}\b(image|picture|photo|illustration|artwork|drawing|painting|logo|poster|wallpaper)\b/i.test(trimmed) ||
+      /\b(generate|create|make|export|convert|save|produce|build|prepare|package|bundle)\b.{0,65}\b(pdf|docx|word\s+doc|pptx|powerpoint|presentation|slides?|xlsx|excel|spreadsheet|csv|markdown|txt|text\s+file|zip|archive)\b/i.test(trimmed);
+
+    if (!hasWorkspace && !hasMedia && !isImgOrDoc && typeof api.previewBlueprint === 'function') {
+      try {
+        const preview = await api.previewBlueprint(trimmed);
+        if (preview?.is_project_goal) {
+          setBlueprintDraft({ text, files, mode: 'auto', blueprint: preview });
+          return;
+        }
+      } catch {
+        // Fall through cleanly to normal send if preview endpoint is unavailable
+      }
+    }
     executeSend(text, files, 'auto');
+  };
+
+  const handleBlueprintCancel = () => {
+    if (blueprintDraft) {
+      setPrompt(blueprintDraft.text);
+      setAttachments(blueprintDraft.files || []);
+    }
+    setBlueprintDraft(null);
+  };
+
+  const handleBlueprintApprove = (finalPrompt, meta = {}) => {
+    const draft = blueprintDraft;
+    setBlueprintDraft(null);
+    if (!draft) return;
+    executeSend(finalPrompt, draft.files || [], draft.mode || 'auto', false, null, {
+      allowNetwork: Boolean(meta?.full_runtime_verify),
+    });
   };
 
   return (
@@ -787,6 +1649,29 @@ export default function ChatPage({
           </div>
           <button
             type="button"
+            onClick={() => {
+              setStreamEnabled((prev) => {
+                const next = !prev;
+                try {
+                  localStorage.setItem('ascen_chat_streaming', String(next));
+                } catch {
+                  // ignore storage errors
+                }
+                return next;
+              });
+            }}
+            title={streamEnabled ? 'Progressive streaming enabled (click to switch to standard mode)' : 'Standard mode (click to enable streaming)'}
+            className={`hidden sm:inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              streamEnabled
+                ? 'border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${streamEnabled ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+            {streamEnabled ? 'Stream' : 'Standard'}
+          </button>
+          <button
+            type="button"
             onClick={handleNewChat}
             className="md:hidden inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300"
           >
@@ -796,9 +1681,16 @@ export default function ChatPage({
         </div>
 
         {/* Messages stream */}
-        <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
+        <div
+          ref={messagesContainerRef}
+          className="flex-1 overflow-y-auto px-4 py-6 sm:px-8"
+        >
           <div className="mx-auto max-w-3xl space-y-5">
-            {messages.length === 0 && !isSending && (
+            {loadingMessages ? (
+              <div className="flex items-center justify-center py-20">
+                <Loader2 className="h-5 w-5 animate-spin text-violet-500" />
+              </div>
+            ) : messages.length === 0 && !isSending ? (
               <div className="py-16 text-center space-y-2">
                 <h2 className="text-xl font-semibold text-slate-800 dark:text-slate-100">
                   How can I help you today?
@@ -807,17 +1699,52 @@ export default function ChatPage({
                   Ask a question, upload files to analyze, or request a step-by-step plan.
                 </p>
               </div>
-            )}
+            ) : null}
 
             {messages.map((msg) => (
-              <MessageBubble key={msg.id} message={msg} />
+              <MessageBubble
+                key={msg.id}
+                message={msg}
+                conversationId={activeConvId}
+                onRegenerate={msg.role === 'assistant' ? handleRegenerate : undefined}
+                disableRegenerate={isSending}
+                onRunCode={handleRunCode}
+                onRerunCode={handleRerunCode}
+                onSubmitStdin={handleSubmitCodeStdin}
+                onCancelExecution={handleCancelCodeExecution}
+                isEditing={editingMessageId === msg.id}
+                onStartEdit={msg.role === 'user' ? handleStartEdit : undefined}
+                onCancelEdit={handleCancelEdit}
+                onSaveEdit={handleSaveEdit}
+                editError={editingMessageId === msg.id ? editError : ''}
+                editSubmitting={editingMessageId === msg.id && isEditSubmitting}
+                disableEdit={isSending}
+                onSwitchVersion={msg.role === 'user' ? handleSwitchMessageVersion : undefined}
+                onOpenWorkspace={onOpenWorkspace}
+                onQuickReply={(optionText) => executeSend(optionText, [], 'auto')}
+              />
             ))}
 
             {isSending && (
-              <div className="flex items-center gap-2.5 rounded-2xl bg-sky-50/70 dark:bg-slate-900 border border-sky-200/60 dark:border-slate-800 px-4 py-3 text-xs font-medium text-blue-700 dark:text-violet-300 w-fit">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>{statusLabel || 'Working on your request...'}</span>
-              </div>
+              liveAgentTrace ? (
+                <div className="max-w-xl">
+                  <AgentActivityTimeline trace={liveAgentTrace} live />
+                </div>
+              ) : statusLabel?.toLowerCase().includes('document') ? (
+                <GenerationProgress
+                  label={statusLabel}
+                  detail="Structuring content and formatting your downloadable file..."
+                />
+              ) : (
+                <div className="flex items-center gap-2.5 rounded-2xl bg-sky-50/70 dark:bg-slate-900 border border-sky-200/60 dark:border-slate-800 px-4 py-3 text-xs font-medium text-blue-700 dark:text-violet-300 w-fit">
+                  {isStreaming ? (
+                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                  ) : (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  )}
+                  <span>{statusLabel || (isStreaming ? 'Streaming response...' : 'Working on your request...')}</span>
+                </div>
+              )
             )}
 
             {error && (
@@ -825,8 +1752,6 @@ export default function ChatPage({
                 {error}
               </div>
             )}
-
-            <div ref={messagesEndRef} />
           </div>
         </div>
 
@@ -1083,6 +2008,14 @@ export default function ChatPage({
           </div>
         </div>
       </div>
+
+      <BlueprintPreviewModal
+        open={Boolean(blueprintDraft)}
+        promptText={blueprintDraft?.text || ''}
+        blueprint={blueprintDraft?.blueprint || null}
+        onCancel={handleBlueprintCancel}
+        onApprove={handleBlueprintApprove}
+      />
     </div>
   );
 }

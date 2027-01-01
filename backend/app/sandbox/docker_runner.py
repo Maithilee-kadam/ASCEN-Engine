@@ -14,8 +14,14 @@ from app.core.logging import logger
 from app.sandbox.runtime_registry import (
     ALLOWED_CONTAINER_IMAGES,
     RUNTIME_PROFILES,
+    RUNTIME_REGISTRY,
     get_runtime_spec,
     is_allowlisted_image,
+)
+
+# Strictly allowlisted container target paths for optional read-only pre-warmed caches
+ALLOWED_CACHE_MOUNT_PATHS: frozenset[str] = frozenset(
+    spec.cache_mount_path for spec in RUNTIME_REGISTRY.values() if spec.cache_mount_path
 )
 from app.security.api_keys import active_dynamic_secret_values
 
@@ -23,6 +29,14 @@ from app.security.api_keys import active_dynamic_secret_values
 MAX_LOG_CHARS = 12000
 _SAFE_TMPFS_SIZES = {"64m", "128m", "256m"}
 _FORBIDDEN_ENV_KEY_RE = re.compile(r"(?i)(key|secret|token|pass|auth|credential|cookie|jwt)")
+_UNTRUSTED_ENV_BLOCK_RE = re.compile(
+    r"(?i)^(?:LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS|PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|"
+    r"JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|MAVEN_OPTS|MAVEN_CONFIG|GRADLE_OPTS|"
+    r"GRADLE_USER_HOME|RUBYOPT|PERL5OPT|BASH_ENV|ENV|IFS|PATH|HOME|PIP_CACHE_DIR|PYTHONUSERBASE|"
+    r"PIP_INDEX_URL|PIP_TRUSTED_HOST|NPM_CONFIG_CACHE|NPM_CONFIG_REGISTRY|"
+    r"CARGO_HOME|GOCACHE|GOPATH|GOMODCACHE|COMPOSER_HOME|BUNDLE_USER_HOME|GEM_HOME|"
+    r"DOTNET_CLI_HOME|NUGET_PACKAGES|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$"
+)
 _DOCKER_OP_SEMAPHORE: Optional[asyncio.Semaphore] = None
 
 
@@ -46,7 +60,11 @@ def minimal_docker_env() -> dict[str, str]:
     return env
 
 
-def filter_safe_env(extra_env: Optional[dict[str, str]]) -> dict[str, str]:
+def filter_safe_env(
+    extra_env: Optional[dict[str, str]],
+    *,
+    allow_runtime_overrides: bool = False,
+) -> dict[str, str]:
     """Shared allowlist-style filter for non-secret runtime cache/config env vars."""
     clean: dict[str, str] = {}
     for ek, ev in (extra_env or {}).items():
@@ -56,18 +74,24 @@ def filter_safe_env(extra_env: Optional[dict[str, str]]) -> dict[str, str]:
             continue
         if _FORBIDDEN_ENV_KEY_RE.search(key_s):
             continue
+        if not allow_runtime_overrides and _UNTRUSTED_ENV_BLOCK_RE.match(key_s):
+            continue
         if "\x00" in val_s or "\n" in val_s or len(val_s) > 256:
             continue
         clean[key_s] = val_s
     return clean
 
 
-async def read_stream_bounded(stream: Optional[asyncio.StreamReader], max_bytes: int) -> bytes:
-    """Reads up to `max_bytes` from an async stream and drains any remainder safely."""
+async def read_stream_bounded_ex(
+    stream: Optional[asyncio.StreamReader],
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Reads up to `max_bytes` from an async stream, drains remainder, and reports truncation."""
     if stream is None:
-        return b""
+        return b"", False
     chunks: list[bytes] = []
     total = 0
+    truncated = False
     while True:
         chunk = await stream.read(4096)
         if not chunk:
@@ -76,33 +100,76 @@ async def read_stream_bounded(stream: Optional[asyncio.StreamReader], max_bytes:
             keep = max_bytes - total
             chunks.append(chunk[:keep])
             total += min(len(chunk), keep)
-    return b"".join(chunks)
+            if len(chunk) > keep:
+                truncated = True
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
 
 
-async def run_process_bounded(
+async def read_stream_bounded(stream: Optional[asyncio.StreamReader], max_bytes: int) -> bytes:
+    """Reads up to `max_bytes` from an async stream and drains any remainder safely."""
+    data, _ = await read_stream_bounded_ex(stream, max_bytes)
+    return data
+
+
+async def _write_stdin_safely(
+    stream: Optional[asyncio.StreamWriter],
+    data: Optional[bytes],
+) -> None:
+    """Writes stdin bytes and closes stream cleanly without failing on early process exit."""
+    if stream is None:
+        return
+    try:
+        if data:
+            stream.write(data)
+            await stream.drain()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        try:
+            stream.close()
+            if hasattr(stream, "wait_closed"):
+                await stream.wait_closed()
+        except Exception:
+            pass
+
+
+async def run_process_bounded_ex(
     proc: asyncio.subprocess.Process,
     *,
     timeout_seconds: float,
     max_bytes: Optional[int] = None,
-) -> tuple[bytes, bytes]:
-    """Reads stdout/stderr with hard byte caps and terminates/reaps on timeout."""
+    stdin_bytes: Optional[bytes] = None,
+) -> tuple[bytes, bytes, bool, bool]:
+    """Reads stdout/stderr with hard byte caps, optional stdin delivery, and reap on timeout."""
     cap = max_bytes if max_bytes is not None else int(get_settings().SANDBOX_MAX_LOG_BYTES)
     try:
         if getattr(proc, "stdout", None) is None and getattr(proc, "stderr", None) is None and hasattr(proc, "communicate"):
+            comm_coro = proc.communicate(input=stdin_bytes) if stdin_bytes is not None else proc.communicate()
             out_raw, err_raw = await asyncio.wait_for(
-                proc.communicate(),
+                comm_coro,
                 timeout=max(1.0, float(timeout_seconds)),
             )
-            return (out_raw or b"")[:cap], (err_raw or b"")[:cap]
-        out_b, err_b = await asyncio.wait_for(
-            asyncio.gather(
-                read_stream_bounded(proc.stdout, cap),
-                read_stream_bounded(proc.stderr, cap),
-            ),
+            out_s = out_raw or b""
+            err_s = err_raw or b""
+            return out_s[:cap], err_s[:cap], len(out_s) > cap, len(err_s) > cap
+
+        tasks: list[Any] = [
+            read_stream_bounded_ex(proc.stdout, cap),
+            read_stream_bounded_ex(proc.stderr, cap),
+        ]
+        if getattr(proc, "stdin", None) is not None and stdin_bytes is not None:
+            tasks.append(_write_stdin_safely(proc.stdin, stdin_bytes))
+
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks),
             timeout=max(1.0, float(timeout_seconds)),
         )
+        out_b, out_trunc = results[0]
+        err_b, err_trunc = results[1]
         await asyncio.wait_for(proc.wait(), timeout=5.0)
-        return out_b, err_b
+        return out_b, err_b, out_trunc, err_trunc
     except BaseException:
         if proc.returncode is None:
             try:
@@ -114,6 +181,23 @@ async def run_process_bounded(
             except Exception:
                 pass
         raise
+
+
+async def run_process_bounded(
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout_seconds: float,
+    max_bytes: Optional[int] = None,
+    stdin_bytes: Optional[bytes] = None,
+) -> tuple[bytes, bytes]:
+    """Reads stdout/stderr with hard byte caps and terminates/reaps on timeout."""
+    out_b, err_b, _, _ = await run_process_bounded_ex(
+        proc,
+        timeout_seconds=timeout_seconds,
+        max_bytes=max_bytes,
+        stdin_bytes=stdin_bytes,
+    )
+    return out_b, err_b
 
 _FORBIDDEN_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("docker_socket", re.compile(r"docker\.sock|/var/run/docker", re.IGNORECASE)),
@@ -183,6 +267,14 @@ class SandboxConfig:
     writable_mount: bool = False
     extra_env: dict[str, str] = field(default_factory=dict)
     tmpfs_size: str = "64m"
+    stdin_data: Optional[str] = None
+    entrypoint: Optional[str] = None
+    max_output_bytes: Optional[int] = None
+    # Optional read-only pre-warmed dependency cache mounts: tuple of (host_dir, allowlisted_container_target)
+    read_only_cache_mounts: tuple[tuple[str, str], ...] = ()
+    # Optional verification-scoped internal-only Docker bridge (mutually exclusive with allow_network=True)
+    internal_network_name: Optional[str] = None
+    network_alias: Optional[str] = None
 
 
 @dataclass
@@ -198,6 +290,9 @@ class ExecutionResult:
     limitation: Optional[str] = None
     image: Optional[str] = None
     network_enabled: bool = False
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    timed_out: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +306,9 @@ class ExecutionResult:
             "error_message": self.error_message,
             "limitation": self.limitation,
             "network_enabled": self.network_enabled,
+            "stdout_truncated": self.stdout_truncated,
+            "stderr_truncated": self.stderr_truncated,
+            "timed_out": self.timed_out,
         }
 
 
@@ -266,40 +364,47 @@ class DockerSandboxRunner:
                 "network_default": "disabled",
                 "limits": limits,
             }
-        try:
-            proc = subprocess.run(
-                [docker_bin, "info", "--format", "{{.ServerVersion}}"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-                env=minimal_docker_env(),
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
+        for attempt in range(2):
+            try:
+                proc = subprocess.run(
+                    [docker_bin, "info", "--format", "{{.ServerVersion}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    check=False,
+                    env=minimal_docker_env(),
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return {
+                        "available": True,
+                        "mode": "docker_isolated",
+                        "server_version": proc.stdout.strip(),
+                        "network_default": "disabled",
+                        "limits": limits,
+                    }
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
                 return {
-                    "available": True,
-                    "mode": "docker_isolated",
-                    "server_version": proc.stdout.strip(),
+                    "available": False,
+                    "mode": "static_only",
+                    "reason": "Docker CLI is present, but the Docker daemon is not running or inaccessible.",
+                    "safe_alternative": "Non-executing static verification (AST syntax, config JSON/XML parsing, import & API alignment, security scan).",
                     "network_default": "disabled",
                     "limits": limits,
                 }
-            return {
-                "available": False,
-                "mode": "static_only",
-                "reason": "Docker CLI is present, but the Docker daemon is not running or inaccessible.",
-                "safe_alternative": "Non-executing static verification (AST syntax, config JSON/XML parsing, import & API alignment, security scan).",
-                "network_default": "disabled",
-                "limits": limits,
-            }
-        except Exception:
-            return {
-                "available": False,
-                "mode": "static_only",
-                "reason": "Could not query Docker daemon status.",
-                "safe_alternative": "Non-executing static verification only.",
-                "network_default": "disabled",
-                "limits": limits,
-            }
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                return {
+                    "available": False,
+                    "mode": "static_only",
+                    "reason": "Could not query Docker daemon status.",
+                    "safe_alternative": "Non-executing static verification only.",
+                    "network_default": "disabled",
+                    "limits": limits,
+                }
 
     async def detect_availability_async(self) -> dict[str, Any]:
         """Non-blocking Docker daemon probe with bounded concurrency."""
@@ -416,6 +521,14 @@ class DockerSandboxRunner:
         docker_bin = resolve_docker_binary() or "docker"
         tmpfs_sz = config.tmpfs_size if config.tmpfs_size in _SAFE_TMPFS_SIZES else "64m"
         mount_mode = "rw" if config.writable_mount else "ro"
+        if config.internal_network_name:
+            if config.allow_network:
+                raise ValidationError("internal_network_name cannot be combined with allow_network=True.")
+            if not re.fullmatch(r"ascen-ver-[a-f0-9]{12,24}", str(config.internal_network_name)):
+                raise ValidationError(f"Invalid internal verification network name: {config.internal_network_name}")
+            net_arg = str(config.internal_network_name)
+        else:
+            net_arg = "bridge" if config.allow_network else "none"
         args = [
             docker_bin, "run",
             "--rm",
@@ -429,17 +542,44 @@ class DockerSandboxRunner:
             "--user", "65534:65534",
             "--ipc", "none",
             "--tmpfs", f"/tmp:rw,noexec,nosuid,size={tmpfs_sz}",
-            "--network", "bridge" if config.allow_network else "none",
+            "--network", net_arg,
             "-e", "HOME=/tmp",
             "-e", "PYTHONDONTWRITEBYTECODE=1",
             "-v", f"{workspace_dir.resolve()}:{config.workdir}:{mount_mode}",
             "-w", config.workdir,
         ]
-        # Safe non-secret runtime cache/config env vars (shared allowlist filter)
-        for key_s, val_s in filter_safe_env(config.extra_env).items():
+        if config.internal_network_name and config.network_alias:
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}", str(config.network_alias)):
+                raise ValidationError(f"Invalid network alias: {config.network_alias}")
+            args.extend(["--network-alias", str(config.network_alias)])
+        # Safe non-secret runtime cache/config env vars (trusted registry cache_env)
+        for key_s, val_s in filter_safe_env(config.extra_env, allow_runtime_overrides=True).items():
             args.extend(["-e", f"{key_s}={val_s}"])
         if config.read_only_root:
             args.append("--read-only")
+        if config.stdin_data is not None:
+            args.append("-i")
+        if config.entrypoint:
+            ep = str(config.entrypoint).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_./-]+", ep) or ".." in ep:
+                raise ValidationError(f"Invalid container entrypoint: {ep}")
+            args.extend(["--entrypoint", ep])
+        # Optional strictly-validated read-only pre-warmed dependency cache mounts (:ro only!)
+        for host_src_raw, container_tgt_raw in config.read_only_cache_mounts or ():
+            host_src_s = str(host_src_raw or "").strip()
+            tgt_s = str(container_tgt_raw or "").strip()
+            if not host_src_s or not tgt_s:
+                raise ValidationError("Invalid empty read-only cache mount specification.")
+            if "\x00" in host_src_s or "\x00" in tgt_s or "docker.sock" in host_src_s.lower():
+                raise ValidationError("Unsafe read-only cache mount path rejected.")
+            if tgt_s not in ALLOWED_CACHE_MOUNT_PATHS:
+                raise ValidationError(f"Cache mount target '{tgt_s}' is not in the allowlisted runtime cache paths.")
+            if ".." in Path(host_src_s).parts or Path(host_src_s).name.lower().startswith(".env"):
+                raise ValidationError("Unsafe host cache mount path rejected.")
+            resolved_cache = Path(host_src_s).resolve()
+            if not resolved_cache.exists() or not resolved_cache.is_dir():
+                raise ValidationError(f"Pre-warmed cache directory does not exist: {resolved_cache.name}")
+            args.extend(["-v", f"{resolved_cache}:{tgt_s}:ro"])
         # Defensive check: never expose Docker socket inside execution containers
         if any("docker.sock" in str(a).lower() for a in args):
             raise ValidationError("Docker socket exposure is strictly forbidden.")
@@ -491,20 +631,30 @@ class DockerSandboxRunner:
         start = time.perf_counter()
         proc: Optional[asyncio.subprocess.Process] = None
         try:
-            # Launch with minimal Docker CLI env + bounded output capture
+            # Launch with minimal Docker CLI env + bounded output capture + optional stdin piping
+            stdin_bytes = config.stdin_data.encode("utf-8", errors="replace") if config.stdin_data is not None else None
             proc = await asyncio.create_subprocess_exec(
                 *args,
+                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=minimal_docker_env(),
             )
-            stdout_b, stderr_b = await run_process_bounded(
+            stdout_b, stderr_b, out_trunc, err_trunc = await run_process_bounded_ex(
                 proc,
-                timeout_seconds=max(int(config.timeout_seconds), 5),
+                timeout_seconds=max(int(config.timeout_seconds), 1),
+                max_bytes=config.max_output_bytes,
+                stdin_bytes=stdin_bytes,
             )
             duration_ms = int((time.perf_counter() - start) * 1000)
-            stdout = redact_secrets((stdout_b or b"").decode("utf-8", errors="replace"))
-            stderr = redact_secrets((stderr_b or b"").decode("utf-8", errors="replace"))
+            stdout_raw = (stdout_b or b"").decode("utf-8", errors="replace")
+            stderr_raw = (stderr_b or b"").decode("utf-8", errors="replace")
+            if len(stdout_raw) > MAX_LOG_CHARS:
+                out_trunc = True
+            if len(stderr_raw) > MAX_LOG_CHARS:
+                err_trunc = True
+            stdout = redact_secrets(stdout_raw)
+            stderr = redact_secrets(stderr_raw)
             if exec_id in self._cancelled_ids:
                 return ExecutionResult(
                     execution_id=exec_id,
@@ -517,6 +667,8 @@ class DockerSandboxRunner:
                     error_message="Execution cancelled by user.",
                     image=config.image,
                     network_enabled=config.allow_network,
+                    stdout_truncated=out_trunc,
+                    stderr_truncated=err_trunc,
                 )
             return ExecutionResult(
                 execution_id=exec_id,
@@ -529,6 +681,8 @@ class DockerSandboxRunner:
                 error_message=None if proc.returncode == 0 else "Verification command exited with non-zero status.",
                 image=config.image,
                 network_enabled=config.allow_network,
+                stdout_truncated=out_trunc,
+                stderr_truncated=err_trunc,
             )
         except asyncio.TimeoutError:
             await self._force_remove_container(container_name)
@@ -546,6 +700,7 @@ class DockerSandboxRunner:
                 error_message=f"Isolated execution exceeded timeout ({config.timeout_seconds}s) and was terminated.",
                 image=config.image,
                 network_enabled=config.allow_network,
+                timed_out=True,
             )
         except Exception as exc:
             await self._force_remove_container(container_name)

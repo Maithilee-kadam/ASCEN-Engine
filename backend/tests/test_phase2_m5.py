@@ -53,11 +53,12 @@ def test_m5_usage_endpoint_returns_real_limits_and_totals(client):
     data = resp.json()
     assert data["workspace_id"] == ws_id
     assert data["daily_tokens_used"] == 0
-    assert data["limits"]["max_task_tokens"] == 120000
-    assert data["limits"]["max_turns_per_task"] == 12
-    assert data["limits"]["max_user_daily_tokens"] == 500000
-    assert data["limits"]["max_repair_attempts"] == 2
-    assert data["limits"]["max_tool_output_chars"] == 10000
+    cfg = get_settings()
+    assert data["limits"]["max_task_tokens"] == cfg.AGENT_MAX_TASK_TOKENS
+    assert data["limits"]["max_turns_per_task"] == cfg.AGENT_MAX_TURNS_PER_TASK
+    assert data["limits"]["max_user_daily_tokens"] == cfg.AGENT_MAX_USER_DAILY_TOKENS
+    assert data["limits"]["max_repair_attempts"] == cfg.AGENT_MAX_REPAIR_ATTEMPTS
+    assert data["limits"]["max_tool_output_chars"] == cfg.AGENT_MAX_TOOL_OUTPUT_CHARS
 
 
 def test_m5_run_conflict_cancel_and_resume_lifecycle(client, monkeypatch):

@@ -3,27 +3,78 @@ from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api._refs import validate_conversation_ref, validate_project_ref
-from app.core.exceptions import AuthenticationError, ValidationError
-from app.database.models import User
+from app.api._refs import validate_conversation_ref
+from app.core.exceptions import AuthenticationError, NotFoundError, ValidationError
+from app.database.models import CodeWorkspace, FileRecord, User
 from app.database.session import get_db
 from app.sandbox.service_manager import service_manager
 from app.schemas.workspace import WorkspaceDetailResponse
 from app.security.dependencies import get_current_user, get_user_from_token
+from app.security.file_validation import resolve_user_storage_path
 from app.services.workspace_service import workspace_service
 
 router = APIRouter()
+
+
+@router.post("/from-file/{file_id}", response_model=WorkspaceDetailResponse, status_code=status.HTTP_201_CREATED)
+def create_workspace_from_file(
+    file_id: str,
+    name: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Imports a user-owned generated project ZIP artifact into Code Workspace.
+
+    Reuses WorkspaceService.ingest_zip() (same traversal, symlink, secret, and size checks)
+    and returns the existing workspace if the same file_id was already imported by this user.
+    """
+    record = (
+        db.query(FileRecord)
+        .filter(FileRecord.id == file_id, FileRecord.user_id == current_user.id)
+        .first()
+    )
+    if not record:
+        raise NotFoundError("Generated project archive not found.")
+    if (record.mime_type or "").lower() != "application/zip" and not (record.original_name or "").lower().endswith(".zip"):
+        raise ValidationError("Selected artifact is not a ZIP project archive.")
+
+    marker = f"[source_file_id:{record.id}]"
+    existing = (
+        db.query(CodeWorkspace)
+        .filter(
+            CodeWorkspace.user_id == current_user.id,
+            CodeWorkspace.description.contains(marker),
+        )
+        .first()
+    )
+    if existing:
+        return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, existing))
+
+    zip_path = resolve_user_storage_path(current_user.id, record.stored_name)
+    if not zip_path.exists():
+        raise NotFoundError("Generated project archive file is missing from storage.")
+    zip_bytes = zip_path.read_bytes()
+
+    ws = workspace_service.ingest_zip(
+        db,
+        user_id=current_user.id,
+        zip_bytes=zip_bytes,
+        filename=record.original_name or "project.zip",
+        name=name,
+    )
+    ws.description = f"{(ws.description or '').strip()} {marker}".strip()
+    db.commit()
+    db.refresh(ws)
+    return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
 
 
 @router.post("/upload-zip", response_model=WorkspaceDetailResponse, status_code=status.HTTP_201_CREATED)
 async def upload_workspace_zip(
     file: UploadFile = File(...),
     name: Optional[str] = Form(default=None),
-    project_id: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    validate_project_ref(db, current_user.id, project_id)
     try:
         raw = await file.read()
         ws = workspace_service.ingest_zip(
@@ -32,7 +83,6 @@ async def upload_workspace_zip(
             zip_bytes=raw,
             filename=file.filename or "project.zip",
             name=name,
-            project_id=project_id,
         )
         return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
     finally:
@@ -44,12 +94,10 @@ async def upload_workspace_folder(
     files: list[UploadFile] = File(...),
     paths: str = Form(default="[]"),
     name: Optional[str] = Form(default=None),
-    project_id: Optional[str] = Form(default=None),
     conversation_id: Optional[str] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    validate_project_ref(db, current_user.id, project_id)
     validate_conversation_ref(db, current_user.id, conversation_id)
     try:
         rel_paths = json.loads(paths)
@@ -69,7 +117,6 @@ async def upload_workspace_folder(
             user_id=current_user.id,
             entries=entries,
             name=name,
-            project_id=project_id,
             conversation_id=conversation_id,
         )
         return WorkspaceDetailResponse(**workspace_service.serialize_detail(db, ws))
