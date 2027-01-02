@@ -392,3 +392,111 @@ def test_false_positive_verifier_checks_fixed():
     )
     assert res["passed"] is True
     assert "/api/bookmarks" in res["matched"]
+
+
+def test_frontend_context_auth_signature_mismatch_detection():
+    from app.sandbox.universal_verifier import _find_frontend_contract_issues
+
+    # 1. Positional AppContext.login(email, password) called with object { email, password } -> flagged
+    issues = _find_frontend_contract_issues(
+        {
+            "frontend/src/contexts/AppContext.jsx": (
+                "import React, { createContext } from 'react';\n"
+                "export const AppContext = createContext();\n"
+                "export const AppProvider = ({ children }) => {\n"
+                "  const login = async (email, password) => api.post('/auth/login', { email, password });\n"
+                "  const register = async (email, password, full_name) => api.post('/auth/register', { email, password, full_name });\n"
+                "  return <AppContext.Provider value={{ login, register }}>{children}</AppContext.Provider>;\n"
+                "};\n"
+            ),
+            "frontend/src/pages/LoginPage.jsx": (
+                "import React, { useContext } from 'react';\n"
+                "import { AppContext } from '../contexts/AppContext';\n"
+                "export default function LoginPage() {\n"
+                "  const { login } = useContext(AppContext);\n"
+                "  const onSubmit = () => login({ email, password });\n"
+                "  return <form onSubmit={onSubmit} />;\n"
+                "}\n"
+            ),
+            "frontend/src/pages/RegisterPage.jsx": (
+                "import React, { useContext } from 'react';\n"
+                "import { AppContext } from '../contexts/AppContext';\n"
+                "export default function RegisterPage() {\n"
+                "  const { register } = useContext(AppContext);\n"
+                "  const onSubmit = () => register(formData);\n"
+                "  return <form onSubmit={onSubmit} />;\n"
+                "}\n"
+            ),
+        }
+    )
+    assert any("LoginPage.jsx" in i and "login({ email, password })" in i for i in issues)
+    assert any("RegisterPage.jsx" in i and "register(formData)" in i for i in issues)
+
+    # 2. Matching object AppContext.login(credentials) or positional setter login(token, user) -> clean
+    clean_issues = _find_frontend_contract_issues(
+        {
+            "frontend/src/contexts/AppContext.jsx": (
+                "import React, { createContext, useContext } from 'react';\n"
+                "const AppContext = createContext(null);\n"
+                "export const AppProvider = ({ children }) => {\n"
+                "  const login = async ({ email, password }) => api.post('/auth/login', { email, password });\n"
+                "  return <AppContext.Provider value={{ login }}>{children}</AppContext.Provider>;\n"
+                "};\n"
+                "export const useApp = () => useContext(AppContext);\n"
+            ),
+            "frontend/src/pages/LoginPage.jsx": (
+                "import { useApp } from '../contexts/AppContext';\n"
+                "export default function LoginPage() {\n"
+                "  const { login } = useApp();\n"
+                "  return () => login({ email, password });\n"
+                "}\n"
+            ),
+        }
+    )
+    assert clean_issues == []
+
+    # 3. Object AppContext.login({ email, password }) called with positional args -> flagged
+    pos_issues = _find_frontend_contract_issues(
+        {
+            "frontend/src/contexts/AuthContext.jsx": (
+                "import React, { createContext, useContext } from 'react';\n"
+                "const AuthContext = createContext(null);\n"
+                "export const AuthProvider = ({ children }) => {\n"
+                "  const login = async ({ email, password }) => api.post('/auth/login', { email, password });\n"
+                "  return <AuthContext.Provider value={{ login }}>{children}</AuthContext.Provider>;\n"
+                "};\n"
+                "export const useAuth = () => useContext(AuthContext);\n"
+            ),
+            "frontend/src/pages/LoginPage.jsx": (
+                "import { useAuth } from '../contexts/AuthContext';\n"
+                "export default function LoginPage() {\n"
+                "  const { login } = useAuth();\n"
+                "  return () => login(email, password);\n"
+                "}\n"
+            ),
+        }
+    )
+    assert any("positional arguments" in i for i in pos_issues)
+
+    # 4. Setter-style login(accessToken, userData) called with 2 positional args -> clean
+    setter_issues = _find_frontend_contract_issues(
+        {
+            "frontend/src/contexts/AppContext.jsx": (
+                "import React, { createContext, useContext } from 'react';\n"
+                "const AppContext = createContext(null);\n"
+                "export const AppProvider = ({ children }) => {\n"
+                "  const login = (accessToken, userData) => setUser(userData);\n"
+                "  return <AppContext.Provider value={{ login }}>{children}</AppContext.Provider>;\n"
+                "};\n"
+                "export const useApp = () => useContext(AppContext);\n"
+            ),
+            "frontend/src/pages/LoginPage.jsx": (
+                "import { useApp } from '../contexts/AppContext';\n"
+                "export default function LoginPage() {\n"
+                "  const { login } = useApp();\n"
+                "  return () => login(data.access_token, data.user);\n"
+                "}\n"
+            ),
+        }
+    )
+    assert setter_issues == []

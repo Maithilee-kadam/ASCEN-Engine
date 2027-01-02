@@ -78,13 +78,23 @@ async def proxy_workspace_preview(
     db: Session = Depends(get_db),
 ):
     user_id: Optional[str] = None
-    if authorization and authorization.lower().startswith("bearer "):
+    cookie_tok = request.cookies.get(PREVIEW_SESSION_COOKIE)
+    auth_via_cookie = False
+    if cookie_tok:
+        try:
+            user_id = preview_manager.validate_preview_session(
+                db, raw_token=cookie_tok, workspace_id=workspace_id, service_id=service_id
+            )
+            auth_via_cookie = True
+        except Exception:
+            if not (authorization and authorization.lower().startswith("bearer ")):
+                raise
+    if user_id is None and authorization and authorization.lower().startswith("bearer "):
         user = get_user_from_token(authorization.split(" ", 1)[1].strip(), db)
         user_id = user.id
-    else:
-        cookie_tok = request.cookies.get(PREVIEW_SESSION_COOKIE)
+    if user_id is None:
         user_id = preview_manager.validate_preview_session(
-            db, raw_token=cookie_tok or "", workspace_id=workspace_id, service_id=service_id
+            db, raw_token="", workspace_id=workspace_id, service_id=service_id
         )
 
     ws = workspace_service.get_user_workspace(db, user_id, workspace_id)
@@ -102,6 +112,7 @@ async def proxy_workspace_preview(
         query_string=request.url.query,
         headers=dict(request.headers),
         body=body,
+        forward_auth_header=auth_via_cookie,
     )
     return Response(content=content, status_code=status_code, headers=resp_headers)
 
@@ -153,14 +164,27 @@ async def proxy_workspace_live_port(
     db: Session = Depends(get_db),
 ):
     user_id: Optional[str] = None
-    if authorization and authorization.lower().startswith("bearer "):
+    cookie_tok = request.cookies.get(PREVIEW_SESSION_COOKIE)
+    auth_via_cookie = False
+    if cookie_tok:
+        try:
+            user_id = preview_manager.validate_live_port_session(
+                db,
+                raw_token=cookie_tok,
+                workspace_id=workspace_id,
+                container_port=container_port,
+            )
+            auth_via_cookie = True
+        except Exception:
+            if not (authorization and authorization.lower().startswith("bearer ")):
+                raise
+    if user_id is None and authorization and authorization.lower().startswith("bearer "):
         user = get_user_from_token(authorization.split(" ", 1)[1].strip(), db)
         user_id = user.id
-    else:
-        cookie_tok = request.cookies.get(PREVIEW_SESSION_COOKIE)
+    if user_id is None:
         user_id = preview_manager.validate_live_port_session(
             db,
-            raw_token=cookie_tok or "",
+            raw_token="",
             workspace_id=workspace_id,
             container_port=container_port,
         )
@@ -180,5 +204,6 @@ async def proxy_workspace_live_port(
         query_string=request.url.query,
         headers=dict(request.headers),
         body=body,
+        forward_auth_header=auth_via_cookie,
     )
     return Response(content=content, status_code=status_code, headers=resp_headers)

@@ -252,6 +252,13 @@ def test_service_manager_missing_dependency_helpers(tmp_path):
     assert "python-multipart" in req.read_text(encoding="utf-8").splitlines()
     # Idempotent
     assert _append_missing_dependency_to_manifest(tmp_path, "backend", "python", "python-multipart") is None
+    # Local Python package/module must never be added as a PyPI dependency
+    (be_dir / "app").mkdir()
+    (be_dir / "config.py").write_text("X = 1\n", encoding="utf-8")
+    assert _append_missing_dependency_to_manifest(tmp_path, "backend", "python", "app") is None
+    assert _append_missing_dependency_to_manifest(tmp_path, "backend", "python", "config") is None
+    assert "app" not in req.read_text(encoding="utf-8").splitlines()
+    assert "config" not in req.read_text(encoding="utf-8").splitlines()
     # Path traversal rejected
     assert _append_missing_dependency_to_manifest(tmp_path, "../outside", "python", "python-multipart") is None
     # Node package.json support

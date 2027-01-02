@@ -212,7 +212,7 @@ _MODULE_STOPWORDS: set[str] = {
     "statistics", "statistic", "stats", "list", "lists", "detail", "details",
     "info", "information", "manager", "panel", "section", "screen", "tool",
     "submit", "status", "button", "buttons", "dropdown", "checkbox", "toggle",
-    "placeholder", "tooltip", "spinner", "loading", "chip", "chips", "badge",
+    "placeholder", "tooltip", "spinner", "loading", "chip", "chips", "badge", "quality", "rule", "rules",
     "confirm", "forgot", "remember", "welcome",
     "aesthetic", "aesthetics", "typography", "font", "fonts", "typeface",
     "micro", "interaction", "interactions", "microinteraction", "microinteractions",
@@ -247,7 +247,7 @@ _NON_MODULE_SECTION_RE = re.compile(
     r"visual\s+(?:design|style|hierarchy|guidelines?)|"
     r"ui\s*/\s*ux(?:\s+(?:guidelines?|requirements?|design|polish))?|"
     r"styling(?:\s+requirements?)?|typography|aesthetics?|color\s+palette|"
-    r"polish(?:\s+requirements?)?|quality\s+requirements?|"
+    r"polish(?:\s+requirements?)?|(?:backend|frontend|ui|code)?\s*quality(?:\s+requirements?)?|"
     r"non[\s-]?functional\s+requirements?|technical\s+requirements?|"
     r"accessibility(?:\s+requirements?)?|constraints?|guidelines?|rules?|"
     r"tech(?:nology)?\s+stack|animations?\s*(?:&|and)\s*motion"
@@ -1525,6 +1525,12 @@ def parse_multi_file_output_detailed(
                 )
                 continue
             logger.warning(f"Project parser saw duplicate file block for {rel!r}; keeping latest section.")
+        if not raw_path.lower().endswith((".md", ".markdown")):
+            lines = clean_body.rstrip().splitlines()
+            while lines and lines[-1].strip() == "```":
+                lines.pop()
+                stripped_fence = True
+            clean_body = "\n".join(lines)
         result.files[rel] = clean_body.rstrip() + "\n"
         if stripped_fence and rel not in result.stripped_fences:
             result.stripped_fences.append(rel)
@@ -5824,8 +5830,13 @@ def get_stack_rules(
             "- Use normal ES module imports and declare every dependency in `frontend/package.json`.\n"
             "- Every relative import MUST resolve to an exact file you output.\n"
             "- Mount `<BrowserRouter>` ONLY ONCE (in `main.jsx` OR `App.jsx`, NEVER nested in both).\n"
-            "- Include a navigation bar (`<Link>`/`<NavLink>`) connecting ALL pages, and wire every page into `<Routes>`.\n"
+            "- Include a navigation bar with real `<Link>`/`<NavLink>` (or working state/route buttons) connecting ALL pages, and wire every page into `<Routes>`. NEVER render literal `&lt;Link&gt;`/`&lt;NavLink&gt;` text or analyzer-cheat comments.\n"
             "- Never hardcode `dummy-token`, `mock-token`, or fake auth; login forms must call the real auth API and logout must clear auth state.\n"
+            "- Use ONE consistent `localStorage` key (e.g., `access_token`) across `api.js` and auth context, and export `{ user, token, loading, login, logout }` from auth context.\n"
+            "- Match every `services/api.js` function signature (object vs positional parameters) EXACTLY in all pages/components (e.g., if `login({ email, password })`, always pass an object).\n"
+            "- When `services/api.js` already unwraps `response.data`, callers MUST use the returned value directly (NEVER access `res.data` again), pass scalar values when a service wraps `{ quantity }` or expects a plain string like `getAll(search)`, and let `login()`/`register()` throw on failure (or check return value) before calling `navigate('/')`.\n"
+            "- Every form's `<input>`/`<select>` fields and `<button type=\"submit\">` MUST be rendered INSIDE its visible `<form onSubmit={...}>` (NEVER inside a hidden form).\n"
+            "- Match starter UI component props EXACTLY (e.g., `<StatCard label=\"...\" value=\"...\" subtitle=\"...\" accent=\"...\" />`).\n"
             "- Include reusable components, pages, API service layer matching the backend contract, and loading/empty/error states.\n"
             f"{style_rule}"
             f"{ui_rules}"
@@ -5834,11 +5845,19 @@ def get_stack_rules(
         )
 
     # Single-stack / general project rules
+    fe_kind = str(stack.get("frontend") or "").lower()
+    single_ui_rules = ""
+    if fe_kind in ("react", "react-vite", "nextjs", "vite", "react-native", "expo"):
+        from app.agent.ui_design_system import build_ui_enhancement_rules
+
+        tw = _stack_uses_tailwind(stack) if use_tailwind is None else bool(use_tailwind)
+        single_ui_rules = build_ui_enhancement_rules(goal, stack, use_tailwind=tw)
     return (
         "- Choose the idiomatic folder structure, language, dependencies, config files, tests, and `.env.example` "
         "matching the user's request.\n"
         "- If Python: include `requirements.txt`, modular code, and pytest tests.\n"
         "- If JS/TS/React/Vite/Next/Vue/Angular: include `package.json` and NEVER use CDN React/Babel imports.\n"
+        f"{single_ui_rules}"
         "- If AI/ML or RAG: include clean data loading/preprocessing, training or indexing pipeline, inference/query module, and tests.\n"
         "- Never hardcode secrets. Zero TODOs or placeholder stubs.\n"
     )
@@ -5883,7 +5902,7 @@ def build_single_project_prompt(goal: str, stack: dict[str, Any], plan_text: str
         "- Prefix EVERY file with:\n"
         "=== FILE: relative/path.ext ===\n"
         "```lang\n<complete working code>\n```\n"
-        f"{get_stack_rules(stack, 'project')}"
+        f"{get_stack_rules(stack, 'project', goal=goal)}"
     )
 
 
@@ -6356,10 +6375,27 @@ def validate_frontend_runtime_and_styling(
     )
     total_pages = max(len(page_files), len(requested_pages or []))
     if total_pages > 2 and js_files:
-        all_js_text = "\n".join(js_files.values())
+        def _strip_js_comments(src_text: str) -> str:
+            no_block = re.sub(r"/\*[\s\S]*?\*/", " ", src_text or "")
+            return re.sub(r"(?<!:)//[^\n]*", " ", no_block)
+
+        escaped_nav_cheat = sorted(
+            p for p, c in js_files.items()
+            if re.search(r"&lt;\s*/?\s*(?:Link|NavLink)\b", c or "")
+        )
+        if escaped_nav_cheat:
+            _add(
+                "navigation_no_escaped_tags",
+                "navigation",
+                escaped_nav_cheat,
+                "FAIL",
+                f"Rendered literal escaped '&lt;Link&gt;'/'&lt;NavLink&gt;' text in {', '.join(escaped_nav_cheat[:4])}. Use real React Router components or clean buttons.",
+            )
+        cleaned_js_map = {p: _strip_js_comments(c) for p, c in js_files.items()}
+        all_js_text = "\n".join(cleaned_js_map.values())
         nav_link_count = len(re.findall(r"<\s*(?:Link|NavLink)\b", all_js_text))
         page_nav_files = [
-            p for p, c in js_files.items()
+            p for p, c in cleaned_js_map.items()
             if re.search(r"<\s*(?:Link|NavLink)\b", c) or re.search(r"\bnavigate\s*\(", c)
         ]
         # Exclude login-only redirect so a Login navigate('/dashboard') doesn't mask missing app navigation

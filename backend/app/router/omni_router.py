@@ -33,6 +33,7 @@ from app.router.token_budget import (
 )
 from app.security.api_keys import (
     clear_dynamic_key_cooldowns,
+    get_dynamic_key_cooldown,
     get_effective_key_source,
     is_capability_allowed_for_provider,
     is_provider_enabled,
@@ -87,11 +88,51 @@ def clear_cooldowns() -> None:
     clear_dynamic_key_cooldowns()
 
 
+def _is_key_auth_error(exc: Exception) -> bool:
+    code = str(getattr(exc, "error_code", "") or "").lower()
+    return code in ("auth_error", "invalid_api_key", "unauthorized", "forbidden")
+
+
 def _is_key_rotatable_error(exc: Exception) -> bool:
     if isinstance(exc, ProviderRateLimitError):
         return True
     code = str(getattr(exc, "error_code", "") or "").lower()
     return code in ("auth_error", "invalid_api_key", "unauthorized", "quota_exhausted", "rate_limit", "forbidden")
+
+
+def _should_cooldown_dynamic_key(exc: Exception, *, has_more_keys: bool) -> bool:
+    """Decide whether an error should cool down the entire dynamic API key.
+
+    A single-model rate limit or daily quota exhaustion (scope_provider=False)
+    must NOT poison a user's only API key and block every other model on that
+    provider. Only cool down the key when:
+    - the key itself failed authentication/authorization, OR
+    - the provider explicitly scoped the rate limit across the whole provider/pool, OR
+    - another key is available for immediate rotation.
+    """
+    if not _is_key_rotatable_error(exc):
+        return False
+    if _is_key_auth_error(exc):
+        return True
+    if isinstance(exc, ProviderRateLimitError):
+        return bool(exc.scope_provider) or has_more_keys
+    return has_more_keys
+
+
+def _classify_cooled_keys(provider: str, user_id: Optional[str], capability: Optional[str]) -> tuple[bool, bool]:
+    """Returns (has_daily_quota_cooldown, has_rate_limit_cooldown) across cooled dynamic keys."""
+    saw_daily = False
+    saw_rate = False
+    for kid in list_active_dynamic_key_ids(provider, user_id=user_id, capability=capability, include_cooled=True):
+        cd = get_dynamic_key_cooldown(kid)
+        if not cd:
+            continue
+        _, reason = cd
+        if reason == "daily_quota":
+            saw_daily = True
+        else:
+            saw_rate = True
+    return saw_daily, saw_rate
 
 
 def _key_candidates_for_provider(provider: str, user_id: Optional[str], capability: Optional[str] = None) -> list[Optional[str]]:
@@ -259,6 +300,28 @@ class OmniRouter:
             internal_detail=f"No configured hosted provider available for capability={capability}."
         )
 
+    def _raise_when_no_attempts(
+        self,
+        capability: str,
+        *,
+        had_quota_exhausted: bool,
+        had_rate_limited: bool,
+        default_detail: str,
+    ) -> None:
+        if had_quota_exhausted:
+            raise QuotaExhaustedError(
+                internal_detail=f"All eligible providers skipped due to quota exhaustion for capability={capability}. {default_detail}"
+            )
+        if had_rate_limited:
+            raise AllProvidersFailedError(
+                message=(
+                    "All available AI services are temporarily busy due to rate limits. "
+                    "Please try again shortly."
+                ),
+                internal_detail=f"All eligible providers skipped due to rate-limit cooldown for capability={capability}. {default_detail}",
+            )
+        raise AllProvidersFailedError(internal_detail=default_detail)
+
     async def route_chat(
         self,
         db: Session,
@@ -339,6 +402,9 @@ class OmniRouter:
                 was_fallback = idx > 0
                 key_candidates = _key_candidates_for_provider(cfg.provider, user_id, capability)
                 if not key_candidates:
+                    cd_daily, cd_rate = _classify_cooled_keys(cfg.provider, user_id, capability)
+                    had_quota_exhausted = had_quota_exhausted or cd_daily
+                    had_rate_limited = had_rate_limited or cd_rate
                     logger.info(
                         f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: all active API keys on cooldown."
                     )
@@ -405,7 +471,7 @@ class OmniRouter:
                             raise
                         except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
                             last_error = exc
-                            if active_key_id and _is_key_rotatable_error(exc):
+                            if active_key_id and _should_cooldown_dynamic_key(exc, has_more_keys=has_more_keys):
                                 ttl = (
                                     (exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0))
                                     if isinstance(exc, ProviderRateLimitError)
@@ -483,6 +549,13 @@ class OmniRouter:
                     if not (active_key_id and has_more_keys and _is_key_rotatable_error(last_error)):
                         break
 
+            if attempt_num == 0 and last_error is None:
+                self._raise_when_no_attempts(
+                    capability,
+                    had_quota_exhausted=had_quota_exhausted,
+                    had_rate_limited=had_rate_limited,
+                    default_detail=f"All {max_attempts} candidates skipped for {capability}.",
+                )
             raise AllProvidersFailedError(
                 internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
             )
@@ -547,6 +620,9 @@ class OmniRouter:
                 was_fallback = idx > 0
                 key_candidates = _key_candidates_for_provider(cfg.provider, user_id, capability)
                 if not key_candidates:
+                    cd_daily, cd_rate = _classify_cooled_keys(cfg.provider, user_id, capability)
+                    had_quota_exhausted = had_quota_exhausted or cd_daily
+                    had_rate_limited = had_rate_limited or cd_rate
                     continue
                 for k_idx, active_key_id in enumerate(key_candidates):
                     key_is_fallback = was_fallback or k_idx > 0
@@ -596,7 +672,7 @@ class OmniRouter:
                         raise
                     except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
                         last_error = exc
-                        if active_key_id and _is_key_rotatable_error(exc):
+                        if active_key_id and _should_cooldown_dynamic_key(exc, has_more_keys=has_more_keys):
                             ttl = (
                                 (exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0))
                                 if isinstance(exc, ProviderRateLimitError)
@@ -655,6 +731,13 @@ class OmniRouter:
                             continue
                         break
 
+            if last_error is None:
+                self._raise_when_no_attempts(
+                    capability,
+                    had_quota_exhausted=had_quota_exhausted,
+                    had_rate_limited=had_rate_limited,
+                    default_detail=f"All streaming candidates skipped for {capability}.",
+                )
             raise AllProvidersFailedError(
                 internal_detail=f"All streaming candidates failed for {capability}. Last: {last_error}"
             )
@@ -748,6 +831,9 @@ class OmniRouter:
                 was_fallback = idx > 0
                 key_candidates = _key_candidates_for_provider(cfg.provider, user_id, capability)
                 if not key_candidates:
+                    cd_daily, cd_rate = _classify_cooled_keys(cfg.provider, user_id, capability)
+                    had_quota_exhausted = had_quota_exhausted or cd_daily
+                    had_rate_limited = had_rate_limited or cd_rate
                     continue
                 for k_idx, active_key_id in enumerate(key_candidates):
                     key_is_fallback = was_fallback or k_idx > 0
@@ -810,7 +896,7 @@ class OmniRouter:
                         raise
                     except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
                         last_error = exc
-                        if active_key_id and _is_key_rotatable_error(exc):
+                        if active_key_id and _should_cooldown_dynamic_key(exc, has_more_keys=has_more_keys):
                             ttl = (
                                 (exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0))
                                 if isinstance(exc, ProviderRateLimitError)
@@ -878,6 +964,13 @@ class OmniRouter:
                     error_code="tools_not_supported",
                     internal_detail=f"All tool-capable candidates lacked tool support for {capability}.",
                     retryable=False,
+                )
+            if attempt_num == 0 and last_error is None:
+                self._raise_when_no_attempts(
+                    capability,
+                    had_quota_exhausted=had_quota_exhausted,
+                    had_rate_limited=had_rate_limited,
+                    default_detail=f"All {len(tool_candidates)} tool-capable candidates skipped for {capability}.",
                 )
             raise AllProvidersFailedError(
                 internal_detail=f"All {len(tool_candidates)} tool-capable candidates failed for {capability}. Last: {last_error}"

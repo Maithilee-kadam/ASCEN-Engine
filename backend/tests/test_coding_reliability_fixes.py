@@ -231,3 +231,78 @@ async def test_coding_loop_warns_on_dup_streak_and_fails_on_stall(
     assert "repeated identical tool calls" in (task_row.error_message or "")
     assert task_row.result_data["stopped_on_duplicate_calls"] is True
     assert all(st != "completed" for st in result["phase_state"].values())
+
+
+@pytest.mark.asyncio
+async def test_coding_loop_stops_repeated_distinct_search_code_queries(
+    client, db_session, restore_providers, tmp_path: Path, monkeypatch
+):
+    import io
+    import zipfile
+    from tests.conftest import register_and_login
+
+    monkeypatch.setattr(get_settings(), "STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setattr(universal_verifier, "runner", MockDockerRunner(available=False))
+
+    headers, _ = register_and_login(client, "search-loop@example.com", "SearchLoop")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo/app.py", "THEME = 'light'\n")
+    buf.seek(0)
+    resp = client.post(
+        "/api/v1/workspaces/upload-zip",
+        headers=headers,
+        data={"name": "search-ws"},
+        files={"file": ("demo.zip", buf, "application/zip")},
+    )
+    assert resp.status_code == 201, resp.text
+    user = db_session.query(User).filter(User.email == "search-loop@example.com").first()
+    ws = workspace_service.get_user_workspace(db_session, user.id, resp.json()["id"])
+
+    warn_hints: list[str] = []
+    limit_notices = 0
+
+    class SearchChurnProvider(MockAIProvider):
+        def __init__(self):
+            super().__init__("gemini", configured=True)
+            self.supports_tools = True
+            self.step = 0
+
+        async def generate_with_tools(self, messages, tools, model_id, timeout_seconds=45.0, temperature=0.2, max_tokens=2048):
+            nonlocal limit_notices
+            for m in messages:
+                if m.role == "user" and "Stop doing exploratory keyword searches" in (m.content or ""):
+                    warn_hints.append(m.content)
+                for tr in m.tool_results or []:
+                    if isinstance(tr.content, dict) and tr.content.get("search_limit_reached"):
+                        limit_notices += 1
+            self.step += 1
+            return ProviderChatResponse(
+                content="",
+                provider="gemini",
+                model_id=model_id,
+                tool_calls=[
+                    ToolCall(
+                        id=f"search_{self.step}",
+                        name="search_code",
+                        arguments={"query": f"theme_token_{self.step}"},
+                    )
+                ],
+            )
+
+    restore_providers.register(SearchChurnProvider())
+    restore_providers.register(MockAIProvider("openrouter", configured=False))
+    restore_providers.register(MockAIProvider("huggingface", configured=False))
+    restore_providers.register(MockAIProvider("cohere", configured=False))
+
+    loop = CodingAgentLoop(router=OmniRouter(registry=restore_providers))
+    result = await loop.run(
+        db_session,
+        ws=ws,
+        user_id=user.id,
+        instruction="change theme of ui",
+    )
+    assert warn_hints, "Expected warning after hitting search_code warn threshold"
+    assert limit_notices > 0, "Expected search_limit_reached block after 8 distinct searches"
+    assert result["status"] == "failed"
+    assert result["turns_used"] == 11  # 8 searches + 3 blocked retries, far below 24-turn limit

@@ -640,3 +640,78 @@ def test_verify_preview_health_auto_unwraps_aliased_nested_router(client, db_ses
     assert "BrowserRouter as Router" not in updated_files[app_key]
     assert "<Router>" not in updated_files[app_key]
     assert "basename=" in updated_files[main_key]
+
+
+def test_preview_proxy_forwards_app_auth_only_for_cookie_sessions(client, db_session):
+    headers, ws_id = _register_and_upload(client, "p3authfwd@example.com", {"index.html": "<h1>Auth</h1>"})
+    ws = db_session.query(CodeWorkspace).filter(CodeWorkspace.id == ws_id).first()
+    svc = _seed_running_service(
+        db_session, ws_id=ws.id, user_id=ws.user_id, service_name="frontend", subdir="frontend",
+        runtime="node", host_port=45455, container_port=5173,
+    )
+    sess_res = client.post(f"/api/v1/workspaces/{ws_id}/previews/{svc.id}/session", headers=headers)
+    assert sess_res.status_code == 200
+    cookie_val = sess_res.cookies["ascen_preview_session"]
+
+    captured_headers: list[dict] = []
+
+    async def _fake_request(**kwargs):
+        captured_headers.append({k.lower(): v for k, v in (kwargs.get("headers") or {}).items()})
+        return MagicMock(status_code=200, headers={"content-type": "application/json"}, content=b"{}")
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.request = AsyncMock(side_effect=_fake_request)
+
+    with patch("app.sandbox.preview_manager.httpx.AsyncClient", return_value=mock_client):
+        # 1. Cookie session: app's own Bearer JWT is forwarded to container
+        r1 = client.get(
+            f"/api/v1/workspaces/{ws_id}/preview/{svc.id}/api/cart",
+            cookies={"ascen_preview_session": cookie_val},
+            headers={"Authorization": "Bearer app-user-jwt-123"},
+        )
+        assert r1.status_code == 200
+        assert captured_headers[0].get("authorization") == "Bearer app-user-jwt-123"
+
+        # 2. Ascen Bearer JWT without preview cookie: Ascen's JWT is NEVER forwarded
+        client.cookies.clear()
+        r2 = client.get(
+            f"/api/v1/workspaces/{ws_id}/preview/{svc.id}/api/cart",
+            headers=headers,
+        )
+        assert r2.status_code == 200
+        assert "authorization" not in captured_headers[1]
+
+
+def test_verify_preview_health_flags_vite_proxy_econnrefused_when_backend_running(client, db_session):
+    headers, ws_id = _register_and_upload(client, "p3proxyerr@example.com", {
+        "frontend/package.json": '{"name":"fe","dependencies":{"react":"^18.3.1"}}',
+        "frontend/src/main.jsx": "export const ok = true;\n",
+    })
+    ws = db_session.query(CodeWorkspace).filter(CodeWorkspace.id == ws_id).first()
+    _seed_running_service(
+        db_session, ws_id=ws.id, user_id=ws.user_id, service_name="backend", subdir="backend",
+        runtime="python", host_port=45460, container_port=8000,
+    )
+    fe_svc = _seed_running_service(
+        db_session, ws_id=ws.id, user_id=ws.user_id, service_name="frontend", subdir="frontend",
+        runtime="node", host_port=45461, container_port=3000,
+    )
+    ok_resp = MagicMock(status_code=200)
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=ok_resp)
+
+    vite_logs = "12:20:05 PM [vite] http proxy error: /api/auth/login\nAggregateError [ECONNREFUSED]:\n"
+    with patch.object(service_manager, "check_health", new=AsyncMock(return_value={"status": "running", "health_status": "healthy"})), \
+         patch.object(service_manager, "get_logs", new=AsyncMock(return_value={"id": fe_svc.id, "status": "running", "logs": vite_logs})), \
+         patch("app.sandbox.preview_manager.httpx.AsyncClient", return_value=mock_client):
+        ver = client.post(f"/api/v1/workspaces/{ws_id}/previews/{fe_svc.id}/verify", headers=headers)
+
+    assert ver.status_code == 200, ver.text
+    vdata = ver.json()
+    assert vdata["verified"] is False
+    assert vdata["health_status"] == "unhealthy"
+    assert "VITE_API_PROXY_TARGET" in (vdata.get("error_message") or "")

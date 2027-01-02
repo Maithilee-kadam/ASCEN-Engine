@@ -371,9 +371,13 @@ def test_missing_provider_usage_stays_unavailable_not_zero(client, restore_provi
 
 
 def test_dynamic_model_routing_live_usage_and_active_highlight(client, restore_providers):
+    from app.core.config import get_settings
+
+    or_chat_model = get_settings().OPENROUTER_FREE_CHAT_MODEL
+    gem_chat_model = get_settings().GEMINI_FREE_CHAT_MODEL
     clear_context_limit_cache()
-    set_cached_context_limit("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free", 131072)
-    set_cached_context_limit("gemini", "gemini-3.1-flash-lite", 1048576)
+    set_cached_context_limit("openrouter", or_chat_model, 131072)
+    set_cached_context_limit("gemini", gem_chat_model, 1048576)
 
     class FailoverSwitchOpenRouter(MockAIProvider):
         def __init__(self):
@@ -480,13 +484,14 @@ def test_dynamic_model_routing_live_usage_and_active_highlight(client, restore_p
 
 def test_colour_coded_model_availability_statuses(client, db_session, restore_providers):
     from datetime import datetime, timezone
+    from app.core.config import get_settings
     from app.database.models import UsageRecord
     from app.router.omni_router import clear_cooldowns, mark_cooldown
 
     clear_cooldowns()
     clear_context_limit_cache()
-    set_cached_context_limit("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free", 1000000)
-    set_cached_context_limit("gemini", "gemini-3.1-flash-lite", 1048576)
+    set_cached_context_limit("openrouter", get_settings().OPENROUTER_FREE_CHAT_MODEL, 1000000)
+    set_cached_context_limit("gemini", get_settings().GEMINI_FREE_CHAT_MODEL, 1048576)
 
     restore_providers.register(MockAIProvider("openrouter", configured=True))
     restore_providers.register(MockAIProvider("gemini", configured=True))

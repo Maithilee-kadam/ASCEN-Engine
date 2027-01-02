@@ -725,10 +725,41 @@ class PreviewManager:
                                 fe_err = _check_frontend_static_blockers(db, ws_row, row.subdir or ".")
                             if not fe_err:
                                 try:
+                                    since_iso: Optional[str] = None
+                                    if getattr(row, "started_at", None) is not None:
+                                        st = row.started_at
+                                        since_iso = (
+                                            st.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+                                            if st.tzinfo is None
+                                            else st.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                                        )
                                     log_res = await service_manager.get_logs(
-                                        db, user_id=user_id, workspace_id=ws_id, service_id=svc_id, tail=80
+                                        db,
+                                        user_id=user_id,
+                                        workspace_id=ws_id,
+                                        service_id=svc_id,
+                                        tail=80,
+                                        since=since_iso,
                                     )
                                     fe_err = _extract_fatal_frontend_log_error(str((log_res or {}).get("logs") or ""))
+                                    if not fe_err:
+                                        logs_clean = re.sub(r"\x1b\[[0-9;]*m", "", str((log_res or {}).get("logs") or ""))
+                                        if "http proxy error:" in logs_clean.lower() and "econnrefused" in logs_clean.lower():
+                                            running_be = (
+                                                db.query(WorkspaceServiceInstance)
+                                                .filter(
+                                                    WorkspaceServiceInstance.workspace_id == ws_id,
+                                                    WorkspaceServiceInstance.id != row.id,
+                                                    WorkspaceServiceInstance.status == "running",
+                                                )
+                                                .all()
+                                            )
+                                            if any(
+                                                (b.service_name or "").lower() in ("backend", "api", "server")
+                                                or (b.runtime or "").lower() in ("python", "java", "go", "rust", "dotnet", "php")
+                                                for b in running_be
+                                            ):
+                                                fe_err = "Vite API proxy cannot reach running backend (ECONNREFUSED — check VITE_API_PROXY_TARGET and restart frontend)."
                                 except Exception:
                                     fe_err = None
                             if fe_err:
@@ -1089,6 +1120,7 @@ class PreviewManager:
         query_string: str = "",
         headers: Optional[dict[str, str]] = None,
         body: bytes = b"",
+        forward_auth_header: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
         ws_id = validate_safe_id(workspace_id, "workspace_id")
         svc_id = validate_safe_id(service_id, "service_id")
@@ -1115,9 +1147,16 @@ class PreviewManager:
         if query_string:
             target_url = f"{target_url}?{query_string}"
 
+        # Only forward the app's own Authorization header when the Ascen proxy itself
+        # authenticated via the HttpOnly preview session cookie (never leak Ascen's JWT).
+        drop_headers = (
+            _HOP_BY_HOP_HEADERS - {"authorization"}
+            if forward_auth_header
+            else _HOP_BY_HOP_HEADERS
+        )
         fwd_headers = {
             k: v for k, v in (headers or {}).items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
+            if k.lower() not in drop_headers
         }
 
         async with httpx.AsyncClient(
@@ -1193,6 +1232,7 @@ class PreviewManager:
         query_string: str = "",
         headers: Optional[dict[str, str]] = None,
         body: bytes = b"",
+        forward_auth_header: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
         ws_id = validate_safe_id(workspace_id, "workspace_id")
         port = int(container_port)
@@ -1206,9 +1246,14 @@ class PreviewManager:
         if query_string:
             target_url = f"{target_url}?{query_string}"
 
+        drop_headers = (
+            _HOP_BY_HOP_HEADERS - {"authorization"}
+            if forward_auth_header
+            else _HOP_BY_HOP_HEADERS
+        )
         fwd_headers = {
             k: v for k, v in (headers or {}).items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
+            if k.lower() not in drop_headers
         }
 
         async with httpx.AsyncClient(

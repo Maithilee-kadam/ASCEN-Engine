@@ -1760,6 +1760,35 @@ class AutonomousAgentEngine:
             )
 
         active_max_files = _active_batch_limit()
+        # Pre-seed zero-dep React Bits & gluestack web starter components BEFORE frontend batches run
+        # so the LLM sees their exact paths and exported props while writing pages.
+        fe_kind_hint = str(stack_hint.get("frontend") or "").lower()
+        if side == "frontend" or (
+            side == "project" and fe_kind_hint in ("react", "react-vite", "nextjs", "vite")
+        ):
+            from app.agent.ui_design_system import (
+                GLUESTACK_COMPONENTS_JSX,
+                detect_ui_library_preference,
+                get_curated_ui_components,
+            )
+
+            if detect_ui_library_preference(cleaned_goal, stack_hint)["use_reactbits_patterns"]:
+                fe_root = "frontend" if (stack_hint.get("has_backend") or side == "frontend") else ""
+                starter_prefix = f"{fe_root}/" if fe_root else ""
+                preseeded: dict[str, str] = {}
+                for rel_p, body in get_curated_ui_components(fe_root).items():
+                    if rel_p not in staging.files:
+                        preseeded[rel_p] = body
+                gs_path = f"{starter_prefix}src/components/gluestack/index.jsx"
+                if gs_path not in staging.files:
+                    preseeded[gs_path] = GLUESTACK_COMPONENTS_JSX
+                if preseeded:
+                    staging.stage_and_merge(
+                        task_id=f"{task_obj.id}:ui_starters",
+                        candidate_files=preseeded,
+                        allow_overwrite_other_task=False,
+                        source_batch="ui_starters",
+                    )
         batches = plan_generation_batches(bp, side, max_files=active_max_files)
         all_target_paths = [p for b in batches for p in (b.get("target_files") or [])]
         step_outputs: list[str] = []
@@ -2298,6 +2327,8 @@ class AutonomousAgentEngine:
         # Auto-inject official React Bits registry/components + gluestack-inspired CSS tokens
         from app.agent.ui_design_system import inject_ui_starter_files
         from app.sandbox.universal_verifier import (
+            ensure_fastapi_single_prefix,
+            ensure_js_service_export_aliases,
             ensure_nextjs_use_client,
             ensure_preview_router_basename,
             ensure_python_declared_extras,
@@ -2317,6 +2348,10 @@ class AutonomousAgentEngine:
         auto_fixed_paths: list[str] = list(ui_changed_paths)
         merged_files, added_py_extras = ensure_python_declared_extras(merged_files)
         auto_fixed_paths.extend(note.split(":", 1)[0] for note in added_py_extras)
+        merged_files, fa_prefix_fixed = ensure_fastapi_single_prefix(merged_files)
+        auto_fixed_paths.extend(fa_prefix_fixed)
+        merged_files, js_alias_fixed = ensure_js_service_export_aliases(merged_files)
+        auto_fixed_paths.extend(js_alias_fixed)
         merged_files, vite_fixed = ensure_vite_proxy_env_target(merged_files)
         auto_fixed_paths.extend(vite_fixed)
         merged_files, router_fixed = ensure_single_react_router(merged_files)
@@ -2549,6 +2584,8 @@ class AutonomousAgentEngine:
                         if before_rep_ui.get(p) != content
                     ]
                     merged_files, rep_py_extras = ensure_python_declared_extras(merged_files)
+                    merged_files, rep_fa_prefix_fixed = ensure_fastapi_single_prefix(merged_files)
+                    merged_files, rep_js_alias_fixed = ensure_js_service_export_aliases(merged_files)
                     merged_files, rep_vite_fixed = ensure_vite_proxy_env_target(merged_files)
                     merged_files, rep_router_fixed = ensure_single_react_router(merged_files)
                     merged_files, rep_basename_fixed = ensure_preview_router_basename(merged_files)
@@ -2557,6 +2594,8 @@ class AutonomousAgentEngine:
                         dict.fromkeys(
                             rep_ui_paths
                             + [note.split(":", 1)[0] for note in rep_py_extras]
+                            + rep_fa_prefix_fixed
+                            + rep_js_alias_fixed
                             + rep_vite_fixed
                             + rep_router_fixed
                             + rep_basename_fixed

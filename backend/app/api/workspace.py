@@ -298,7 +298,24 @@ async def _handle_run_project_chat_intent(
     errors_out: list[str] = list(plan.get("errors") or [])
     skipped_services: list[str] = []
     if avail.get("available"):
-        for svc in plan.get("services") or []:
+        planned_services = list(plan.get("services") or [])
+        # Prepare non-frontend services (db/backend) before frontend so approval cards follow startup order
+        planned_services.sort(key=lambda s: 1 if s.get("project_type") == "frontend" else 0)
+        be_planned = next(
+            (
+                s for s in planned_services
+                if s.get("project_type") == "backend"
+                and s.get("service_name")
+                and s.get("container_port")
+            ),
+            None,
+        )
+        backend_proxy_target = (
+            f"http://{be_planned['service_name']}:{int(be_planned['container_port'])}"
+            if be_planned is not None
+            else None
+        )
+        for svc in planned_services:
             if not svc.get("executable") or not svc.get("preview_supported") or not svc.get("start_command"):
                 svc_label = svc.get("service_name") or svc.get("app_root") or "service"
                 if not svc.get("executable"):
@@ -318,6 +335,13 @@ async def _handle_run_project_chat_intent(
             cmd = svc["start_command"]
             if deps.get("install_command") and deps.get("requires_network_approval"):
                 cmd = f"{deps['install_command']} && {cmd}"
+            svc_extra_env = dict(svc.get("safe_env") or {})
+            if (
+                backend_proxy_target
+                and svc.get("project_type") == "frontend"
+                and svc.get("runtime") in ("node", "javascript")
+            ):
+                svc_extra_env.setdefault("VITE_API_PROXY_TARGET", backend_proxy_target)
             try:
                 pending = await service_manager.start_service(
                     db,
@@ -331,7 +355,7 @@ async def _handle_run_project_chat_intent(
                     allow_inter_service_network=True,
                     allow_outbound_network=True,
                     allow_loopback_preview=True,
-                    extra_env=svc.get("safe_env") or {},
+                    extra_env=svc_extra_env,
                     approved=False,
                 )
                 pending_count += 1
@@ -356,7 +380,7 @@ async def _handle_run_project_chat_intent(
                     allow_inter_service_network=True,
                     allow_outbound_network=True,
                     allow_loopback_preview=True,
-                    extra_env=svc.get("safe_env") or {},
+                    extra_env=svc_extra_env,
                 ).model_dump())
             except Exception as exc:
                 errors_out.append(f"{svc['service_name']}: {exc}")

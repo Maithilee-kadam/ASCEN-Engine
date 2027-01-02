@@ -836,7 +836,11 @@ def inject_ui_starter_files(
     prefix = f"{fe_root}/" if fe_root else ""
     pkg_key = f"{prefix}package.json"
     css_key_check = f"{prefix}src/index.css"
-    css_uses_tw = "@tailwind" in (out.get(css_key_check) or "").lower()
+    css_raw_check = out.get(css_key_check) or ""
+    css_uses_tw = (
+        "@tailwind" in css_raw_check.lower()
+        or bool(re.search(r"""@import\s+["']tailwindcss(?:/[^"']*)?["']""", css_raw_check, re.IGNORECASE))
+    )
     jsx_tw_hits = detect_jsx_tailwind_usage(
         {k: v for k, v in out.items() if (not prefix or k.startswith(prefix))}
     )
@@ -960,15 +964,32 @@ def inject_ui_starter_files(
                 if idx != -1:
                     snippet = snippet[idx:].lstrip()
             updated_css = updated_css.rstrip() + "\n\n/* ASCEN React Bits + gluestack-inspired UI utilities */\n" + snippet
-        if ".hero-section" not in updated_css and ".auth-form" not in updated_css:
+        if ".gs-button" not in updated_css or ".gs-error-text" not in updated_css:
+            # Always ensure gluestack-ui web primitive classes exist even if the LLM wrote .hero-section/.auth-form.
+            comp_block = UI_COMPONENT_BASE_CSS.strip()
+            if ".hero-section" in updated_css or ".auth-form" in updated_css:
+                gs_marker = "/* gluestack-ui web primitive classes"
+                gs_idx = comp_block.find(gs_marker)
+                comp_block = comp_block[gs_idx:].strip() if gs_idx != -1 else comp_block
             # Add semantic layout/form defaults inside @layer components when Tailwind is active
             # so Tailwind utility classes (e.g. bg-white, px-4) always keep higher specificity.
-            comp_block = UI_COMPONENT_BASE_CSS.strip()
             if "@tailwind" in updated_css.lower() or use_tw:
                 comp_block = f"@layer components {{\n{comp_block}\n}}"
             updated_css = updated_css.rstrip() + "\n\n/* ASCEN gluestack-inspired form/layout defaults */\n" + comp_block + "\n"
-        # Ensure @tailwind directives are ALWAYS at the top when Tailwind is active (from JSX scan or config).
-        if use_tw and "@tailwind" not in updated_css.lower():
+        # Normalize conflicting @tailwind + @import "tailwindcss/..." ordering so PostCSS never fails
+        # with "@import must precede all other statements".
+        has_tw_directive = "@tailwind" in updated_css.lower()
+        has_tw_import = bool(
+            re.search(r"""@import\s+["']tailwindcss(?:/[^"']*)?["']\s*;""", updated_css, re.IGNORECASE)
+        )
+        if has_tw_directive and has_tw_import:
+            updated_css = re.sub(
+                r"""^\s*@import\s+["']tailwindcss(?:/[^"']*)?["']\s*;\s*\r?\n?""",
+                "",
+                updated_css,
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+        elif use_tw and not has_tw_directive and not has_tw_import:
             updated_css = "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n\n" + updated_css.lstrip()
         out[css_key] = updated_css
     else:

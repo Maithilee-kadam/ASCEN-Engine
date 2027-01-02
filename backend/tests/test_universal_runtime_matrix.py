@@ -323,3 +323,145 @@ def test_readiness_fast_fails_when_container_missing_and_returns_log_tail():
         tail = asyncio.run(service_manager._fetch_container_logs_tail("docker", "ascen-svc-logs"))
     assert "ACTUAL_FATAL: uvicorn: not found" in tail
     assert not tail.startswith("HEADER_NOISE")
+
+
+def test_etarget_diagnosis_and_safe_unused_dep_removal(tmp_path):
+    from app.sandbox.service_manager import (
+        _extract_invalid_npm_dependency,
+        _remove_unused_invalid_npm_dependency,
+    )
+
+    sample_logs = (
+        "npm error code ETARGET\n"
+        "npm error notarget No matching version found for metadata@^1.0.0.\n"
+        "npm error notarget In most cases you or one of your dependencies are requesting\n"
+        "npm error notarget a package version that doesn't exist.\n"
+    )
+    diag = diagnose_container_failure(sample_logs, exit_code="1")
+    assert diag["category"] == "invalid_dependency_version"
+    assert diag["auto_recoverable"] is True
+    assert "metadata" in diag["summary"]
+    assert _extract_invalid_npm_dependency(sample_logs) == "metadata"
+    assert (
+        _extract_invalid_npm_dependency(
+            "npm error notarget No matching version found for @my-scope/bad-pkg@^9.9.9."
+        )
+        == "@my-scope/bad-pkg"
+    )
+
+    # Unused hallucinated 'metadata' (only Next.js `export const metadata = {}`) is safely removed
+    pkg_path = tmp_path / "package.json"
+    pkg_path.write_text(
+        json.dumps(
+            {
+                "name": "next-app",
+                "scripts": {"dev": "next dev"},
+                "dependencies": {"next": "^14.2.16", "metadata": "^1.0.0", "react": "^18.3.1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    layout_dir = tmp_path / "src" / "app"
+    layout_dir.mkdir(parents=True)
+    (layout_dir / "layout.tsx").write_text(
+        "export const metadata = { title: 'Demo' };\nexport default function L({ children }) { return children; }\n",
+        encoding="utf-8",
+    )
+    removed = _remove_unused_invalid_npm_dependency(tmp_path, ".", "metadata")
+    assert removed == "package.json"
+    updated = json.loads(pkg_path.read_text(encoding="utf-8"))
+    assert "metadata" not in updated["dependencies"]
+    assert "next" in updated["dependencies"]
+
+    # Referenced dependency must NOT be deleted automatically
+    pkg_path.write_text(
+        json.dumps({"name": "next-app", "dependencies": {"real-pkg": "^9.9.9"}}),
+        encoding="utf-8",
+    )
+    (layout_dir / "page.tsx").write_text(
+        "import x from 'real-pkg';\nexport default function P() { return x; }\n",
+        encoding="utf-8",
+    )
+    assert _remove_unused_invalid_npm_dependency(tmp_path, ".", "real-pkg") is None
+    assert "real-pkg" in json.loads(pkg_path.read_text(encoding="utf-8"))["dependencies"]
+
+
+def test_start_service_auto_recovers_unused_etarget_dep(db_session, tmp_path):
+    u = User(email="etarget@local.test", full_name="ET", password_hash="x", role="user")
+    db_session.add(u)
+    db_session.commit()
+    ws = CodeWorkspace(user_id=u.id, name="etarget-ws")
+    db_session.add(ws)
+    db_session.commit()
+    ws_files = workspace_service.get_files_dir(u.id, ws.id)
+    ws_files.mkdir(parents=True, exist_ok=True)
+    pkg_file = ws_files / "package.json"
+    pkg_file.write_text(
+        json.dumps(
+            {
+                "name": "next-app",
+                "scripts": {"dev": "next dev"},
+                "dependencies": {"next": "^14.2.16", "metadata": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    app_dir = ws_files / "src" / "app"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "layout.tsx").write_text("export const metadata = { title: 'Hi' };\n", encoding="utf-8")
+
+    p = asyncio.run(
+        service_manager.start_service(
+            db_session,
+            ws=ws,
+            user_id=u.id,
+            service_name="web",
+            runtime="node",
+            command="npm install && npm run dev",
+            approved=False,
+        )
+    )
+    run_ok = MagicMock(
+        returncode=0,
+        stdout=None,
+        stderr=None,
+        communicate=AsyncMock(return_value=(b"cid\n", b"")),
+        wait=AsyncMock(return_value=0),
+        kill=MagicMock(),
+    )
+    with patch.object(service_manager.runner, "detect_availability_async", new=AsyncMock(return_value={"available": True})), \
+         patch("app.sandbox.service_manager.resolve_docker_binary", return_value="docker"), \
+         patch.object(service_manager.runner, "_force_remove_container", new=AsyncMock(return_value=True)), \
+         patch.object(
+             service_manager,
+             "_wait_for_service_readiness_with_logs",
+             new=AsyncMock(
+                 side_effect=[
+                     (
+                         False,
+                         "unhealthy",
+                         "invalid_dependency_version",
+                         "npm could not find package 'metadata' version '^1.0.0' (ETARGET).",
+                         "npm error code ETARGET\nnpm error notarget No matching version found for metadata@^1.0.0.\n",
+                     ),
+                     (True, "healthy", None, None, ""),
+                 ]
+             ),
+         ), \
+         patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=run_ok)):
+        res = asyncio.run(
+            service_manager.start_service(
+                db_session,
+                ws=ws,
+                user_id=u.id,
+                service_name="web",
+                runtime="node",
+                command="npm install && npm run dev",
+                approved=True,
+                approval_service_id=p["id"],
+                command_hash=p["command_hash"],
+            )
+        )
+    assert res["status"] == "running"
+    assert res["health_status"] == "healthy"
+    assert "metadata" not in json.loads(pkg_file.read_text(encoding="utf-8"))["dependencies"]

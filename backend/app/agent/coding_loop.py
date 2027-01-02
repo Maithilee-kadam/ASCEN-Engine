@@ -435,6 +435,8 @@ _LOOP_COMPACT_KEEP_RECENT_TOOL_TURNS = 3
 _LOOP_COMPACT_RESULT_CHAR_THRESHOLD = 900
 _LOOP_COMPACT_MAX_UNCOMPACTED_CHARS = 8_000
 _MAX_REDUNDANT_READ_EXECUTIONS = 2
+_SEARCH_CODE_WARN_THRESHOLD = 5
+_MAX_SEARCH_CALLS_WITHOUT_EDIT = 8
 
 
 def _compact_tool_history(
@@ -1452,6 +1454,8 @@ class CodingAgentLoop:
         seen_calls: dict[str, dict[str, Any]] = {}
         call_exec_counts: dict[str, int] = {}
         dup_streak = 0
+        search_calls_since_edit = 0
+        search_warned_for_streak = False
         stopped_on_duplicate_calls = False
         final_summary = ""
         saved_provider = saved_cp.get("active_provider") if isinstance(saved_cp.get("active_provider"), str) else None
@@ -1712,6 +1716,22 @@ class CodingAgentLoop:
                                             "`replace_in_file`/`propose_edit` or returning your final summary."
                                         ),
                                     }
+                                elif (
+                                    tc.name == "search_code"
+                                    and search_calls_since_edit >= _MAX_SEARCH_CALLS_WITHOUT_EDIT
+                                ):
+                                    cached_res = {
+                                        "ok": True,
+                                        "cached_duplicate": True,
+                                        "search_limit_reached": True,
+                                        "note": (
+                                            f"You have already executed {_MAX_SEARCH_CALLS_WITHOUT_EDIT} `search_code` "
+                                            "queries without staging any edit. Do NOT run more `search_code` calls. "
+                                            "Use the files and matches already in context to read a specific file with "
+                                            "`read_file`, apply targeted edits with `replace_in_file`/`propose_edit`, "
+                                            "or return your final summary."
+                                        ),
+                                    }
                                 elif ckey in seen_calls or (is_ro_group and ckey in batch_seen_keys):
                                     cached_res = {
                                         "ok": True,
@@ -1751,6 +1771,11 @@ class CodingAgentLoop:
                                     result_obj = executed_map[idx_val]
                                     seen_calls[ckey] = result_obj
                                     call_exec_counts[ckey] = exec_count + 1
+                                    if tc.name == "search_code":
+                                        search_calls_since_edit += 1
+                                    elif tc.name in ("propose_edit", "replace_in_file", "propose_delete"):
+                                        search_calls_since_edit = 0
+                                        search_warned_for_streak = False
 
                                 summary_line = _compact_tool_summary(tc.name, tc.arguments, result_obj)
                                 tool_trace.append({"tool": tc.name, "ok": bool(result_obj.get("ok", True)), "summary": summary_line})
@@ -1814,6 +1839,22 @@ class CodingAgentLoop:
                                 )
 
                         messages.append(ChatMessage(role="tool", content="", tool_results=turn_results))
+                        if (
+                            not search_warned_for_streak
+                            and _SEARCH_CODE_WARN_THRESHOLD <= search_calls_since_edit < _MAX_SEARCH_CALLS_WITHOUT_EDIT
+                        ):
+                            search_warned_for_streak = True
+                            messages.append(
+                                ChatMessage(
+                                    role="user",
+                                    content=(
+                                        f"You have run {search_calls_since_edit} `search_code` calls without staging "
+                                        "any edit yet. Stop doing exploratory keyword searches — read the most "
+                                        "relevant file(s) with `read_file` and apply concrete edits with "
+                                        "`replace_in_file`/`propose_edit`, or summarize what is blocking you."
+                                    ),
+                                )
+                            )
                         if dup_streak == 2:
                             messages.append(
                                 ChatMessage(

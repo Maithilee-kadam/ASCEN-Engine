@@ -226,6 +226,10 @@ async def _check_http_ready(host: str, port: int, timeout: float = 15.0) -> bool
 _SAFE_PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _PY_MOD_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([a-zA-Z0-9_.-]+)['\"]")
 _NODE_MOD_NOT_FOUND_RE = re.compile(r"(?:Cannot find module|Cannot find package)\s+['\"]((?:@[a-z0-9._-]+/)?[a-zA-Z0-9._-]+)['\"]")
+_NPM_NOTARGET_RE = re.compile(
+    r"No matching version found for\s+((?:@[a-z0-9][a-z0-9._-]*/)?[a-zA-Z0-9][a-zA-Z0-9._-]*)@[^\s.;]+",
+    re.IGNORECASE,
+)
 _KNOWN_PY_MOD_TO_PKG: dict[str, str] = {
     "email_validator": "email-validator",
     "multipart": "python-multipart",
@@ -267,6 +271,24 @@ def _extract_missing_dependency_package(runtime: str, logs_text: str) -> Optiona
     return None
 
 
+def _is_local_python_module(base: Path, package_name: str) -> bool:
+    """Returns True if package_name matches a local directory or .py file under base."""
+    raw = (package_name or "").split("[", 1)[0].split(".", 1)[0].strip()
+    if not raw:
+        return False
+    candidates = {raw.lower(), raw.lower().replace("-", "_")}
+    try:
+        for entry in base.iterdir():
+            name_low = entry.name.lower()
+            if entry.is_dir() and name_low in candidates:
+                return True
+            if entry.is_file() and name_low.endswith(".py") and name_low[:-3] in candidates:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _append_missing_dependency_to_manifest(
     safe_dir: Path,
     subdir: str,
@@ -285,6 +307,8 @@ def _append_missing_dependency_to_manifest(
         return None
 
     if rt == "python":
+        if _is_local_python_module(base, package_name):
+            return None
         req_path = (base / "requirements.txt").resolve()
         try:
             req_path.relative_to(safe_dir.resolve())
@@ -339,6 +363,91 @@ def _append_missing_dependency_to_manifest(
     return None
 
 
+def _extract_invalid_npm_dependency(logs_text: str) -> Optional[str]:
+    """Extracts a validated npm package name from an ETARGET/notarget install failure."""
+    m = _NPM_NOTARGET_RE.search(logs_text or "")
+    if not m:
+        return None
+    pkg = m.group(1).strip()
+    if _SAFE_PKG_NAME_RE.match(pkg):
+        return pkg
+    return None
+
+
+def _is_npm_package_referenced(base: Path, package_name: str, pkg_data: dict[str, Any]) -> bool:
+    """Returns True if package_name is imported/required in source/config or invoked in scripts."""
+    scripts = pkg_data.get("scripts")
+    if isinstance(scripts, dict):
+        script_tok_re = re.compile(rf"(?<![\w@/-]){re.escape(package_name)}(?![\w/-])")
+        if any(isinstance(v, str) and script_tok_re.search(v) for v in scripts.values()):
+            return True
+
+    esc = re.escape(package_name)
+    import_re = re.compile(
+        rf"""(?:from\s+["']{esc}(?:/[^"']*)?["']|require\s*\(\s*["']{esc}(?:/[^"']*)?["']\s*\)|import\s*\(\s*["']{esc}(?:/[^"']*)?["']\s*\)|import\s+["']{esc}(?:/[^"']*)?["'])""",
+    )
+    skip_dirs = {"node_modules", ".next", ".git", "dist", "build", ".ascen_cache", "__pycache__"}
+    code_exts = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".css", ".scss"}
+    for fpath in base.rglob("*"):
+        if any(part in skip_dirs for part in fpath.parts):
+            continue
+        if not fpath.is_file() or fpath.suffix.lower() not in code_exts:
+            continue
+        try:
+            if fpath.stat().st_size > 262_144:
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if import_re.search(text):
+            return True
+    return False
+
+
+def _remove_unused_invalid_npm_dependency(
+    safe_dir: Path,
+    subdir: str,
+    package_name: str,
+) -> Optional[str]:
+    """Removes an unreferenced package causing npm ETARGET from package.json.
+
+    Refuses to remove any package that is still imported/required in source files or scripts.
+    Returns the relative package.json path if modified, else None.
+    """
+    base = (safe_dir / subdir).resolve() if subdir and subdir != "." else safe_dir.resolve()
+    try:
+        base.relative_to(safe_dir.resolve())
+    except ValueError:
+        return None
+    pkg_path = (base / "package.json").resolve()
+    try:
+        pkg_path.relative_to(safe_dir.resolve())
+    except ValueError:
+        return None
+    if not pkg_path.is_file():
+        return None
+    try:
+        data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    in_deps = isinstance(data.get("dependencies"), dict) and package_name in data["dependencies"]
+    in_dev = isinstance(data.get("devDependencies"), dict) and package_name in data["devDependencies"]
+    if not in_deps and not in_dev:
+        return None
+    if _is_npm_package_referenced(base, package_name, data):
+        return None
+
+    if in_deps:
+        data["dependencies"].pop(package_name, None)
+    if in_dev:
+        data["devDependencies"].pop(package_name, None)
+    pkg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return pkg_path.relative_to(safe_dir.resolve()).as_posix()
+
+
 def _build_sibling_preview_env(
     db: Session,
     *,
@@ -355,29 +464,54 @@ def _build_sibling_preview_env(
         .filter(
             WorkspaceServiceInstance.workspace_id == workspace_id,
             WorkspaceServiceInstance.id != current_service_id,
-            WorkspaceServiceInstance.status == "running",
-            WorkspaceServiceInstance.host_port.isnot(None),
+            WorkspaceServiceInstance.status.in_(("running", "starting", "awaiting_approval", "stopped")),
         )
         .all()
     )
+    active_siblings = [
+        s for s in siblings
+        if getattr(s, "status", "running") in ("running", "starting") and s.host_port
+    ]
     rt_low = (current_runtime or "").lower()
     name_low = (current_service_name or "").lower()
     is_fe = "front" in name_low or "web" in name_low or "ui" in name_low or rt_low == "node"
     is_be = "back" in name_low or "api" in name_low or "server" in name_low or rt_low in ("python", "java", "go", "rust", "dotnet", "php")
 
-    if is_fe and not any(k in merged for k in ("VITE_API_URL", "NEXT_PUBLIC_API_URL")):
-        be_sib = next(
-            (
-                s for s in siblings
-                if (s.service_name or "").lower() in ("backend", "api", "server")
-                or (s.runtime or "").lower() in ("python", "java", "go", "rust", "dotnet", "php")
-            ),
-            None,
+    def _is_backend_sibling(s: Any) -> bool:
+        return (
+            (s.service_name or "").lower() in ("backend", "api", "server")
+            or (s.runtime or "").lower() in ("python", "java", "go", "rust", "dotnet", "php")
         )
-        if be_sib and be_sib.host_port:
-            be_url = f"http://127.0.0.1:{int(be_sib.host_port)}"
-            merged.setdefault("VITE_API_URL", be_url)
-            merged.setdefault("NEXT_PUBLIC_API_URL", be_url)
+
+    if is_fe:
+        be_sib = next((s for s in active_siblings if _is_backend_sibling(s)), None)
+        if be_sib is None:
+            be_sib = next(
+                (
+                    s for s in siblings
+                    if _is_backend_sibling(s) and s.service_name and s.container_port
+                ),
+                None,
+            )
+        if be_sib is not None:
+            if be_sib.host_port:
+                be_url = f"http://127.0.0.1:{int(be_sib.host_port)}"
+                merged.setdefault("VITE_API_URL", be_url)
+                merged.setdefault("NEXT_PUBLIC_API_URL", be_url)
+            # Server-side Vite proxy runs INSIDE the frontend container, where 127.0.0.1
+            # is the frontend itself — prefer the persistent Docker network alias
+            # (`service_name`) so startup order and backend restarts never stale out the target URL.
+            proxy_target: Optional[str] = None
+            if getattr(be_sib, "allow_inter_service_network", False) and be_sib.service_name and be_sib.container_port:
+                proxy_target = f"http://{be_sib.service_name}:{int(be_sib.container_port)}"
+            elif be_sib.container_name and be_sib.container_port:
+                proxy_target = f"http://{be_sib.container_name}:{int(be_sib.container_port)}"
+            elif be_sib.service_name and be_sib.container_port:
+                proxy_target = f"http://{be_sib.service_name}:{int(be_sib.container_port)}"
+            elif be_sib.host_port:
+                proxy_target = f"http://host.docker.internal:{int(be_sib.host_port)}"
+            if proxy_target:
+                merged.setdefault("VITE_API_PROXY_TARGET", proxy_target)
 
     if is_be and "CORS_ORIGINS" not in merged:
         origins = [
@@ -386,7 +520,7 @@ def _build_sibling_preview_env(
             "http://127.0.0.1:5173",
             "http://127.0.0.1:3000",
         ]
-        for s in siblings:
+        for s in active_siblings:
             if s.host_port and (
                 "front" in (s.service_name or "").lower()
                 or "web" in (s.service_name or "").lower()
@@ -404,15 +538,18 @@ def _build_sibling_preview_env(
 
 def _readiness_timeout_for_command(command: Optional[str]) -> float:
     cmd = (command or "").lower()
+    has_ssr_build = any(
+        k in cmd
+        for k in ("next dev", "next start", "next build", "nuxt dev", "ng serve", "remix dev")
+    )
+    if has_ssr_build:
+        return 150.0
     has_slow_build = any(
         k in cmd
-        for k in (
-            "mvn", "spring-boot", "gradle", "cargo", "dotnet", "sbt", "go run",
-            "next dev", "next start", "next build", "nuxt dev", "ng serve", "remix dev",
-        )
+        for k in ("mvn", "spring-boot", "gradle", "cargo", "dotnet", "sbt", "go run")
     )
     if has_slow_build:
-        return 150.0
+        return 120.0
     has_install = any(k in cmd for k in ("install", "ci &&", "restore"))
     return 90.0 if has_install else 45.0
 
@@ -432,6 +569,48 @@ def _split_install_and_start(command: str) -> tuple[Optional[str], str]:
     if head_s and tail_s and _INSTALL_PREFIX_RE.match(head_s):
         return head_s, tail_s
     return None, command
+
+
+def _ensure_missing_node_deps_install(command: str, workspace_dir: Path, subdir: str) -> str:
+    """Prepends ``npm install --no-audit --no-fund &&`` when declared package.json deps are missing from node_modules.
+
+    Prevents stale ``node_modules`` trees (e.g., when repair/UI injection adds ``lucide-react``
+    after an earlier install) from failing Vite with ``Failed to resolve import``.
+    """
+    if not command:
+        return command
+    if re.search(r"\b(?:npm\s+(?:install|i|ci)|yarn\s+install|pnpm\s+install)\b", command, re.IGNORECASE):
+        return command
+    if not re.search(r"\b(?:npm\s+run\s+|vite\b|next\b|node\b|npx\b)", command, re.IGNORECASE):
+        return command
+    try:
+        base = workspace_dir.resolve()
+        sub = (subdir or ".").strip().strip("/")
+        target = (base if sub in ("", ".") else (base / sub)).resolve()
+        target.relative_to(base)
+        pkg_path = target / "package.json"
+        if not pkg_path.is_file():
+            return command
+        pkg_data = json.loads(pkg_path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(pkg_data, dict):
+            return command
+        deps = {
+            **(pkg_data.get("dependencies") if isinstance(pkg_data.get("dependencies"), dict) else {}),
+            **(pkg_data.get("devDependencies") if isinstance(pkg_data.get("devDependencies"), dict) else {}),
+        }
+        if not deps:
+            return command
+        nm_dir = target / "node_modules"
+        missing = [
+            name for name in deps
+            if name and not (nm_dir / Path(*name.split("/"))).exists()
+        ]
+        if not missing:
+            return command
+    except Exception:
+        return command
+    logger.info(f"Prepending npm install for {len(missing)} missing package(s) in {sub}: {', '.join(sorted(missing)[:6])}")
+    return f"npm install --no-audit --no-fund && {command}"
 
 
 def _prefer_warm_npm_install(command: str, workspace_dir: Path, subdir: str) -> str:
@@ -1123,7 +1302,11 @@ class WorkspaceServiceManager:
                 )
                 install_part, start_part = _split_install_and_start(row.command)
                 prep_cmd = profile.get("prepare_command") or install_part
-                active_cmd = _prefer_warm_npm_install(row.command, safe_dir, row.subdir)
+                active_cmd = _ensure_missing_node_deps_install(
+                    _prefer_warm_npm_install(row.command, safe_dir, row.subdir),
+                    safe_dir,
+                    row.subdir,
+                )
                 if allow_outbound_network and cache_is_cold and prep_cmd:
                     prep_ok, prep_err = await self._run_prepare_step(
                         workspace_id=ws.id,
@@ -1186,6 +1369,8 @@ class WorkspaceServiceManager:
             dep_recovered = False
             attempts = MAX_PORT_BIND_RETRIES if (allow_loopback_preview and row.container_port) else 1
             attempt = 0
+            started_result: Optional[dict[str, Any]] = None
+            stale_fe_ids: list[str] = []
             while attempt < attempts:
                 attempt += 1
                 container_name = f"ascen-svc-{row.id[:12]}-{uuid.uuid4().hex[:6]}"
@@ -1269,6 +1454,12 @@ class WorkspaceServiceManager:
                                     missing_pkg = _extract_missing_dependency_package(
                                         rt_key, f"{err_msg or ''}\n{captured_logs or ''}"
                                     )
+                                    svc_base = (safe_dir / row.subdir).resolve() if row.subdir and row.subdir != "." else safe_dir.resolve()
+                                    if missing_pkg and rt_key == "python" and _is_local_python_module(svc_base, missing_pkg):
+                                        logger.info(
+                                            f"Skipping dependency auto-recovery [{row.id[:8]}]: '{missing_pkg}' matches a local module in {row.subdir}"
+                                        )
+                                        missing_pkg = None
                                     if missing_pkg:
                                         rel_manifest = _append_missing_dependency_to_manifest(
                                             safe_dir, row.subdir, rt_key, missing_pkg
@@ -1308,6 +1499,21 @@ class WorkspaceServiceManager:
                                             active_cmd = row.command
                                             attempts = max(attempts, attempt + 1)
                                             continue
+                                if err_code == "invalid_dependency_version" and rt_key == "node":
+                                    bad_pkg = _extract_invalid_npm_dependency(
+                                        f"{err_msg or ''}\n{captured_logs or ''}"
+                                    )
+                                    if bad_pkg:
+                                        rel_manifest = _remove_unused_invalid_npm_dependency(
+                                            safe_dir, row.subdir, bad_pkg
+                                        )
+                                        if rel_manifest:
+                                            recovery_attempts += 1
+                                            logger.info(
+                                                f"Auto-recovery {recovery_attempts}/2 [{row.id[:8]}]: removed unused invalid npm package '{bad_pkg}' from {rel_manifest}"
+                                            )
+                                            attempts = max(attempts, attempt + 1)
+                                            continue
                                 if err_code == "port_conflict" and host_port is not None:
                                     recovery_attempts += 1
                                     attempts = max(attempts, attempt + 1)
@@ -1321,13 +1527,19 @@ class WorkspaceServiceManager:
                         row.health_status = health_st
                         row.error_message = None
                         row.started_at = _utcnow()
+                        if safe_extra_env.get("VITE_API_PROXY_TARGET"):
+                            cfg_meta = dict(row.config_json or {})
+                            cfg_meta["resolved_proxy_target"] = safe_extra_env["VITE_API_PROXY_TARGET"]
+                            row.config_json = cfg_meta
                         db.commit()
                         db.refresh(row)
                         logger.info(
                             f"Service started [{row.id[:8]}] ws={ws.id[:8]} "
                             f"net={network_name or 'none'} outbound={allow_outbound_network}"
                         )
-                        return _serialize_service(row)
+                        stale_fe_ids = self._find_stale_frontend_siblings(db, row)
+                        started_result = _serialize_service(row)
+                        break
 
                     last_err = redact_secrets(stderr_b.decode("utf-8", errors="replace"))[:500]
                     await self.runner._force_remove_container(container_name)
@@ -1346,27 +1558,89 @@ class WorkspaceServiceManager:
                     last_err = "Isolated service container failed to start."
                     break
 
-            # Roll back newly created network on failure so zero orphan networks remain
-            if created_network and network_name:
-                await self._remove_network_if_unused(network_name)
-            row.status = "failed"
-            row.health_status = "unhealthy"
-            row.container_name = None
-            row.network_name = None
-            row.host_port = None
-            row.error_message = last_err or "Service container failed to start."
-            row.stopped_at = _utcnow()
-            db.commit()
-            db.refresh(row)
-            logger.warning(
-                "[SERVICE] failed id=%s name=%s runtime=%s port=%s reason=%s",
-                row.id,
-                row.service_name,
-                row.runtime,
-                row.container_port or "-",
-                row.error_message,
+            if started_result is None:
+                # Roll back newly created network on failure so zero orphan networks remain
+                if created_network and network_name:
+                    await self._remove_network_if_unused(network_name)
+                row.status = "failed"
+                row.health_status = "unhealthy"
+                row.container_name = None
+                row.network_name = None
+                row.host_port = None
+                row.error_message = last_err or "Service container failed to start."
+                row.stopped_at = _utcnow()
+                db.commit()
+                db.refresh(row)
+                logger.warning(
+                    "[SERVICE] failed id=%s name=%s runtime=%s port=%s reason=%s",
+                    row.id,
+                    row.service_name,
+                    row.runtime,
+                    row.container_port or "-",
+                    row.error_message,
+                )
+                return _serialize_service(row)
+
+        # Outside workspace lock: if a backend just became ready while a frontend sibling
+        # was already running without a matching VITE_API_PROXY_TARGET, restart that frontend
+        # once so its Vite proxy picks up the live backend target.
+        for fe_id in stale_fe_ids:
+            try:
+                logger.info(
+                    "[SERVICE] resync_frontend fe=%s reason=missing_or_stale_proxy_target backend=%s",
+                    fe_id[:8],
+                    clean_name,
+                )
+                await self.restart_service(
+                    db,
+                    user_id=user_id,
+                    workspace_id=ws.id,
+                    service_id=fe_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[SERVICE] resync_frontend_failed fe=%s exc=%s",
+                    fe_id[:8],
+                    type(exc).__name__,
+                )
+        return started_result
+
+    def _find_stale_frontend_siblings(
+        self,
+        db: Session,
+        backend_row: WorkspaceServiceInstance,
+    ) -> list[str]:
+        """Returns IDs of running frontend siblings missing or having a stale VITE_API_PROXY_TARGET."""
+        rt_low = (backend_row.runtime or "").lower()
+        name_low = (backend_row.service_name or "").lower()
+        is_be = (
+            name_low in ("backend", "api", "server")
+            or rt_low in ("python", "java", "go", "rust", "dotnet", "php")
+        )
+        if not is_be or not backend_row.container_port or not getattr(backend_row, "allow_inter_service_network", False):
+            return []
+        expected_target = f"http://{backend_row.service_name}:{int(backend_row.container_port)}"
+        running_fes = (
+            db.query(WorkspaceServiceInstance)
+            .filter(
+                WorkspaceServiceInstance.workspace_id == backend_row.workspace_id,
+                WorkspaceServiceInstance.id != backend_row.id,
+                WorkspaceServiceInstance.status == "running",
             )
-            return _serialize_service(row)
+            .all()
+        )
+        stale: list[str] = []
+        for fe in running_fes:
+            fe_name = (fe.service_name or "").lower()
+            fe_rt = (fe.runtime or "").lower()
+            if not ("front" in fe_name or "web" in fe_name or "ui" in fe_name or fe_rt == "node"):
+                continue
+            cfg_meta = fe.config_json or {}
+            extra = cfg_meta.get("extra_env") or {}
+            current_target = cfg_meta.get("resolved_proxy_target") or extra.get("VITE_API_PROXY_TARGET")
+            if current_target != expected_target:
+                stale.append(fe.id)
+        return stale
 
     async def stop_service(self, db: Session, *, user_id: str, workspace_id: str, service_id: str) -> dict[str, Any]:
         async with _ws_lock(workspace_id):
@@ -1451,9 +1725,17 @@ class WorkspaceServiceManager:
             cache_mount, _ = self._ensure_workspace_runtime_cache(
                 user_id, workspace_id, row.runtime, profile
             )
-            active_restart_cmd = _prefer_warm_npm_install(row.command, safe_dir, row.subdir)
+            active_restart_cmd = _ensure_missing_node_deps_install(
+                _prefer_warm_npm_install(row.command, safe_dir, row.subdir),
+                safe_dir,
+                row.subdir,
+            )
+            recovery_attempts = 0
+            max_recovery_attempts = 2
             attempts = MAX_PORT_BIND_RETRIES if (row.allow_loopback_preview and row.container_port) else 1
-            for attempt in range(attempts):
+            attempt = 0
+            while attempt < attempts:
+                attempt += 1
                 container_name = f"ascen-svc-{row.id[:12]}-{uuid.uuid4().hex[:6]}"
                 host_port = (
                     _pick_free_loopback_port(tried_ports)
@@ -1467,6 +1749,14 @@ class WorkspaceServiceManager:
                 row.network_name = network_name
                 row.host_port = host_port
                 db.commit()
+                restart_extra_env = _build_sibling_preview_env(
+                    db,
+                    workspace_id=workspace_id,
+                    current_service_id=row.id,
+                    current_service_name=row.service_name,
+                    current_runtime=row.runtime,
+                    base_env=filter_safe_env((row.config_json or {}).get("extra_env")),
+                )
                 args = self._build_service_docker_args(
                     container_name=container_name,
                     workspace_id=workspace_id,
@@ -1488,14 +1778,7 @@ class WorkspaceServiceManager:
                     memory_limit=memory_limit,
                     pids_limit=pids_limit,
                     tmpfs_size=tmpfs_size,
-                    extra_env=_build_sibling_preview_env(
-                        db,
-                        workspace_id=workspace_id,
-                        current_service_id=row.id,
-                        current_service_name=row.service_name,
-                        current_runtime=row.runtime,
-                        base_env=filter_safe_env((row.config_json or {}).get("extra_env")),
-                    ),
+                    extra_env=restart_extra_env,
                     cache_mount=cache_mount,
                     owner_db=owner_db,
                 )
@@ -1519,8 +1802,27 @@ class WorkspaceServiceManager:
                                 cfg_meta = dict(row.config_json or {})
                                 cfg_meta["last_logs"] = captured_logs[-6000:]
                                 row.config_json = cfg_meta
-                            last_err = f"[{err_code or 'startup_failed'}] {err_msg or 'Service failed readiness check.'}"[:500]
                             await self.runner._force_remove_container(container_name)
+                            if (
+                                recovery_attempts < max_recovery_attempts
+                                and err_code == "invalid_dependency_version"
+                                and row.runtime == "node"
+                            ):
+                                bad_pkg = _extract_invalid_npm_dependency(
+                                    f"{err_msg or ''}\n{captured_logs or ''}"
+                                )
+                                if bad_pkg:
+                                    rel_manifest = _remove_unused_invalid_npm_dependency(
+                                        safe_dir, row.subdir, bad_pkg
+                                    )
+                                    if rel_manifest:
+                                        recovery_attempts += 1
+                                        logger.info(
+                                            f"Restart auto-recovery {recovery_attempts}/2 [{row.id[:8]}]: removed unused invalid npm package '{bad_pkg}' from {rel_manifest}"
+                                        )
+                                        attempts = max(attempts, attempt + 1)
+                                        continue
+                            last_err = f"[{err_code or 'startup_failed'}] {err_msg or 'Service failed readiness check.'}"[:500]
                             break
                         row.container_name = container_name
                         row.network_name = network_name
@@ -1530,12 +1832,16 @@ class WorkspaceServiceManager:
                         row.error_message = None
                         row.started_at = _utcnow()
                         row.stopped_at = None
+                        if restart_extra_env.get("VITE_API_PROXY_TARGET"):
+                            cfg_meta = dict(row.config_json or {})
+                            cfg_meta["resolved_proxy_target"] = restart_extra_env["VITE_API_PROXY_TARGET"]
+                            row.config_json = cfg_meta
                         db.commit()
                         db.refresh(row)
                         return _serialize_service(row)
                     last_err = redact_secrets(stderr_b.decode("utf-8", errors="replace"))[:500]
                     await self.runner._force_remove_container(container_name)
-                    if host_port is not None and _PORT_COLLISION_RE.search(last_err) and attempt < attempts - 1:
+                    if host_port is not None and _PORT_COLLISION_RE.search(last_err) and attempt < attempts:
                         continue
                     break
                 except (asyncio.TimeoutError, OSError) as exc:
@@ -1626,25 +1932,38 @@ class WorkspaceServiceManager:
         db.refresh(row)
         return _serialize_service(row)
 
-    async def get_logs(self, db: Session, *, user_id: str, workspace_id: str, service_id: str, tail: int = 150) -> dict[str, Any]:
+    async def get_logs(
+        self,
+        db: Session,
+        *,
+        user_id: str,
+        workspace_id: str,
+        service_id: str,
+        tail: int = 150,
+        since: Optional[str] = None,
+    ) -> dict[str, Any]:
         row = self._get_owned(db, user_id=user_id, workspace_id=workspace_id, service_id=service_id)
         saved_logs = str((row.config_json or {}).get("last_logs") or "")
         if not row.container_name:
-            return {"id": row.id, "status": row.status, "logs": redact_secrets(saved_logs)}
+            return {"id": row.id, "status": row.status, "logs": "" if since else redact_secrets(saved_logs)}
         docker_bin = resolve_docker_binary()
         if not docker_bin:
-            return {"id": row.id, "status": "sandbox_unavailable", "logs": redact_secrets(saved_logs)}
+            return {"id": row.id, "status": "sandbox_unavailable", "logs": "" if since else redact_secrets(saved_logs)}
+        cmd_args = [docker_bin, "logs", "--tail", str(max(10, min(int(tail), 500)))]
+        if since:
+            cmd_args.extend(["--since", str(since)])
+        cmd_args.append(row.container_name)
         async with get_docker_semaphore():
             try:
                 proc = await create_subprocess_compat(
-                    docker_bin, "logs", "--tail", str(max(10, min(int(tail), 500))), row.container_name,
+                    *cmd_args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     env=minimal_docker_env(),
                 )
                 out_b, _ = await run_process_bounded(proc, timeout_seconds=8)
                 live_logs = redact_secrets(out_b.decode("utf-8", errors="replace"))
-                if not live_logs.strip() and saved_logs:
+                if not since and not live_logs.strip() and saved_logs:
                     live_logs = redact_secrets(saved_logs)
                 return {
                     "id": row.id,

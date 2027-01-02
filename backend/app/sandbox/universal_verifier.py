@@ -336,27 +336,85 @@ _VITE_PROXY_TARGET_RE = re.compile(
 
 
 def ensure_vite_proxy_env_target(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    """Deterministically rewrite hardcoded localhost/127.0.0.1 Vite proxy targets to
-    read `process.env.VITE_API_PROXY_TARGET` with the original URL as fallback.
+    """Deterministically ensures Vite fullstack frontends forward `/api` to the live backend.
+
+    1. Rewrites hardcoded localhost/127.0.0.1 Vite proxy targets to use
+       ``process.env.VITE_API_PROXY_TARGET`` with the original URL as fallback.
+    2. Adds a ``/api`` proxy block inside ``server: { ... }`` when a fullstack
+       ``vite.config.*`` omits ``proxy``.
+    3. Rewrites hardcoded ``baseURL: '/api'`` in ``services/api.*`` to honor
+       ``import.meta.env.VITE_API_URL`` (falling back to ``'/api'``).
 
     Returns (updated_files, changed_paths) without mutating the input dict.
     """
     updated = dict(files)
     changed: list[str] = []
+    has_backend = any(str(p).replace("\\", "/").lower().startswith("backend/") for p in updated)
+    default_port = "8000"
+    if any(Path(p).name.lower() in ("pom.xml", "build.gradle", "go.mod") for p in updated):
+        default_port = "8080"
+
     for path in sorted(updated):
-        name = Path(path).name.lower()
-        if name not in ("vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.cjs"):
+        norm = str(path).replace("\\", "/")
+        name = Path(norm).name.lower()
+        if name in ("vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.cjs"):
+            content = updated[path] or ""
+            if "proxy" in content:
+                if "VITE_API_PROXY_TARGET" not in content:
+                    new_content, count = _VITE_PROXY_TARGET_RE.subn(
+                        lambda m: f"{m.group(1)}process.env.VITE_API_PROXY_TARGET || {m.group(2)}{m.group(3)}{m.group(2)}",
+                        content,
+                    )
+                    if count > 0 and new_content != content:
+                        updated[path] = new_content
+                        changed.append(path)
+            elif has_backend:
+                m_srv = re.search(r"(\bserver\s*:\s*\{)([^}]*)(\})", content)
+                if m_srv:
+                    inner = m_srv.group(2)
+                    inner_stripped = inner.rstrip()
+                    if inner_stripped and not inner_stripped.endswith(","):
+                        inner_with_comma = inner_stripped + ","
+                    else:
+                        inner_with_comma = inner_stripped
+                    proxy_snippet = (
+                        f"{inner_with_comma}\n"
+                        "    proxy: {\n"
+                        "      '/api': {\n"
+                        f"        target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:{default_port}',\n"
+                        "        changeOrigin: true,\n"
+                        "      },\n"
+                        "    },\n  "
+                    )
+                    new_content = content[: m_srv.start(2)] + proxy_snippet + content[m_srv.end(2) :]
+                    if new_content != content:
+                        updated[path] = new_content
+                        changed.append(path)
             continue
-        content = updated[path] or ""
-        if "proxy" not in content or "VITE_API_PROXY_TARGET" in content:
-            continue
-        new_content, count = _VITE_PROXY_TARGET_RE.subn(
-            lambda m: f"{m.group(1)}process.env.VITE_API_PROXY_TARGET || {m.group(2)}{m.group(3)}{m.group(2)}",
-            content,
-        )
-        if count > 0 and new_content != content:
-            updated[path] = new_content
-            changed.append(path)
+
+        # Ensure Axios services/api.* respects VITE_API_URL when baseURL is hardcoded to '/api', '/', or ''
+        low_norm = norm.lower()
+        if (
+            has_backend
+            and "/services/" in f"/{low_norm}"
+            and Path(low_norm).suffix in (".js", ".jsx", ".ts", ".tsx")
+        ):
+            content = updated[path] or ""
+            if "VITE_API_URL" not in content:
+                new_content, c_api = re.subn(
+                    r"""(\bbaseURL\s*:\s*)(['"])/api/?\2""",
+                    r"""\1import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/api` : '/api'""",
+                    content,
+                )
+                new_content, c_empty = re.subn(
+                    r"""(\bbaseURL\s*:\s*)(['"])/?\2""",
+                    r"""\1import.meta.env.VITE_API_URL || ''""",
+                    new_content,
+                )
+                if (c_api > 0 or c_empty > 0) and new_content != content:
+                    updated[path] = new_content
+                    changed.append(path)
+
     return updated, changed
 
 
@@ -2559,6 +2617,1129 @@ _PYDANTIC_SHADOWED_FIELDS: frozenset[str] = frozenset({
 })
 
 
+def _join_url_prefixes(*parts: str) -> str:
+    """Joins URL path prefixes while preserving duplicate segments for detection."""
+    segs: list[str] = []
+    for raw in parts:
+        cleaned = str(raw or "").strip()
+        if not cleaned or cleaned == "/":
+            continue
+        for seg in cleaned.strip("/").split("/"):
+            if seg:
+                segs.append(seg)
+    return "/" + "/".join(segs) if segs else "/"
+
+
+def _has_duplicated_route_prefix(path: str) -> Optional[str]:
+    """Detects doubled/overlapping FastAPI route prefixes like /api/api or /api/auth/api/auth."""
+    segs = [s for s in str(path or "").strip().split("/") if s]
+    if len(segs) < 2:
+        return None
+    low = [s.lower() for s in segs]
+    # 1. Contiguous repeated prefix block of length 2..4 (e.g. /api/auth/api/auth, /api/v1/api/v1)
+    max_block = min(4, len(low) // 2)
+    for k in range(max_block, 1, -1):
+        for start in range(0, len(low) - 2 * k + 1):
+            if any(s.startswith("{") and s.endswith("}") for s in low[start : start + 2 * k]):
+                continue
+            if low[start : start + k] == low[start + k : start + 2 * k]:
+                return "/" + "/".join(segs[start : start + 2 * k])
+    # 2. Immediate /api/api or repeated leading /api/.../api/...
+    for idx in range(len(low) - 1):
+        if low[idx] == "api" and low[idx + 1] == "api":
+            return "/" + "/".join(segs[idx : idx + 2])
+    if "api" in low:
+        first_api = low.index("api")
+        if "api" in low[first_api + 1 : min(len(low), first_api + 4)]:
+            second_api = low.index("api", first_api + 1)
+            return "/" + "/".join(segs[first_api : second_api + 1])
+    # 3. Repeated adjacent single resource segment (e.g. /api/tasks/tasks, /api/users/users/{id})
+    for idx in range(len(low) - 1):
+        a, b = low[idx], low[idx + 1]
+        if a == b and len(a) >= 2 and not (a.startswith("{") and a.endswith("}")):
+            return "/" + "/".join(segs[idx : idx + 2])
+    return None
+
+
+def ensure_fastapi_single_prefix(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Deterministically removes duplicate FastAPI APIRouter/route prefixes covered by include_router.
+
+    Fixes patterns such as:
+      - main.py: include_router(auth.router, prefix='/api/auth') + auth.py: APIRouter(prefix='/api/auth')
+      - main.py: include_router(task.router, prefix='/api/tasks') + task.py: APIRouter(prefix='/tasks')
+      - main.py: include_router(health.router, prefix='/api') + health.py: @router.get('/api/health')
+    """
+    if not files:
+        return files, []
+    out = dict(files)
+    fixed_paths: list[str] = []
+    routes = _resolve_fastapi_routes(out)
+    # Track router files whose APIRouter prefix should be cleared
+    clear_router_prefix: dict[str, str] = {}
+    # Track (source_file, raw_path) -> new_raw_path when route decorator repeats mount prefix
+    strip_route_prefix: dict[tuple[str, str], str] = {}
+
+    for rt in routes:
+        if not _has_duplicated_route_prefix(rt["path"]):
+            continue
+        mount = (rt.get("mount_prefix") or "").strip("/")
+        rpref = (rt.get("router_prefix") or "").strip("/")
+        raw_p = (rt.get("raw_path") or "").strip("/")
+        src_file = rt["source_file"]
+        if not mount or src_file not in out:
+            continue
+        mount_segs = [s for s in mount.split("/") if s]
+        rpref_segs = [s for s in rpref.split("/") if s]
+        raw_segs = [s for s in raw_p.split("/") if s]
+        if rpref_segs and (
+            rpref_segs == mount_segs
+            or mount_segs[-len(rpref_segs):] == rpref_segs
+            or (rpref_segs[0].lower() == "api" and mount_segs[0].lower() == "api")
+        ):
+            clear_router_prefix[src_file] = rt["router_prefix"]
+        elif not rpref_segs and raw_segs:
+            if len(raw_segs) >= len(mount_segs) and [s.lower() for s in raw_segs[: len(mount_segs)]] == [s.lower() for s in mount_segs]:
+                remainder = "/" + "/".join(raw_segs[len(mount_segs):])
+                strip_route_prefix[(src_file, rt["raw_path"])] = remainder if remainder != "/" else ""
+            elif mount_segs and raw_segs[0].lower() == mount_segs[-1].lower():
+                remainder = "/" + "/".join(raw_segs[1:])
+                strip_route_prefix[(src_file, rt["raw_path"])] = remainder if remainder != "/" else ""
+
+    for src_file, bad_pref in clear_router_prefix.items():
+        text = out.get(src_file) or ""
+        new_text = re.sub(
+            rf"""(APIRouter\s*\([^)]*?)\s*,?\s*\bprefix\s*=\s*["']{re.escape(bad_pref)}["']\s*,?\s*""",
+            lambda m: m.group(1) if m.group(1).rstrip().endswith("(") else m.group(1).rstrip(", "),
+            text,
+            count=1,
+        )
+        # Clean stray `( , ` or `, )`
+        new_text = re.sub(r"APIRouter\(\s*,\s*", "APIRouter(", new_text)
+        new_text = re.sub(r",\s*\)", ")", new_text)
+        if new_text != text:
+            out[src_file] = new_text
+            if src_file not in fixed_paths:
+                fixed_paths.append(src_file)
+
+    for (src_file, old_raw), new_raw in strip_route_prefix.items():
+        text = out.get(src_file) or ""
+        new_text = re.sub(
+            rf"""(@[A-Za-z_]\w*\.(?:get|post|put|patch|delete)\s*\(\s*)(["']){re.escape(old_raw)}\2""",
+            rf"""\1\2{new_raw}\2""",
+            text,
+        )
+        if new_text != text:
+            out[src_file] = new_text
+            if src_file not in fixed_paths:
+                fixed_paths.append(src_file)
+
+    return out, fixed_paths
+
+
+def ensure_js_service_export_aliases(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Adds safe alias exports in services/api.js when pages import authService/taskService for authAPI/taskAPI."""
+    if not files:
+        return files, []
+    out = dict(files)
+    fixed_paths: list[str] = []
+
+    api_files = [
+        p for p in sorted(out)
+        if Path(p).suffix.lower() in (".js", ".jsx", ".ts", ".tsx")
+        and "/services/" in f"/{p.replace(chr(92), '/').lower()}"
+        and "node_modules/" not in p.lower()
+    ]
+    if not api_files:
+        return out, []
+
+    def _stem_of(sym: str) -> Optional[str]:
+        m = re.match(r"^([a-zA-Z][a-zA-Z0-9_]*?)(Service|API|Api)$", sym)
+        return m.group(1).lower() if m else None
+
+    for api_path in api_files:
+        api_text = out.get(api_path) or ""
+        exported = set(
+            re.findall(r"^\s*export\s+(?:const|let|var|function|async\s+function)\s+([A-Za-z_]\w*)", api_text, re.MULTILINE)
+        )
+        for blk in re.findall(r"^\s*export\s*\{([^}]+)\}", api_text, re.MULTILINE):
+            for tok in blk.split(","):
+                name = tok.strip().split(" as ")[-1].strip()
+                if name:
+                    exported.add(name)
+        stem_to_export: dict[str, str] = {}
+        for ex in exported:
+            st = _stem_of(ex)
+            if st and st not in stem_to_export:
+                stem_to_export[st] = ex
+        if not stem_to_export:
+            continue
+
+        api_stem = Path(api_path).stem.lower()
+        needed_aliases: dict[str, str] = {}
+        for p, src in out.items():
+            if p == api_path or Path(p).suffix.lower() not in (".js", ".jsx", ".ts", ".tsx"):
+                continue
+            for m_imp in re.finditer(
+                r"""import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']""",
+                src or "",
+            ):
+                spec = m_imp.group(2).replace("\\", "/")
+                if Path(spec).stem.lower() != api_stem:
+                    continue
+                for raw_tok in m_imp.group(1).split(","):
+                    sym = raw_tok.strip().split(" as ")[0].strip()
+                    if not sym or sym in exported:
+                        continue
+                    st = _stem_of(sym)
+                    if st and st in stem_to_export:
+                        needed_aliases[sym] = stem_to_export[st]
+
+        if needed_aliases:
+            alias_lines = [f"export const {alias} = {target};" for alias, target in sorted(needed_aliases.items())]
+            # Insert aliases before `export default` when present to keep style clean
+            if re.search(r"^\s*export\s+default\b", api_text, re.MULTILINE):
+                new_text = re.sub(
+                    r"(^\s*export\s+default\b)",
+                    "\n".join(alias_lines) + "\n\n\\1",
+                    api_text,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+            else:
+                new_text = api_text.rstrip() + "\n\n" + "\n".join(alias_lines) + "\n"
+            out[api_path] = new_text
+            fixed_paths.append(api_path)
+
+    return out, fixed_paths
+
+
+def _ast_const_str(node: Optional[ast.AST]) -> Optional[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _ast_kw_str(call: ast.Call, kw_name: str) -> Optional[str]:
+    for kw in call.keywords:
+        if kw.arg == kw_name:
+            return _ast_const_str(kw.value)
+    return None
+
+
+def _resolve_fastapi_routes(files: dict[str, str]) -> list[dict[str, Any]]:
+    """AST-resolves FastAPI routes including APIRouter(prefix=...) and include_router(..., prefix=...)."""
+    py_files: dict[str, str] = {}
+    mod_to_path: dict[str, str] = {}
+    for p, content in sorted((files or {}).items()):
+        norm = str(p).replace("\\", "/")
+        if not norm.endswith(".py"):
+            continue
+        low_p = norm.lower()
+        if "/tests/" in f"/{low_p}" or Path(low_p).name.startswith("test_") or Path(low_p).name.endswith("_test.py"):
+            continue
+        py_files[norm] = content or ""
+        # Index module dotted names both relative to backend/ and project root
+        no_ext = norm[:-3]
+        if no_ext.endswith("/__init__"):
+            no_ext = no_ext[:-9]
+        dotted_full = no_ext.replace("/", ".")
+        mod_to_path.setdefault(dotted_full, norm)
+        parts = dotted_full.split(".")
+        for i in range(1, len(parts)):
+            tail = ".".join(parts[i:])
+            if tail:
+                mod_to_path.setdefault(tail, norm)
+
+    def _resolve_import_module(cur_path: str, module: Optional[str], level: int) -> Optional[str]:
+        if level > 0:
+            cur_dir = str(Path(cur_path).parent).replace("\\", "/")
+            base_parts = [] if cur_dir in ("", ".") else cur_dir.split("/")
+            up = level - 1
+            if up > 0:
+                base_parts = base_parts[: max(0, len(base_parts) - up)]
+            if module:
+                base_parts.extend(module.split("."))
+            cand = ".".join(p for p in base_parts if p)
+            if cand in mod_to_path:
+                return mod_to_path[cand]
+            return None
+        if not module:
+            return None
+        return mod_to_path.get(module)
+
+    mod_info: dict[str, dict[str, Any]] = {}
+    for norm, src in py_files.items():
+        try:
+            tree = ast.parse(src, filename=norm)
+        except SyntaxError:
+            continue
+        info: dict[str, Any] = {
+            "routers": {},  # var_name -> prefix
+            "apps": set(),
+            "routes": [],  # list of route dicts
+            "imports": {},  # local_alias -> (resolved_path, attr_name_or_None)
+            "includes": [],  # list of mount dicts
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                base_mod = _resolve_import_module(norm, node.module, node.level)
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
+                    sub_path = _resolve_import_module(norm, sub_mod, node.level)
+                    if sub_path:
+                        info["imports"][local] = (sub_path, None)
+                    elif base_mod:
+                        info["imports"][local] = (base_mod, alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    resolved = mod_to_path.get(alias.name)
+                    if resolved:
+                        info["imports"][local] = (resolved, None)
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                cname = (
+                    node.value.func.id
+                    if isinstance(node.value.func, ast.Name)
+                    else (node.value.func.attr if isinstance(node.value.func, ast.Attribute) else "")
+                )
+                if cname == "APIRouter":
+                    pref = _ast_kw_str(node.value, "prefix") or ""
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            info["routers"][tgt.id] = pref
+                elif cname == "FastAPI":
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            info["apps"].add(tgt.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_src = ast.get_source_segment(src, node) or ""
+                is_prot = bool(
+                    re.search(r"Depends\s*\([^)]*(?:auth|user|token|bearer|verify|security)", fn_src, re.IGNORECASE)
+                )
+                for dec in node.decorator_list:
+                    if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+                        continue
+                    verb = dec.func.attr.upper()
+                    if verb not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+                        continue
+                    owner = dec.func.value.id if isinstance(dec.func.value, ast.Name) else ""
+                    if not owner:
+                        continue
+                    raw_path = _ast_const_str(dec.args[0]) if dec.args else ""
+                    if raw_path is None:
+                        continue
+                    sc_val: Optional[int] = None
+                    for kw in dec.keywords:
+                        if kw.arg == "status_code" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                            sc_val = kw.value.value
+                    info["routes"].append({
+                        "owner": owner,
+                        "method": verb,
+                        "raw_path": raw_path,
+                        "expected_statuses": [sc_val] if sc_val is not None else None,
+                        "is_protected": is_prot,
+                        "lineno": dec.lineno,
+                        "source_file": norm,
+                    })
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
+                if node.value.func.attr != "include_router" or not node.value.args:
+                    continue
+                parent_var = node.value.func.value.id if isinstance(node.value.func.value, ast.Name) else ""
+                mount_pref = _ast_kw_str(node.value, "prefix") or ""
+                arg0 = node.value.args[0]
+                target_file: Optional[str] = None
+                target_var: Optional[str] = None
+                if isinstance(arg0, ast.Attribute) and isinstance(arg0.value, ast.Name):
+                    imp = info["imports"].get(arg0.value.id)
+                    if imp and imp[1] is None:
+                        target_file, target_var = imp[0], arg0.attr
+                elif isinstance(arg0, ast.Name):
+                    if arg0.id in info["routers"]:
+                        target_file, target_var = norm, arg0.id
+                    else:
+                        imp = info["imports"].get(arg0.id)
+                        if imp:
+                            target_file = imp[0]
+                            target_var = imp[1] or "router"
+                if target_file and target_var:
+                    info["includes"].append({
+                        "parent_var": parent_var,
+                        "target_file": target_file,
+                        "target_var": target_var,
+                        "mount_prefix": mount_pref,
+                        "include_file": norm,
+                        "lineno": node.lineno,
+                    })
+        mod_info[norm] = info
+
+    resolved: list[dict[str, Any]] = []
+    mounted_keys: set[tuple[str, str]] = set()
+
+    def _emit_router_routes(
+        file_path: str,
+        router_var: str,
+        mount_prefixes: list[str],
+        include_file: str,
+        include_lineno: int,
+        visited: set[tuple[str, str]],
+    ) -> None:
+        key = (file_path, router_var)
+        if key in visited or file_path not in mod_info:
+            return
+        visited = visited | {key}
+        info = mod_info[file_path]
+        r_pref = info["routers"].get(router_var, "")
+        chain = [*mount_prefixes, r_pref]
+        for rt in info["routes"]:
+            if rt["owner"] != router_var:
+                continue
+            full_path = _join_url_prefixes(*chain, rt["raw_path"])
+            resolved.append({
+                "method": rt["method"],
+                "path": full_path,
+                "source_file": rt["source_file"],
+                "include_file": include_file,
+                "include_lineno": include_lineno,
+                "mount_prefix": _join_url_prefixes(*mount_prefixes) if any(mount_prefixes) else "",
+                "router_prefix": r_pref,
+                "raw_path": rt["raw_path"],
+                "expected_statuses": rt["expected_statuses"],
+                "is_protected": rt["is_protected"],
+                "lineno": rt["lineno"],
+            })
+        for inc in info["includes"]:
+            if inc["parent_var"] == router_var:
+                _emit_router_routes(
+                    inc["target_file"],
+                    inc["target_var"],
+                    [*chain, inc["mount_prefix"]],
+                    inc["include_file"],
+                    inc["lineno"],
+                    visited,
+                )
+
+    for norm, info in mod_info.items():
+        for inc in info["includes"]:
+            if inc["parent_var"] in info["apps"] or inc["parent_var"] not in info["routers"]:
+                mounted_keys.add((inc["target_file"], inc["target_var"]))
+                _emit_router_routes(
+                    inc["target_file"],
+                    inc["target_var"],
+                    [inc["mount_prefix"]] if inc["mount_prefix"] else [],
+                    inc["include_file"],
+                    inc["lineno"],
+                    set(),
+                )
+        for rt in info["routes"]:
+            if rt["owner"] in info["apps"]:
+                resolved.append({
+                    "method": rt["method"],
+                    "path": _join_url_prefixes(rt["raw_path"]),
+                    "source_file": rt["source_file"],
+                    "include_file": rt["source_file"],
+                    "include_lineno": rt["lineno"],
+                    "mount_prefix": "",
+                    "router_prefix": "",
+                    "raw_path": rt["raw_path"],
+                    "expected_statuses": rt["expected_statuses"],
+                    "is_protected": rt["is_protected"],
+                    "lineno": rt["lineno"],
+                })
+
+    # Also include unmounted routers so single-file router snippets still resolve cleanly
+    for norm, info in mod_info.items():
+        for r_var, r_pref in info["routers"].items():
+            if (norm, r_var) in mounted_keys:
+                continue
+            for rt in info["routes"]:
+                if rt["owner"] != r_var:
+                    continue
+                resolved.append({
+                    "method": rt["method"],
+                    "path": _join_url_prefixes(r_pref, rt["raw_path"]),
+                    "source_file": rt["source_file"],
+                    "include_file": rt["source_file"],
+                    "include_lineno": rt["lineno"],
+                    "mount_prefix": "",
+                    "router_prefix": r_pref,
+                    "raw_path": rt["raw_path"],
+                    "expected_statuses": rt["expected_statuses"],
+                    "is_protected": rt["is_protected"],
+                    "lineno": rt["lineno"],
+                })
+    return resolved
+
+
+def _find_fastapi_double_prefixes(files: dict[str, str]) -> list[str]:
+    """Detects doubled/overlapping FastAPI route prefixes across main.py and routers."""
+    issues: list[str] = []
+    seen: set[str] = set()
+    for rt in _resolve_fastapi_routes(files):
+        dup = _has_duplicated_route_prefix(rt["path"])
+        if not dup:
+            continue
+        loc = f"{rt['include_file']}:{rt['include_lineno']}"
+        parts_desc: list[str] = []
+        if rt["mount_prefix"]:
+            parts_desc.append(f"include_router prefix='{rt['mount_prefix']}'")
+        if rt["router_prefix"]:
+            parts_desc.append(f"APIRouter prefix='{rt['router_prefix']}'")
+        parts_desc.append(f"path='{rt['raw_path']}'")
+        msg = (
+            f"{loc}: FastAPI route prefix doubled ({dup}) -> "
+            f"'{rt['method']} {rt['path']}' ({' + '.join(parts_desc)}). "
+            "Declare the '/api/...' prefix in ONE place only."
+        )
+        if msg not in seen:
+            seen.add(msg)
+            issues.append(msg)
+    return issues
+
+
+def _build_synthetic_openapi_payload(schema: dict[str, Any], schemas_map: dict[str, Any], tag: str) -> dict[str, Any]:
+    """Builds a minimal valid JSON payload from an OpenAPI schema object."""
+    def _resolve(s: Any) -> dict[str, Any]:
+        if not isinstance(s, dict):
+            return {}
+        ref = s.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            return schemas_map.get(ref.rsplit("/", 1)[-1], {})
+        return s
+
+    resolved = _resolve(schema)
+    props = resolved.get("properties") if isinstance(resolved.get("properties"), dict) else {}
+    required = resolved.get("required") if isinstance(resolved.get("required"), list) else []
+    payload: dict[str, Any] = {}
+    for key, raw_prop in props.items():
+        prop = _resolve(raw_prop)
+        low_k = key.lower()
+        ptype = prop.get("type")
+        if not ptype and isinstance(prop.get("anyOf"), list):
+            non_null = [a for a in prop["anyOf"] if isinstance(a, dict) and a.get("type") != "null"]
+            if non_null:
+                prop = _resolve(non_null[0])
+                ptype = prop.get("type")
+        if key not in required and ptype is None:
+            continue
+        pformat = str(prop.get("format") or "").lower()
+        if "email" in low_k or pformat == "email":
+            payload[key] = f"smoke-{tag}@example.com"
+        elif "password" in low_k:
+            payload[key] = f"SmokePass!{tag}"
+        elif pformat == "date":
+            payload[key] = "2027-01-02"
+        elif pformat == "date-time":
+            payload[key] = "2027-01-02T12:00:00Z"
+        elif pformat == "uuid":
+            payload[key] = "00000000-0000-4000-8000-000000000001"
+        elif pformat == "uri":
+            payload[key] = "https://example.com"
+        elif "name" in low_k and ptype == "string":
+            payload[key] = f"Smoke User {tag}"
+        elif ptype == "string":
+            payload[key] = prop.get("default") or (prop.get("enum") or [f"smoke-{low_k}-{tag}"])[0]
+        elif ptype == "integer":
+            min_v = prop.get("minimum")
+            default_v = prop.get("default")
+            if isinstance(default_v, int):
+                payload[key] = default_v
+            elif isinstance(min_v, (int, float)):
+                payload[key] = int(min_v)
+            else:
+                payload[key] = 1
+        elif ptype == "number":
+            min_v = prop.get("minimum")
+            default_v = prop.get("default")
+            if isinstance(default_v, (int, float)):
+                payload[key] = default_v
+            elif isinstance(min_v, (int, float)):
+                payload[key] = float(min_v)
+            else:
+                payload[key] = 12.5
+        elif ptype == "boolean":
+            payload[key] = bool(prop.get("default", True))
+        elif ptype == "array":
+            payload[key] = []
+        elif ptype == "object":
+            payload[key] = {}
+    return payload
+
+
+def smoke_test_fastapi_app(
+    base_url: str,
+    *,
+    client: Any = None,
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Runs an end-to-end HTTP smoke test against a live FastAPI app (or injected httpx/TestClient).
+
+    Verifies:
+    1. ``/openapi.json`` loads and contains NO doubled path prefixes.
+    2. ``GET /api/health`` (if declared) returns 200.
+    3. Auth flow (if register/login/me exist): register -> login -> me (200) + bad token (401/403).
+    4. First CRUD collection route (if declared): POST -> GET -> PUT/PATCH -> DELETE.
+    """
+    import uuid
+    import httpx
+
+    tag = uuid.uuid4().hex[:8]
+    root_url = base_url.rstrip("/")
+    checks: list[dict[str, Any]] = []
+    owns_client = client is None
+    http = client or httpx.Client(base_url=root_url, timeout=timeout_seconds)
+
+    def _record(name: str, passed: bool, detail: str, *, status_code: Optional[int] = None) -> None:
+        checks.append({
+            "name": name,
+            "passed": bool(passed),
+            "status_code": status_code,
+            "detail": detail,
+        })
+
+    def _req(method: str, path: str, **kwargs: Any) -> Any:
+        target = path if owns_client else f"{root_url}{path}"
+        if owns_client:
+            return http.request(method, target, **kwargs)
+        # Support Starlette/FastAPI TestClient (relative paths) and MockTransport clients
+        try:
+            return http.request(method, path, **kwargs)
+        except httpx.UnsupportedProtocol:
+            return http.request(method, target, **kwargs)
+
+    double_prefix_paths: list[str] = []
+    openapi_paths: dict[str, Any] = {}
+    schemas_map: dict[str, Any] = {}
+    try:
+        try:
+            oa_resp = _req("GET", "/openapi.json")
+        except Exception as exc:
+            _record("openapi_reachable", False, f"Failed to reach /openapi.json: {exc}")
+            return {
+                "passed": False,
+                "base_url": root_url,
+                "checks": checks,
+                "failed": [c for c in checks if not c["passed"]],
+                "double_prefix_paths": [],
+                "openapi_paths": [],
+            }
+
+        if oa_resp.status_code != 200:
+            _record("openapi_reachable", False, f"/openapi.json returned HTTP {oa_resp.status_code}", status_code=oa_resp.status_code)
+            return {
+                "passed": False,
+                "base_url": root_url,
+                "checks": checks,
+                "failed": [c for c in checks if not c["passed"]],
+                "double_prefix_paths": [],
+                "openapi_paths": [],
+            }
+
+        oa_data = oa_resp.json()
+        openapi_paths = oa_data.get("paths") if isinstance(oa_data.get("paths"), dict) else {}
+        schemas_map = ((oa_data.get("components") or {}).get("schemas")) or {}
+        _record("openapi_reachable", True, f"Loaded {len(openapi_paths)} OpenAPI path(s)", status_code=200)
+
+        for route_path in sorted(openapi_paths.keys()):
+            dup = _has_duplicated_route_prefix(route_path)
+            if dup:
+                double_prefix_paths.append(route_path)
+        _record(
+            "openapi_no_double_prefixes",
+            not double_prefix_paths,
+            (
+                "No doubled route prefixes detected in OpenAPI schema"
+                if not double_prefix_paths
+                else f"Doubled route prefix(es) in OpenAPI: {', '.join(double_prefix_paths[:8])}"
+            ),
+        )
+
+        # Health endpoint
+        if "/api/health" in openapi_paths and "get" in {k.lower() for k in openapi_paths["/api/health"]}:
+            hr = _req("GET", "/api/health")
+            _record("health_check", hr.status_code == 200, f"GET /api/health -> HTTP {hr.status_code}", status_code=hr.status_code)
+
+        # Helper to extract JSON request schema for (path, method)
+        def _req_schema(path: str, method: str) -> dict[str, Any]:
+            ops = {k.lower(): v for k, v in (openapi_paths.get(path) or {}).items() if isinstance(v, dict)}
+            op = ops.get(method.lower()) or {}
+            content = ((op.get("requestBody") or {}).get("content")) or {}
+            j_entry = content.get("application/json") or {}
+            return j_entry.get("schema") or {}
+
+        def _has_op(path: str, method: str) -> bool:
+            return method.lower() in {k.lower() for k in (openapi_paths.get(path) or {})}
+
+        # Auth flow: register -> login -> me -> bad token check
+        auth_headers: dict[str, str] = {}
+        reg_path = next((p for p in ("/api/auth/register", "/auth/register") if _has_op(p, "POST")), None)
+        login_path = next((p for p in ("/api/auth/login", "/auth/login") if _has_op(p, "POST")), None)
+        me_path = next((p for p in ("/api/auth/me", "/auth/me") if _has_op(p, "GET")), None)
+
+        if reg_path and login_path:
+            reg_payload = _build_synthetic_openapi_payload(_req_schema(reg_path, "POST"), schemas_map, tag)
+            reg_resp = _req("POST", reg_path, json=reg_payload)
+            _record(
+                "auth_register",
+                reg_resp.status_code in (200, 201),
+                f"POST {reg_path} -> HTTP {reg_resp.status_code}",
+                status_code=reg_resp.status_code,
+            )
+            login_payload = {
+                k: v
+                for k, v in _build_synthetic_openapi_payload(_req_schema(login_path, "POST"), schemas_map, tag).items()
+            }
+            for k in list(login_payload.keys()):
+                if k in reg_payload:
+                    login_payload[k] = reg_payload[k]
+            login_resp = _req("POST", login_path, json=login_payload)
+            token: Optional[str] = None
+            if login_resp.status_code == 200:
+                try:
+                    ldata = login_resp.json()
+                    token = ldata.get("access_token") or ldata.get("token")
+                except Exception:
+                    token = None
+            _record(
+                "auth_login",
+                login_resp.status_code == 200 and bool(token),
+                f"POST {login_path} -> HTTP {login_resp.status_code}" + (" (token issued)" if token else " (no token)"),
+                status_code=login_resp.status_code,
+            )
+            if token:
+                auth_headers = {"Authorization": f"Bearer {token}"}
+            if me_path:
+                if auth_headers:
+                    me_ok = _req("GET", me_path, headers=auth_headers)
+                    _record(
+                        "auth_me_valid_token",
+                        me_ok.status_code == 200,
+                        f"GET {me_path} (valid token) -> HTTP {me_ok.status_code}",
+                        status_code=me_ok.status_code,
+                    )
+                me_bad = _req("GET", me_path, headers={"Authorization": "Bearer invalid.smoke.token"})
+                _record(
+                    "auth_me_invalid_token",
+                    me_bad.status_code in (401, 403),
+                    f"GET {me_path} (invalid token) -> HTTP {me_bad.status_code} (expected 401/403, not 500)",
+                    status_code=me_bad.status_code,
+                )
+
+        # CRUD round-trip on first non-auth collection endpoint
+        crud_col = next(
+            (
+                p
+                for p in sorted(openapi_paths.keys())
+                if "{" not in p
+                and "/auth" not in p.lower()
+                and "health" not in p.lower()
+                and _has_op(p, "POST")
+                and _has_op(p, "GET")
+                and not _has_duplicated_route_prefix(p)
+            ),
+            None,
+        )
+        if crud_col:
+            create_body = _build_synthetic_openapi_payload(_req_schema(crud_col, "POST"), schemas_map, tag)
+            cr = _req("POST", crud_col, json=create_body, headers=auth_headers)
+            created_id: Any = None
+            if cr.status_code in (200, 201):
+                try:
+                    c_json = cr.json()
+                    if isinstance(c_json, dict):
+                        created_id = c_json.get("id")
+                except Exception:
+                    created_id = None
+            _record(
+                "crud_create",
+                cr.status_code in (200, 201),
+                f"POST {crud_col} -> HTTP {cr.status_code}",
+                status_code=cr.status_code,
+            )
+            gr = _req("GET", crud_col, headers=auth_headers)
+            _record(
+                "crud_list",
+                gr.status_code == 200,
+                f"GET {crud_col} -> HTTP {gr.status_code}",
+                status_code=gr.status_code,
+            )
+            item_tpl = next(
+                (p for p in sorted(openapi_paths.keys()) if re.match(rf"^{re.escape(crud_col)}/\{{[^}}]+\}}$", p)),
+                None,
+            )
+            if created_id is not None and item_tpl:
+                item_path = re.sub(r"\{[^}]+\}", str(created_id), item_tpl, count=1)
+                if _has_op(item_tpl, "PUT") or _has_op(item_tpl, "PATCH"):
+                    upd_method = "PUT" if _has_op(item_tpl, "PUT") else "PATCH"
+                    upd_body = _build_synthetic_openapi_payload(_req_schema(item_tpl, upd_method), schemas_map, f"{tag}u")
+                    ur = _req(upd_method, item_path, json=upd_body or create_body, headers=auth_headers)
+                    _record(
+                        "crud_update",
+                        ur.status_code in (200, 204),
+                        f"{upd_method} {item_path} -> HTTP {ur.status_code}",
+                        status_code=ur.status_code,
+                    )
+                if _has_op(item_tpl, "DELETE"):
+                    dr = _req("DELETE", item_path, headers=auth_headers)
+                    _record(
+                        "crud_delete",
+                        dr.status_code in (200, 204),
+                        f"DELETE {item_path} -> HTTP {dr.status_code}",
+                        status_code=dr.status_code,
+                    )
+    finally:
+        if owns_client:
+            http.close()
+
+    failed = [c for c in checks if not c["passed"]]
+    return {
+        "passed": not failed,
+        "base_url": root_url,
+        "checks": checks,
+        "failed": failed,
+        "double_prefix_paths": double_prefix_paths,
+        "openapi_paths": sorted(openapi_paths.keys()),
+    }
+
+
+_AUTH_TOKEN_KEYS = frozenset({"token", "access_token", "auth_token", "authToken", "jwt", "jwt_token"})
+
+
+def _find_frontend_contract_issues(files: dict[str, str]) -> list[str]:
+    """Detects common generated React frontend bugs before preview runtime."""
+    issues: list[str] = []
+    fe_js: dict[str, str] = {}
+    for p, c in sorted((files or {}).items()):
+        norm = str(p).replace("\\", "/")
+        low = norm.lower()
+        if low.startswith("backend/") or "node_modules/" in low:
+            continue
+        if Path(low).suffix in (".js", ".jsx", ".ts", ".tsx"):
+            fe_js[norm] = c or ""
+    if not fe_js:
+        return issues
+
+    # 1. localStorage auth token key mismatch (e.g. AppContext sets 'token', api.js reads 'access_token')
+    token_keys_by_file: dict[str, set[str]] = {}
+    for p, src in fe_js.items():
+        found = set(
+            re.findall(
+                r"""localStorage\.(?:getItem|setItem|removeItem)\s*\(\s*['"](token|access_token|auth_token|authToken|jwt|jwt_token)['"]""",
+                src,
+            )
+        )
+        if found:
+            token_keys_by_file[p] = found
+    all_token_keys = set().union(*token_keys_by_file.values()) if token_keys_by_file else set()
+    if len(all_token_keys) > 1:
+        summary = ", ".join(f"{p} ({sorted(ks)})" for p, ks in sorted(token_keys_by_file.items())[:4])
+        issues.append(
+            f"Inconsistent localStorage auth token keys {sorted(all_token_keys)} across {summary}. Use one key everywhere (e.g., 'access_token')."
+        )
+
+    # 2. Escaped literal <Link>/<NavLink> text rendered to satisfy static nav analyzers
+    for p, src in fe_js.items():
+        if re.search(r"&lt;\s*/?\s*(?:Link|NavLink)\b", src):
+            issues.append(f"{p}: renders literal escaped '&lt;Link&gt;'/'&lt;NavLink&gt;' text instead of real navigation elements.")
+
+    # 3. Hidden <form onSubmit=...> (inputs/submit button outside form so Add/Submit does nothing)
+    for p, src in fe_js.items():
+        if re.search(
+            r"""<form\b[^>]*onSubmit\s*=[^>]*className\s*=\s*['"][^'"]*\bhidden\b[^'"]*['"]"""
+            r"""|<form\b[^>]*className\s*=\s*['"][^'"]*\bhidden\b[^'"]*['"][^>]*onSubmit\s*=""",
+            src,
+            re.IGNORECASE,
+        ):
+            issues.append(f"{p}: contains a hidden <form onSubmit=...> — keep inputs and submit button inside the visible <form>.")
+
+    # 4. authService.login / register object-vs-positional parameter mismatch
+    auth_param_style: dict[str, tuple[str, int, str]] = {}
+    for p, src in fe_js.items():
+        if "service" not in p.lower() and "/api." not in f"/{p.lower()}":
+            continue
+        for fn_name in ("login", "register"):
+            m_obj = re.search(rf"""\b(?:async\s+)?{fn_name}\s*\(\s*\{{([^}}]*)\}}\s*\)""", src)
+            m_pos = re.search(rf"""\b(?:async\s+)?{fn_name}\s*\(\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*\)""", src)
+            if m_obj:
+                auth_param_style[fn_name] = ("object", 1, p)
+            elif m_pos:
+                argc = len([x for x in m_pos.group(1).split(",") if x.strip()])
+                auth_param_style[fn_name] = ("positional", argc, p)
+    for p, src in fe_js.items():
+        for fn_name, (style, argc, def_file) in auth_param_style.items():
+            for cm in re.finditer(rf"""\bauthService\.{fn_name}\s*\(([^)]*)\)""", src):
+                arg_str = cm.group(1).strip()
+                if not arg_str:
+                    continue
+                is_obj_call = arg_str.startswith("{") or arg_str in ("formData", "credentials", "payload", "data")
+                is_multi_arg = "," in arg_str and not arg_str.startswith("{")
+                if style == "positional" and is_obj_call and not is_multi_arg:
+                    issues.append(
+                        f"{p}: calls authService.{fn_name}({arg_str}) with an object, but {def_file} expects {argc} positional argument(s)."
+                    )
+                elif style == "object" and is_multi_arg:
+                    issues.append(
+                        f"{p}: calls authService.{fn_name}({arg_str}) with positional arguments, but {def_file} expects an object parameter."
+                    )
+
+    # 4b. AppContext / AuthContext login & register object-vs-positional parameter mismatch
+    ctx_auth_style: dict[str, tuple[str, int, str]] = {}
+    ctx_auth_files: set[str] = set()
+    for p, src in fe_js.items():
+        if "context" not in p.lower() or "createContext" not in src:
+            continue
+        ctx_auth_files.add(p)
+        for fn_name in ("login", "register"):
+            m_obj = re.search(
+                rf"""\b(?:const|let|var)\s+{fn_name}\s*=\s*(?:async\s*)?\(\s*\{{([^}}]*)\}}\s*\)\s*=>"""
+                rf"""|\bfunction\s+{fn_name}\s*\(\s*\{{([^}}]*)\}}\s*\)"""
+                rf"""|\b(?:const|let|var)\s+{fn_name}\s*=\s*(?:async\s*)?\(\s*(?:credentials|userData|payload|data|formData)\s*\)\s*=>"""
+                rf"""|\bfunction\s+{fn_name}\s*\(\s*(?:credentials|userData|payload|data|formData)\s*\)""",
+                src,
+            )
+            m_pos = re.search(
+                rf"""\b(?:const|let|var)\s+{fn_name}\s*=\s*(?:async\s*)?\(\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*\)\s*=>"""
+                rf"""|\bfunction\s+{fn_name}\s*\(\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*\)""",
+                src,
+            )
+            if m_obj:
+                ctx_auth_style[fn_name] = ("object", 1, p)
+            elif m_pos:
+                params_raw = m_pos.group(1) or m_pos.group(2) or ""
+                argc = len([x for x in params_raw.split(",") if x.strip()])
+                ctx_auth_style[fn_name] = ("positional", argc, p)
+    for p, src in fe_js.items():
+        if p in ctx_auth_files:
+            continue
+        for fn_name, (style, argc, def_file) in ctx_auth_style.items():
+            # Only check files that actually consume `fn_name` from a React auth/app context
+            if not re.search(
+                rf"""const\s*\{{[^}}]*\b{fn_name}\b[^}}]*\}}\s*=\s*(?:use(?:App|Auth)(?:Context)?\s*\(|useContext\s*\(\s*(?:App|Auth)Context\s*\))""",
+                src,
+            ):
+                continue
+            for cm in re.finditer(rf"""(?<![.\w]){fn_name}\s*\(([^)]*)\)""", src):
+                prefix = src[max(0, cm.start() - 24):cm.start()]
+                if re.search(r"\b(?:function|const|let|var)\s+$", prefix):
+                    continue
+                arg_str = cm.group(1).strip()
+                if not arg_str:
+                    continue
+                is_obj_call = arg_str.startswith("{") or arg_str in ("formData", "credentials", "payload", "data")
+                is_multi_arg = "," in arg_str and not arg_str.startswith("{")
+                if style == "positional" and is_obj_call and not is_multi_arg:
+                    issues.append(
+                        f"{p}: calls context {fn_name}({arg_str}) with an object, but {def_file} expects {argc} positional argument(s)."
+                    )
+                elif style == "object" and is_multi_arg:
+                    issues.append(
+                        f"{p}: calls context {fn_name}({arg_str}) with positional arguments, but {def_file} expects an object parameter."
+                    )
+
+    # 5. AuthContext missing `token` export when App/ProtectedRoute consumes `{ token }`
+    ctx_provides_token = True
+    ctx_file: Optional[str] = None
+    for p, src in fe_js.items():
+        if "context" in p.lower() and re.search(r"Provider\s+value\s*=\s*\{\{([^}]*)\}\}", src):
+            m_val = re.search(r"Provider\s+value\s*=\s*\{\{([^}]*)\}\}", src)
+            if m_val and "login" in m_val.group(1) and "logout" in m_val.group(1):
+                ctx_file = p
+                if not re.search(r"\btoken\b", m_val.group(1)):
+                    ctx_provides_token = False
+    if ctx_file and not ctx_provides_token:
+        consumers = [
+            p for p, src in fe_js.items()
+            if p != ctx_file and re.search(r"const\s*\{[^}]*\btoken\b[^}]*\}\s*=\s*use(?:App|Auth)\s*\(", src)
+        ]
+        if consumers:
+            issues.append(
+                f"{ctx_file}: Provider value omits 'token', but {', '.join(consumers[:3])} destructures 'token' from context."
+            )
+
+    # 6. FastAPI OAuth2PasswordRequestForm login vs JSON frontend login request mismatch
+    oauth_form_login_files: list[str] = []
+    for p, c in sorted((files or {}).items()):
+        norm = str(p).replace("\\", "/")
+        if not norm.lower().endswith(".py") or "/tests/" in f"/{norm.lower()}":
+            continue
+        src = c or ""
+        if "OAuth2PasswordRequestForm" in src and re.search(
+            r"""@\w+\.post\s*\(\s*["'][^"']*login[^"']*["'][\s\S]{0,240}OAuth2PasswordRequestForm""",
+            src,
+            re.IGNORECASE,
+        ):
+            oauth_form_login_files.append(norm)
+    if oauth_form_login_files:
+        uses_form_encoded = any(
+            re.search(r"URLSearchParams|FormData|x-www-form-urlencoded", src, re.IGNORECASE)
+            for src in fe_js.values()
+        )
+        fe_login_callers = [
+            p for p, src in fe_js.items()
+            if re.search(r"""['"][^'"]*/auth/login['"]""", src, re.IGNORECASE)
+        ]
+        if fe_login_callers and not uses_form_encoded:
+            issues.append(
+                f"{', '.join(oauth_form_login_files[:2])}: POST login uses OAuth2PasswordRequestForm (form-data), "
+                f"but {', '.join(fe_login_callers[:2])} sends JSON. Use a JSON Pydantic LoginRequest {{ email, password }}."
+            )
+
+    # 7. Double `.data` unwrapping when services/api.* already returns `response.data`
+    unwrapped_service_methods: dict[tuple[str, str], str] = {}
+    wrapped_scalar_params: dict[tuple[str, str], tuple[int, str, str]] = {}
+    for p, src in fe_js.items():
+        if "service" not in p.lower() and "/api." not in f"/{p.lower()}":
+            continue
+        for obj_m in re.finditer(
+            r"""export\s+const\s+([A-Za-z_]\w*(?:Service|API|Api))\s*=\s*\{""",
+            src,
+        ):
+            obj_name = obj_m.group(1)
+            start = obj_m.end()
+            depth = 1
+            pos = start
+            while pos < len(src) and depth > 0:
+                ch = src[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                pos += 1
+            body = src[start : max(start, pos - 1)]
+            # Parse top-level async/sync methods inside the exported service object
+            m_depth = 0
+            for m_head in re.finditer(
+                r"""\b(?:async\s+)?([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{""",
+                body,
+            ):
+                # Ensure method header is at object depth 0
+                prefix_segment = body[: m_head.start()]
+                m_depth = prefix_segment.count("{") - prefix_segment.count("}")
+                if m_depth != 0:
+                    continue
+                fn_name = m_head.group(1)
+                raw_params = [
+                    x.strip().split("=", 1)[0].strip()
+                    for x in m_head.group(2).split(",")
+                    if x.strip()
+                ]
+                m_start = m_head.end()
+                b_depth = 1
+                b_pos = m_start
+                while b_pos < len(body) and b_depth > 0:
+                    ch = body[b_pos]
+                    if ch == "{":
+                        b_depth += 1
+                    elif ch == "}":
+                        b_depth -= 1
+                    b_pos += 1
+                fn_body = body[m_start : max(m_start, b_pos - 1)]
+                if re.search(r"""\breturn\s+(?:response|res|resp|r)\.data\b""", fn_body):
+                    unwrapped_service_methods[(obj_name, fn_name)] = p
+                # 8. Detect methods that wrap a scalar parameter in `{ param }` when calling axios/api
+                for p_idx, p_name in enumerate(raw_params):
+                    if not re.fullmatch(r"[A-Za-z_]\w*", p_name):
+                        continue
+                    if re.search(
+                        rf"""\b(?:api|axios)\.(?:post|put|patch)\s*\([^,]+,\s*\{{\s*{re.escape(p_name)}\s*\}}\s*[,)]""",
+                        fn_body,
+                    ):
+                        wrapped_scalar_params[(obj_name, fn_name)] = (p_idx, p_name, p)
+                        break
+
+    seen_fe_contract: set[str] = set()
+    for p, src in fe_js.items():
+        if unwrapped_service_methods:
+            for m_call in re.finditer(
+                r"""\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*await\s+([A-Za-z_]\w*(?:Service|API|Api))\.([A-Za-z_]\w*)\s*\(""",
+                src,
+            ):
+                var_name, obj_name, fn_name = m_call.group(1), m_call.group(2), m_call.group(3)
+                def_file = unwrapped_service_methods.get((obj_name, fn_name))
+                if not def_file:
+                    continue
+                tail = src[m_call.end() : m_call.end() + 450]
+                if re.search(rf"""(?<![.\w]){re.escape(var_name)}\.data\b""", tail):
+                    msg = (
+                        f"{p}: reads '{var_name}.data' after '{obj_name}.{fn_name}()', "
+                        f"but {def_file} already returns 'response.data' (double unwrapping)."
+                    )
+                    if msg not in seen_fe_contract:
+                        seen_fe_contract.add(msg)
+                        issues.append(msg)
+
+        if wrapped_scalar_params:
+            for (obj_name, fn_name), (p_idx, p_name, def_file) in wrapped_scalar_params.items():
+                for m_call in re.finditer(
+                    rf"""\b{re.escape(obj_name)}\.{re.escape(fn_name)}\s*\(([^)]*)\)""",
+                    src,
+                ):
+                    raw_args = m_call.group(1).strip()
+                    if not raw_args:
+                        continue
+                    # Split top-level args (respecting nested braces)
+                    args_list: list[str] = []
+                    cur: list[str] = []
+                    brace_lvl = 0
+                    for ch in raw_args:
+                        if ch == "{":
+                            brace_lvl += 1
+                        elif ch == "}":
+                            brace_lvl = max(0, brace_lvl - 1)
+                        elif ch == "," and brace_lvl == 0:
+                            args_list.append("".join(cur).strip())
+                            cur = []
+                            continue
+                        cur.append(ch)
+                    if cur:
+                        args_list.append("".join(cur).strip())
+                    if p_idx < len(args_list):
+                        arg_val = args_list[p_idx]
+                        if re.match(rf"""^\{{\s*{re.escape(p_name)}(?:\s*[:}}])""", arg_val):
+                            msg = (
+                                f"{p}: passes object '{arg_val}' to '{obj_name}.{fn_name}()', "
+                                f"but {def_file} already wraps '{p_name}' in '{{ {p_name} }}'."
+                            )
+                            if msg not in seen_fe_contract:
+                                seen_fe_contract.add(msg)
+                                issues.append(msg)
+
+    return issues
+
+
+def _find_css_syntax_issues(files: dict[str, str]) -> list[str]:
+    """Detects CSS syntax errors (unbalanced braces, comma instead of unit/semicolon) before Vite runs."""
+    issues: list[str] = []
+    for p, content in sorted((files or {}).items()):
+        norm = str(p).replace("\\", "/")
+        if not norm.lower().endswith(".css") or "node_modules/" in norm.lower():
+            continue
+        raw = content or ""
+        stripped = re.sub(r"/\*[\s\S]*?\*/", "", raw)
+        # 1. Balanced braces check
+        depth = 0
+        for ch in stripped:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    issues.append(f"{norm}: unexpected closing brace '}}'.")
+                    break
+        if depth > 0:
+            issues.append(f"{norm}: {depth} unclosed '{{' brace(s).")
+        # 2. Catch missing unit/semicolon typo like `font-size: 0.8, color: var(--danger);`
+        for lineno, line in enumerate((raw or "").splitlines(), start=1):
+            clean_line = re.sub(r"/\*.*?\*/", "", line)
+            if re.search(
+                r"\b(?:font-size|line-height|width|height|padding|margin|gap|border-radius|top|left|right|bottom)\s*:\s*-?\d+(?:\.\d+)?\s*,\s*[a-z-]+\s*:",
+                clean_line,
+                re.IGNORECASE,
+            ):
+                issues.append(f"{norm}:{lineno}: invalid CSS separator ',' instead of unit/';' -> `{line.strip()[:90]}`")
+    return issues
+
+
 def _find_python_framework_compat_issues(files: dict[str, str]) -> list[str]:
     """Detects recurring Python/FastAPI/Pydantic/passlib compatibility bugs before container run."""
     issues: list[str] = []
@@ -2617,6 +3798,35 @@ def _find_python_framework_compat_issues(files: dict[str, str]) -> list[str]:
                 if node.func.attr == "from_orm":
                     issues.append(
                         f"{p}:{node.lineno}: `.from_orm()` is Pydantic v1; use `.model_validate()`"
+                    )
+
+    # Detect delete_* service functions that return None (no return statement) while a router checks `if not delete_*(...)`
+    none_returning_deletes: set[str] = set()
+    for p in sorted(files):
+        if not p.endswith(".py") or "/services/" not in f"/{p.lower().replace(chr(92), '/')}":
+            continue
+        try:
+            tree = ast.parse(files.get(p) or "", filename=p)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("delete_"):
+                has_return_val = any(isinstance(sub, ast.Return) and sub.value is not None for sub in ast.walk(node))
+                if not has_return_val:
+                    none_returning_deletes.add(node.name)
+
+    if none_returning_deletes:
+        for p in sorted(files):
+            if not p.endswith(".py") or "/routers/" not in f"/{p.lower().replace(chr(92), '/')}":
+                continue
+            src = files.get(p) or ""
+            for fn_name in sorted(none_returning_deletes):
+                if re.search(
+                    rf"""\b([A-Za-z_]\w*)\s*=\s*{re.escape(fn_name)}\s*\([^)]*\)[\s\S]{{0,120}}\bif\s+not\s+\1\b""",
+                    src,
+                ):
+                    issues.append(
+                        f"{p}: checks truthiness of `{fn_name}(...)`, which returns None — return `True` after commit so DELETE doesn't return 404."
                     )
     return issues
 
@@ -3061,6 +4271,26 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                         target_mod=tmod,
                     ):
                         _add_issue(msg)
+
+        # Also catch bare module attribute reads like `Depends(auth_service.oauth2_scheme)`
+        call_func_nodes = {
+            node.func
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute) or node in call_func_nodes:
+                continue
+            attr = node.attr
+            if attr.startswith("_") or not isinstance(node.value, ast.Name):
+                continue
+            target_name = node.value.id
+            if target_name in mod_aliases:
+                tmod = mod_aliases[target_name]
+                if mod_dynamic.get(tmod) or tmod not in mod_exports:
+                    continue
+                if attr not in mod_exports[tmod]:
+                    _add_issue(f"{p}: module '{target_name}' has no attribute '{attr}' ({tmod})")
     return issues
 
 
@@ -4195,28 +5425,14 @@ def _discover_api_endpoints(files: dict[str, str], stack: str) -> list[dict[str,
         })
 
     if stack == "fastapi":
-        router_prefixes: dict[str, str] = {}
-        for p, c in files.items():
-            if not p.endswith(".py"):
-                continue
-            for vname, pref in re.findall(r"""\b([A-Za-z_]\w*)\s*=\s*APIRouter\s*\([^)]*prefix\s*=\s*["']([^"']+)["']""", c or ""):
-                router_prefixes[vname] = pref.rstrip("/")
-        for p, c in sorted(files.items()):
-            if not p.endswith(".py"):
-                continue
-            src = c or ""
-            for m in re.finditer(
-                r"""@([A-Za-z_]\w*)\.(get|post|put|patch|delete)\s*\(\s*["']([^"']+)["']([^)]*)\)""",
-                src,
-            ):
-                var_name, verb, raw_path, tail = m.group(1), m.group(2), m.group(3), m.group(4) or ""
-                pref = router_prefixes.get(var_name, "")
-                full_p = f"{pref}/{raw_path.lstrip('/')}" if pref and not raw_path.startswith(pref) else raw_path
-                sm = re.search(r"status_code\s*=\s*(\d{3})", tail)
-                exp = [int(sm.group(1))] if sm else None
-                fn_win = src[m.end() : m.end() + 260]
-                is_prot = bool(re.search(r"Depends\s*\([^)]*(?:auth|user|token|bearer|verify)", fn_win, re.IGNORECASE))
-                _add(verb, full_p, p, expected_statuses=exp, is_protected=is_prot)
+        for rt in _resolve_fastapi_routes(files):
+            _add(
+                rt["method"],
+                rt["path"],
+                rt["source_file"],
+                expected_statuses=rt["expected_statuses"],
+                is_protected=rt["is_protected"],
+            )
     elif stack == "flask":
         bp_prefixes: dict[str, str] = {}
         for p, c in files.items():
@@ -6102,6 +7318,19 @@ class PythonAdapter(BaseVerificationAdapter):
                     else "Missing FastAPI application entry point (no file instantiates FastAPI(...), e.g. main.py)"
                 ),
             })
+            fa_dup_prefixes = _find_fastapi_double_prefixes(files)
+            checks.append({
+                "adapter": self.name,
+                "name": "fastapi_route_prefixes",
+                "status": STATUS_FAILED if fa_dup_prefixes else STATUS_PASSED,
+                "passed": not fa_dup_prefixes,
+                "required": True,
+                "detail": (
+                    "All FastAPI router prefixes resolve cleanly without duplication"
+                    if not fa_dup_prefixes
+                    else f"Doubled FastAPI route prefix(es): {'; '.join(fa_dup_prefixes[:8])}"
+                ),
+            })
         if "flask" in profile.backend_frameworks:
             has_fl_app = any(re.search(r"\bFlask\s*\(", c or "") for c in py_files.values())
             checks.append({
@@ -6670,6 +7899,26 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
                 "passed": False,
                 "required": True,
                 "detail": f"React component prop mismatch: {'; '.join(bad_react_props[:6])}",
+            })
+        fe_contract_issues = _find_frontend_contract_issues(files)
+        if fe_contract_issues:
+            checks.append({
+                "adapter": self.name,
+                "name": "frontend_contract_integrity",
+                "status": STATUS_FAILED,
+                "passed": False,
+                "required": True,
+                "detail": f"Frontend contract issue(s): {'; '.join(fe_contract_issues[:6])}",
+            })
+        css_syntax_issues = _find_css_syntax_issues(files)
+        if css_syntax_issues:
+            checks.append({
+                "adapter": self.name,
+                "name": "css_syntax",
+                "status": STATUS_FAILED,
+                "passed": False,
+                "required": True,
+                "detail": f"CSS syntax error(s): {'; '.join(css_syntax_issues[:6])}",
             })
         has_mongoose, bad_mongoose_fields = _find_mongoose_query_field_mismatches(files)
         if has_mongoose:
@@ -8682,6 +9931,36 @@ class UniversalVerificationEngine:
                     "isolated": False,
                     "error_message": reason_ms,
                 })
+
+        if (
+            backend_url
+            and "fastapi" in profile.backend_frameworks
+            and (enable_full_app_integration or require_full_app_integration)
+        ):
+            smoke_res = await asyncio.to_thread(smoke_test_fastapi_app, backend_url)
+            smoke_ok = bool(smoke_res.get("passed"))
+            failed_details = "; ".join(
+                f"{f.get('name')}: {f.get('detail')}" for f in (smoke_res.get("failed") or [])[:5]
+            )
+            checks.append({
+                "adapter": "python",
+                "name": "fastapi_live_smoke_test",
+                "status": STATUS_PASSED if smoke_ok else STATUS_FAILED,
+                "passed": smoke_ok,
+                "required": bool(require_full_app_integration),
+                "detail": (
+                    f"Live FastAPI smoke test passed ({len(smoke_res.get('checks') or [])} check(s))"
+                    if smoke_ok
+                    else f"Live FastAPI smoke test failed: {failed_details or 'unknown error'}"
+                ),
+            })
+            execution_logs.append({
+                "stage": "api_runtime",
+                "label": f"FastAPI live smoke test ({backend_url})",
+                "status": "passed" if smoke_ok else "failed",
+                "isolated": False,
+                "error_message": None if smoke_ok else failed_details,
+            })
 
         if enable_browser_e2e or require_browser_e2e:
             from app.sandbox.browser_verifier import BrowserE2EVerifier

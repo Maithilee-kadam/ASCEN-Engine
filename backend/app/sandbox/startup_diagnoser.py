@@ -191,6 +191,31 @@ def diagnose_container_failure(
             "logs_excerpt": clean_logs[-400:],
         }
 
+    notarget_match = re.search(
+        r"no matching version found for\s+((?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)@([^\s.;]+)",
+        clean_logs,
+        re.IGNORECASE,
+    )
+    if notarget_match or ("code etarget" in low and "notarget" in low):
+        if notarget_match:
+            bad_pkg, bad_ver = notarget_match.group(1), notarget_match.group(2)
+            summary = f"npm could not find package '{bad_pkg}' version '{bad_ver}' (ETARGET)."
+            action = (
+                f"Remove '{bad_pkg}' from package.json if it is unused, "
+                f"or change its version specifier ('{bad_ver}') to a valid published npm version."
+            )
+        else:
+            summary = "npm could not find a matching published version for a declared dependency (ETARGET)."
+            action = "Check package.json for hallucinated/unused packages or nonexistent version specifiers."
+        return {
+            "category": "invalid_dependency_version",
+            "summary": summary,
+            "recommended_action": action,
+            "auto_recoverable": True,
+            "recovery_hint": "prune_unused_invalid_npm_dependency",
+            "logs_excerpt": clean_logs[-400:],
+        }
+
     if (
         "err_invalid_arg_type" in low
         or "keyerror:" in low
@@ -393,6 +418,12 @@ def _classify_execution_log(entry: dict[str, Any]) -> tuple[str, str, bool]:
             "dependency_error",
             "Add/fix the missing dependency or import path. Installing external packages requires approved network access.",
             False,
+        )
+    if cat == "invalid_dependency_version":
+        return (
+            "dependency_error",
+            container_diag["recommended_action"],
+            True,
         )
     if cat == "lockfile_mismatch":
         return (
