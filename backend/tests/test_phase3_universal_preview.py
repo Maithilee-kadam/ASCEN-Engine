@@ -561,3 +561,82 @@ def test_ensure_preview_router_basename_matches_singular_and_plural_preview():
     assert re.match(py_pat, "/api/v1/workspaces/ws123/live/3000/")
     assert re.match(py_pat, "/api/v1/workspaces/ws123/preview/svc123/")
     assert re.match(py_pat, "/api/v1/workspaces/ws123/previews/svc123/")
+
+
+def test_verify_preview_health_catches_static_export_error_even_with_clean_logs(client, db_session):
+    headers, ws_id = _register_and_upload(client, "p3staticerr@example.com", {
+        "frontend/package.json": json.dumps({"scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}),
+        "frontend/src/components/ui.jsx": "export function Progress() { return <div />; }\n",
+        "frontend/src/pages/Dash.jsx": (
+            "import { Progress, ProgressFilledTrack } from '../components/ui';\n"
+            "export default function Dash() { return <Progress><ProgressFilledTrack /></Progress>; }\n"
+        ),
+        "frontend/src/main.jsx": "import Dash from './pages/Dash';\nexport const x = <Dash />;\n",
+    })
+    ws = db_session.query(CodeWorkspace).filter(CodeWorkspace.id == ws_id).first()
+    svc = _seed_running_service(
+        db_session, ws_id=ws.id, user_id=ws.user_id, service_name="frontend", subdir="frontend",
+        runtime="node", host_port=45445, container_port=5173,
+    )
+    ok_resp = MagicMock(status_code=200)
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=ok_resp)
+
+    with patch.object(service_manager, "check_health", new=AsyncMock(return_value={"status": "running", "health_status": "healthy"})), \
+         patch.object(service_manager, "get_logs", new=AsyncMock(return_value={"id": svc.id, "status": "running", "logs": "VITE v5.4.21 ready in 500 ms\n"})), \
+         patch("app.sandbox.preview_manager.httpx.AsyncClient", return_value=mock_client):
+        ver = client.post(f"/api/v1/workspaces/{ws_id}/previews/{svc.id}/verify", headers=headers)
+
+    assert ver.status_code == 200, ver.text
+    vdata = ver.json()
+    assert vdata["verified"] is False
+    assert vdata["health_status"] == "unhealthy"
+    assert vdata["preview_url"] is None
+    assert "ProgressFilledTrack" in (vdata["error_message"] or "")
+
+
+def test_verify_preview_health_auto_unwraps_aliased_nested_router(client, db_session):
+    headers, ws_id = _register_and_upload(client, "p3autorouter@example.com", {
+        "frontend/package.json": json.dumps({"scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0", "react-router-dom": "^6.20.0", "vite": "^5.0.0"}}),
+        "frontend/src/main.jsx": (
+            "import React from 'react';\n"
+            "import { BrowserRouter } from 'react-router-dom';\n"
+            "import App from './App';\n"
+            "export const root = <BrowserRouter><App /></BrowserRouter>;\n"
+        ),
+        "frontend/src/App.jsx": (
+            "import React from 'react';\n"
+            "import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';\n"
+            "export default function App() { return (<Router><Routes><Route path='/' element={<div>OK</div>} /></Routes></Router>); }\n"
+        ),
+    })
+    ws = db_session.query(CodeWorkspace).filter(CodeWorkspace.id == ws_id).first()
+    svc = _seed_running_service(
+        db_session, ws_id=ws.id, user_id=ws.user_id, service_name="frontend", subdir="frontend",
+        runtime="node", host_port=45446, container_port=5173,
+    )
+    ok_resp = MagicMock(status_code=200)
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=ok_resp)
+
+    with patch.object(service_manager, "check_health", new=AsyncMock(return_value={"status": "running", "health_status": "healthy"})), \
+         patch.object(service_manager, "get_logs", new=AsyncMock(return_value={"id": svc.id, "status": "running", "logs": ""})), \
+         patch("app.sandbox.preview_manager.httpx.AsyncClient", return_value=mock_client):
+        ver = client.post(f"/api/v1/workspaces/{ws_id}/previews/{svc.id}/verify", headers=headers)
+
+    assert ver.status_code == 200, ver.text
+    vdata = ver.json()
+    assert vdata["verified"] is True, vdata
+    assert vdata["health_status"] == "healthy"
+
+    # Confirm App.jsx was persisted without nested Router and main.jsx got preview basename
+    updated_files = workspace_service.read_all_files(ws)
+    app_key = "frontend/src/App.jsx" if "frontend/src/App.jsx" in updated_files else "src/App.jsx"
+    main_key = "frontend/src/main.jsx" if "frontend/src/main.jsx" in updated_files else "src/main.jsx"
+    assert "BrowserRouter as Router" not in updated_files[app_key]
+    assert "<Router>" not in updated_files[app_key]
+    assert "basename=" in updated_files[main_key]

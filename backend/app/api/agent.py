@@ -1,3 +1,4 @@
+import re
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -74,6 +75,21 @@ def preview_project_blueprint(
     has_be = bool(stack.get("has_backend"))
     has_fe = bool(stack.get("has_frontend"))
     fe_ext = ".tsx" if stack.get("use_typescript") else ".jsx"
+    is_next = fe_kind == "nextjs"
+    next_ext = ".tsx" if (stack.get("use_typescript") or any(p.endswith(".tsx") for p in seen_paths)) else ".jsx"
+    fe_prefix = "frontend/" if (has_be or not is_next) else ""
+
+    def _fe_page_matches(needle: str) -> bool:
+        return any(
+            needle in p
+            for p in seen_paths
+            if (p.startswith("frontend/") if (has_be or not is_next) else (p.startswith("src/") or p.startswith("app/")))
+        )
+
+    def _fe_page_path(slug: str, pascal: str) -> str:
+        if is_next:
+            return f"{fe_prefix}src/app/{slug}/page{next_ext}"
+        return f"frontend/src/pages/{pascal}Page{fe_ext}"
 
     domain_mods = [
         m for m in (reqs.modules or [])
@@ -92,23 +108,25 @@ def preview_project_blueprint(
         elif has_be and be_kind == "express":
             _add_file(f"backend/src/routes/{slug}.js", "backend_entry", f"{mod.label} API routes")
         if has_fe and fe_kind in ("react-vite", "nextjs", "react"):
-            _add_file(f"frontend/src/pages/{pascal}Page{fe_ext}", "frontend_ui", f"{mod.label} page")
+            _add_file(_fe_page_path(slug, pascal), "frontend_ui", f"{mod.label} page")
 
     if has_fe and fe_kind in ("react-vite", "nextjs", "react"):
         for pg in (reqs.pages or []):
             pg_clean = pg.strip().lower()
             if pg_clean in ("home",):
+                if is_next and not any(re.search(r"(?:^|/)(?:src/)?app/page\.(?:tsx|jsx|ts|js)$", p) for p in seen_paths):
+                    _add_file(f"{fe_prefix}src/app/page{next_ext}", "frontend_ui", "Home page")
                 continue
             pascal = pg_clean.capitalize()
-            if not any(pg_clean in p for p in seen_paths if p.startswith("frontend/")):
-                _add_file(f"frontend/src/pages/{pascal}Page{fe_ext}", "frontend_ui", f"{pascal} page")
+            if not _fe_page_matches(pg_clean):
+                _add_file(_fe_page_path(pg_clean, pascal), "frontend_ui", f"{pascal} page")
         if any(c.startswith("auth.") for c in (reqs.auth_capabilities or [])):
-            if "auth.login" in reqs.auth_capabilities and not any("login" in p for p in seen_paths if p.startswith("frontend/")):
-                _add_file(f"frontend/src/pages/LoginPage{fe_ext}", "frontend_ui", "Login page")
-            if "auth.register" in reqs.auth_capabilities and not any("register" in p or "signup" in p for p in seen_paths if p.startswith("frontend/")):
-                _add_file(f"frontend/src/pages/RegisterPage{fe_ext}", "frontend_ui", "Registration page")
-            if not any("dashboard" in p for p in seen_paths if p.startswith("frontend/")) and any(m.token == "dashboard" for m in (reqs.modules or [])):
-                _add_file(f"frontend/src/pages/DashboardPage{fe_ext}", "frontend_ui", "Dashboard page")
+            if "auth.login" in reqs.auth_capabilities and not _fe_page_matches("login"):
+                _add_file(_fe_page_path("login", "Login"), "frontend_ui", "Login page")
+            if "auth.register" in reqs.auth_capabilities and not (_fe_page_matches("register") or _fe_page_matches("signup")):
+                _add_file(_fe_page_path("register", "Register"), "frontend_ui", "Registration page")
+            if not _fe_page_matches("dashboard") and any(m.token == "dashboard" for m in (reqs.modules or [])):
+                _add_file(_fe_page_path("dashboard", "Dashboard"), "frontend_ui", "Dashboard page")
 
     return {
         "is_project_goal": True,

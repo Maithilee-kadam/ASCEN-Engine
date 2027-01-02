@@ -74,7 +74,7 @@ def test_dynamic_api_key_lifecycle_encryption_and_live_switching(client, db_sess
     assert raw_secret_2 not in upd.text
     assert get_effective_api_key("openrouter", user_id=user_id) == raw_secret_2
 
-    # Adding a second active key for same provider deactivates the first
+    # Adding a second active key for same provider keeps BOTH active (multi-key pooling)
     c2 = client.post(
         "/api/v1/api-keys",
         headers=headers,
@@ -88,12 +88,17 @@ def test_dynamic_api_key_lifecycle_encryption_and_live_switching(client, db_sess
     assert c2.status_code == 201
     listing = client.get("/api/v1/api-keys", headers=headers).json()
     by_id = {x["id"]: x for x in listing["keys"]}
-    assert by_id[k1["id"]]["is_active"] is False
+    assert by_id[k1["id"]]["is_active"] is True
     assert by_id[c2.json()["id"]]["is_active"] is True
     assert get_effective_api_key("openrouter", user_id=user_id) == "sk-or-v1-newer-55667788"
 
-    # Revoking active key removes it cleanly and resets health ai_configured
+    # Revoking newest key falls back cleanly to the remaining active key
     assert client.delete(f"/api/v1/api-keys/{c2.json()['id']}", headers=headers).status_code == 204
+    assert get_effective_api_key("openrouter", user_id=user_id) == raw_secret_2
+    assert client.get("/api/v1/health").json()["ai_configured"] is True
+
+    # Revoking the last active key resets health ai_configured
+    assert client.delete(f"/api/v1/api-keys/{k1['id']}", headers=headers).status_code == 204
     assert get_effective_key_source("openrouter", user_id=user_id) == "none"
     assert client.get("/api/v1/health").json()["ai_configured"] is False
 

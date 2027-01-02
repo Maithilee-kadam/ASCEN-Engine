@@ -501,3 +501,52 @@ async def test_defects7_8_run_goal_and_resume_goal_validate_build_docs_identical
     assert bool(res_docs_cp.get("batch_quality_issues")) == bool(run_docs_cp.get("batch_quality_issues"))
     assert bool(res_docs_cp.get("parse_diagnostics")) == bool(run_docs_cp.get("parse_diagnostics"))
     assert model_degradation_tracker.get_status("cohere", "command-a-03-2025")["recent_failure_count"] >= 1
+
+
+def test_task_manager_todo_domain_values_not_rejected_as_placeholders():
+    valid_domain_files = {
+        "backend/app/models/entities.py": (
+            "import enum\n"
+            "class TaskStatus(str, enum.Enum):\n"
+            "    TODO = 'todo'\n"
+            "    IN_PROGRESS = 'in_progress'\n"
+            "    DONE = 'done'\n"
+            "class Task:\n"
+            "    status = 'todo'  # todo, in_progress, done\n"
+            "    # valid: TODO, IN_PROGRESS, DONE\n"
+        ),
+        "backend/app/schemas/schemas.py": (
+            "from pydantic import BaseModel\n"
+            "class TaskCreate(BaseModel):\n"
+            "    title: str\n"
+            "    status: str = 'todo'\n"
+        ),
+        "backend/tests/test_api.py": (
+            "def test_create_task():\n"
+            "    payload = {'title': 'Buy milk', 'status': 'todo'}\n"
+            "    assert payload['status'] == 'todo'\n"
+        ),
+        "frontend/src/index.css": (
+            ":root { --status-todo: #f59e0b; }\n"
+            ".badge-todo { color: var(--status-todo); }\n"
+        ),
+        "frontend/src/pages/TaskPage.jsx": (
+            "export default function TaskPage() {\n"
+            "  const status = 'todo';\n"
+            "  return <span data-status={status}>Todo</span>;\n"
+            "}\n"
+        ),
+    }
+    res = validate_batch_output_quality(valid_domain_files, expected_targets=list(valid_domain_files.keys()))
+    assert res["valid"] is True, res["invalid_files"]
+    assert res["invalid_files"] == []
+
+    # Real TODO/FIXME comments must still be rejected
+    bad_comment_files = {
+        "backend/app/x.py": "def run():\n    # todo: implement later\n    return 1\n",
+        "frontend/src/y.js": "export function y() {\n  // FIXME handle error\n}\n",
+        "frontend/src/z.css": "/* TODO add spacing */\n.a { display: block; }\n",
+    }
+    bad_res = validate_batch_output_quality(bad_comment_files, expected_targets=list(bad_comment_files.keys()))
+    assert bad_res["valid"] is False
+    assert {x["path"] for x in bad_res["invalid_files"]} == set(bad_comment_files.keys())

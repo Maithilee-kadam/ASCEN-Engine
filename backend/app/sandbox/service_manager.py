@@ -40,6 +40,7 @@ from app.core.logging import logger
 from app.database.models import CodeWorkspace, RuntimePullApproval, WorkspaceServiceInstance
 from app.sandbox.docker_runner import (
     DockerSandboxRunner,
+    create_subprocess_compat,
     docker_runner,
     filter_safe_env,
     get_docker_semaphore,
@@ -168,7 +169,51 @@ def _check_tcp_port(host: str, port: int, timeout: float = 0.4) -> bool:
         return False
 
 
-async def _check_http_ready(host: str, port: int, timeout: float = 1.5) -> bool:
+_MEM_LIMIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgKMG]?)[bB]?\s*$")
+
+
+def _parse_memory_limit_bytes(limit: Optional[str]) -> int:
+    if not limit:
+        return 0
+    m = _MEM_LIMIT_RE.match(str(limit))
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}.get(unit, 1)
+    return int(val * mult)
+
+
+def _max_cpu_limit(*limits: Optional[str]) -> str:
+    best = "1.0"
+    best_val = 0.0
+    for lim in limits:
+        if not lim:
+            continue
+        try:
+            val = float(str(lim).strip())
+        except ValueError:
+            continue
+        if val > best_val:
+            best_val = val
+            best = str(lim).strip()
+    return best
+
+
+def _max_memory_limit(*limits: Optional[str]) -> str:
+    best = "512m"
+    best_bytes = 0
+    for lim in limits:
+        if not lim:
+            continue
+        parsed = _parse_memory_limit_bytes(lim)
+        if parsed > best_bytes:
+            best_bytes = parsed
+            best = str(lim).strip()
+    return best
+
+
+async def _check_http_ready(host: str, port: int, timeout: float = 15.0) -> bool:
     try:
         import httpx
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as hclient:
@@ -294,14 +339,80 @@ def _append_missing_dependency_to_manifest(
     return None
 
 
+def _build_sibling_preview_env(
+    db: Session,
+    *,
+    workspace_id: str,
+    current_service_id: str,
+    current_service_name: str,
+    current_runtime: str,
+    base_env: Optional[dict[str, str]],
+) -> dict[str, str]:
+    """Auto-wires dynamic loopback preview URLs/CORS between sibling services in a workspace."""
+    merged = dict(base_env or {})
+    siblings = (
+        db.query(WorkspaceServiceInstance)
+        .filter(
+            WorkspaceServiceInstance.workspace_id == workspace_id,
+            WorkspaceServiceInstance.id != current_service_id,
+            WorkspaceServiceInstance.status == "running",
+            WorkspaceServiceInstance.host_port.isnot(None),
+        )
+        .all()
+    )
+    rt_low = (current_runtime or "").lower()
+    name_low = (current_service_name or "").lower()
+    is_fe = "front" in name_low or "web" in name_low or "ui" in name_low or rt_low == "node"
+    is_be = "back" in name_low or "api" in name_low or "server" in name_low or rt_low in ("python", "java", "go", "rust", "dotnet", "php")
+
+    if is_fe and not any(k in merged for k in ("VITE_API_URL", "NEXT_PUBLIC_API_URL")):
+        be_sib = next(
+            (
+                s for s in siblings
+                if (s.service_name or "").lower() in ("backend", "api", "server")
+                or (s.runtime or "").lower() in ("python", "java", "go", "rust", "dotnet", "php")
+            ),
+            None,
+        )
+        if be_sib and be_sib.host_port:
+            be_url = f"http://127.0.0.1:{int(be_sib.host_port)}"
+            merged.setdefault("VITE_API_URL", be_url)
+            merged.setdefault("NEXT_PUBLIC_API_URL", be_url)
+
+    if is_be and "CORS_ORIGINS" not in merged:
+        origins = [
+            "http://localhost:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1:3000",
+        ]
+        for s in siblings:
+            if s.host_port and (
+                "front" in (s.service_name or "").lower()
+                or "web" in (s.service_name or "").lower()
+                or (s.runtime or "").lower() == "node"
+            ):
+                orig = f"http://127.0.0.1:{int(s.host_port)}"
+                if orig not in origins:
+                    origins.append(orig)
+        cors_val = ",".join(origins)
+        if len(cors_val) <= 256:
+            merged["CORS_ORIGINS"] = cors_val
+
+    return filter_safe_env(merged)
+
+
 def _readiness_timeout_for_command(command: Optional[str]) -> float:
     cmd = (command or "").lower()
     has_slow_build = any(
         k in cmd
-        for k in ("mvn", "spring-boot", "gradle", "cargo", "dotnet", "sbt", "go run")
+        for k in (
+            "mvn", "spring-boot", "gradle", "cargo", "dotnet", "sbt", "go run",
+            "next dev", "next start", "next build", "nuxt dev", "ng serve", "remix dev",
+        )
     )
     if has_slow_build:
-        return 120.0
+        return 150.0
     has_install = any(k in cmd for k in ("install", "ci &&", "restore"))
     return 90.0 if has_install else 45.0
 
@@ -321,6 +432,26 @@ def _split_install_and_start(command: str) -> tuple[Optional[str], str]:
     if head_s and tail_s and _INSTALL_PREFIX_RE.match(head_s):
         return head_s, tail_s
     return None, command
+
+
+def _prefer_warm_npm_install(command: str, workspace_dir: Path, subdir: str) -> str:
+    """Rewrites 'npm ci' to 'npm install --no-audit --no-fund' when node_modules already exists.
+
+    Avoids deleting and reinstalling a warm node_modules tree on every dev server restart,
+    which routinely consumes 60s+ of the 90s service readiness budget.
+    """
+    if not command or not re.search(r"\bnpm\s+ci\b", command, re.IGNORECASE):
+        return command
+    try:
+        base = workspace_dir.resolve()
+        sub = (subdir or ".").strip().strip("/")
+        target = (base if sub in ("", ".") else (base / sub)).resolve()
+        target.relative_to(base)
+        if not (target / "node_modules").is_dir():
+            return command
+    except Exception:
+        return command
+    return re.sub(r"\bnpm\s+ci\b", "npm install --no-audit --no-fund", command, count=1, flags=re.IGNORECASE)
 
 
 def _serialize_service(row: WorkspaceServiceInstance) -> dict[str, Any]:
@@ -343,6 +474,7 @@ def _serialize_service(row: WorkspaceServiceInstance) -> dict[str, Any]:
         "allow_inter_service_network": bool(row.allow_inter_service_network),
         "allow_outbound_network": bool(row.allow_outbound_network),
         "allow_loopback_preview": bool(row.allow_loopback_preview),
+        "extra_env": filter_safe_env((row.config_json or {}).get("extra_env")),
         "container_port": row.container_port,
         "host_port": row.host_port,
         "preview_url": preview_url,
@@ -380,6 +512,10 @@ class WorkspaceServiceManager:
         )
         return [_serialize_service(r) for r in rows]
 
+    def get_service_detail(self, db: Session, *, user_id: str, workspace_id: str, service_id: str) -> dict[str, Any]:
+        row = self._get_owned(db, user_id=user_id, workspace_id=workspace_id, service_id=service_id)
+        return _serialize_service(row)
+
     def _get_owned(self, db: Session, *, user_id: str, workspace_id: str, service_id: str) -> WorkspaceServiceInstance:
         row = (
             db.query(WorkspaceServiceInstance)
@@ -408,7 +544,7 @@ class WorkspaceServiceManager:
             return False, False
         async with get_docker_semaphore():
             try:
-                insp = await asyncio.create_subprocess_exec(
+                insp = await create_subprocess_compat(
                     docker_bin, "network", "inspect", network_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -428,7 +564,7 @@ class WorkspaceServiceManager:
                     "--label", f"ascen.owner_db={owner_db or _db_owner_id()}",
                     network_name,
                 ])
-                create = await asyncio.create_subprocess_exec(
+                create = await create_subprocess_compat(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -453,7 +589,7 @@ class WorkspaceServiceManager:
             return False
         for attempt in range(MAX_CLEANUP_RETRIES):
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "network", "rm", network_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -590,7 +726,7 @@ class WorkspaceServiceManager:
         )
         try:
             async with get_docker_semaphore():
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -601,7 +737,7 @@ class WorkspaceServiceManager:
                 err_txt = redact_secrets(stderr_b.decode("utf-8", errors="replace"))[:480]
                 return False, err_txt or "Failed to start dependency preparation container."
 
-            wait_proc = await asyncio.create_subprocess_exec(
+            wait_proc = await create_subprocess_compat(
                 docker_bin, "wait", prep_name,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -745,7 +881,7 @@ class WorkspaceServiceManager:
 
         cfg = get_settings()
         cpu_limit = str(cfg.SANDBOX_CPU_LIMIT)
-        memory_limit = str(profile.get("memory_limit") or cfg.SANDBOX_MEMORY_LIMIT)
+        memory_limit = _max_memory_limit(profile.get("memory_limit"), cfg.SANDBOX_MEMORY_LIMIT)
         pids_limit = int(profile.get("pids_limit") or cfg.SANDBOX_PIDS_LIMIT)
         tmpfs_size = str(profile.get("tmpfs_size") or "128m")
         if tmpfs_size not in ("64m", "128m", "256m"):
@@ -930,7 +1066,7 @@ class WorkspaceServiceManager:
                     WorkspaceServiceInstance.status == "awaiting_approval",
                 )
                 .update(
-                    {"status": "starting", "approved_at": _utcnow()},
+                    {"status": "starting", "approved_at": _utcnow(), "error_message": None},
                     synchronize_session=False,
                 )
             )
@@ -939,83 +1075,111 @@ class WorkspaceServiceManager:
                 raise ValidationError("Service approval has already been used.")
             db.refresh(row)
 
-            avail = await self.runner.detect_availability_async()
-            if not avail.get("available"):
-                row.status = "sandbox_unavailable"
-                row.error_message = avail.get("reason", "Docker unavailable.")
+            network_name: Optional[str] = None
+            created_network = False
+            try:
+                avail = await self.runner.detect_availability_async()
+                if not avail.get("available"):
+                    row.status = "sandbox_unavailable"
+                    row.error_message = avail.get("reason", "Docker unavailable.")
+                    row.stopped_at = _utcnow()
+                    db.commit()
+                    db.refresh(row)
+                    return _serialize_service(row)
+
+                ws_files_dir = self.ws_service.get_files_dir(user_id, ws.id)
+                safe_dir = self.runner.validate_workspace_path(user_id, ws_files_dir)
+
+                owner_db = _db_owner_id(db)
+                if any_net:
+                    network_name = workspace_network_name(ws.id, outbound=bool(allow_outbound_network))
+                    net_ok, created_network = await self._ensure_workspace_network(
+                        network_name,
+                        workspace_id=ws.id,
+                        outbound=bool(allow_outbound_network),
+                        owner_db=owner_db,
+                    )
+                    if not net_ok:
+                        row.status = "failed"
+                        row.health_status = "unhealthy"
+                        row.error_message = "Failed to create isolated workspace Docker network (fail-closed)."
+                        row.stopped_at = _utcnow()
+                        db.commit()
+                        db.refresh(row)
+                        return _serialize_service(row)
+
+                tried_ports: set[int] = set()
+                last_err = ""
+                safe_extra_env = _build_sibling_preview_env(
+                    db,
+                    workspace_id=ws.id,
+                    current_service_id=row.id,
+                    current_service_name=row.service_name,
+                    current_runtime=rt_key,
+                    base_env=filter_safe_env(extra_env) or filter_safe_env((row.config_json or {}).get("extra_env")),
+                )
+                cache_mount, cache_is_cold = self._ensure_workspace_runtime_cache(
+                    user_id, ws.id, rt_key, profile
+                )
+                install_part, start_part = _split_install_and_start(row.command)
+                prep_cmd = profile.get("prepare_command") or install_part
+                active_cmd = _prefer_warm_npm_install(row.command, safe_dir, row.subdir)
+                if allow_outbound_network and cache_is_cold and prep_cmd:
+                    prep_ok, prep_err = await self._run_prepare_step(
+                        workspace_id=ws.id,
+                        user_id=user_id,
+                        service_id=row.id,
+                        service_name=row.service_name,
+                        workspace_dir=safe_dir,
+                        subdir=row.subdir,
+                        image=row.image,
+                        profile=profile,
+                        prepare_command=str(prep_cmd),
+                        network_name=network_name,
+                        allow_inter_service_network=bool(allow_inter_service_network),
+                        allow_outbound_network=bool(allow_outbound_network),
+                        cpu_limit=cpu_limit,
+                        memory_limit=memory_limit,
+                        pids_limit=pids_limit,
+                        tmpfs_size=tmpfs_size,
+                        extra_env=safe_extra_env,
+                        cache_mount=cache_mount,
+                        owner_db=owner_db,
+                    )
+                    if not prep_ok:
+                        if created_network and network_name:
+                            await self._remove_network_if_unused(network_name)
+                        row.status = "failed"
+                        row.health_status = "unhealthy"
+                        row.container_name = None
+                        row.network_name = None
+                        row.host_port = None
+                        row.error_message = prep_err or "Dependency preparation failed."
+                        row.stopped_at = _utcnow()
+                        db.commit()
+                        db.refresh(row)
+                        return _serialize_service(row)
+                    if install_part and not profile.get("prepare_command"):
+                        active_cmd = start_part
+            except Exception as exc:
+                logger.warning(
+                    "[SERVICE] prestart_error id=%s name=%s exc=%s",
+                    row.id,
+                    row.service_name,
+                    type(exc).__name__,
+                )
+                if created_network and network_name:
+                    await self._remove_network_if_unused(network_name)
+                row.status = "failed"
+                row.health_status = "unhealthy"
+                row.container_name = None
+                row.network_name = None
+                row.host_port = None
+                row.error_message = f"Service container failed before launch ({type(exc).__name__})."
                 row.stopped_at = _utcnow()
                 db.commit()
                 db.refresh(row)
                 return _serialize_service(row)
-
-            ws_files_dir = self.ws_service.get_files_dir(user_id, ws.id)
-            safe_dir = self.runner.validate_workspace_path(user_id, ws_files_dir)
-
-            owner_db = _db_owner_id(db)
-            network_name: Optional[str] = None
-            created_network = False
-            if any_net:
-                network_name = workspace_network_name(ws.id, outbound=bool(allow_outbound_network))
-                net_ok, created_network = await self._ensure_workspace_network(
-                    network_name,
-                    workspace_id=ws.id,
-                    outbound=bool(allow_outbound_network),
-                    owner_db=owner_db,
-                )
-                if not net_ok:
-                    row.status = "failed"
-                    row.error_message = "Failed to create isolated workspace Docker network (fail-closed)."
-                    row.stopped_at = _utcnow()
-                    db.commit()
-                    db.refresh(row)
-                    return _serialize_service(row)
-
-            tried_ports: set[int] = set()
-            last_err = ""
-            safe_extra_env = filter_safe_env(extra_env) or filter_safe_env((row.config_json or {}).get("extra_env"))
-            cache_mount, cache_is_cold = self._ensure_workspace_runtime_cache(
-                user_id, ws.id, rt_key, profile
-            )
-            install_part, start_part = _split_install_and_start(row.command)
-            prep_cmd = profile.get("prepare_command") or install_part
-            active_cmd = row.command
-            if allow_outbound_network and cache_is_cold and prep_cmd:
-                prep_ok, prep_err = await self._run_prepare_step(
-                    workspace_id=ws.id,
-                    user_id=user_id,
-                    service_id=row.id,
-                    service_name=row.service_name,
-                    workspace_dir=safe_dir,
-                    subdir=row.subdir,
-                    image=row.image,
-                    profile=profile,
-                    prepare_command=str(prep_cmd),
-                    network_name=network_name,
-                    allow_inter_service_network=bool(allow_inter_service_network),
-                    allow_outbound_network=bool(allow_outbound_network),
-                    cpu_limit=cpu_limit,
-                    memory_limit=memory_limit,
-                    pids_limit=pids_limit,
-                    tmpfs_size=tmpfs_size,
-                    extra_env=safe_extra_env,
-                    cache_mount=cache_mount,
-                    owner_db=owner_db,
-                )
-                if not prep_ok:
-                    if created_network and network_name:
-                        await self._remove_network_if_unused(network_name)
-                    row.status = "failed"
-                    row.health_status = "unhealthy"
-                    row.container_name = None
-                    row.network_name = None
-                    row.host_port = None
-                    row.error_message = prep_err or "Dependency preparation failed."
-                    row.stopped_at = _utcnow()
-                    db.commit()
-                    db.refresh(row)
-                    return _serialize_service(row)
-                if install_part and not profile.get("prepare_command"):
-                    active_cmd = start_part
 
             recovery_attempts = 0
             max_recovery_attempts = 2
@@ -1064,7 +1228,7 @@ class WorkspaceServiceManager:
                 )
                 try:
                     async with get_docker_semaphore():
-                        proc = await asyncio.create_subprocess_exec(
+                        proc = await create_subprocess_compat(
                             *args,
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
@@ -1247,8 +1411,12 @@ class WorkspaceServiceManager:
         _, profile = resolve_runtime_profile(row.runtime)
         cfg_json = row.config_json or {}
         cfg = get_settings()
-        cpu_limit = str(cfg_json.get("cpu_limit") or cfg.SANDBOX_CPU_LIMIT)
-        memory_limit = str(cfg_json.get("memory_limit") or cfg.SANDBOX_MEMORY_LIMIT)
+        cpu_limit = _max_cpu_limit(cfg_json.get("cpu_limit"), cfg.SANDBOX_CPU_LIMIT)
+        memory_limit = _max_memory_limit(
+            cfg_json.get("memory_limit"),
+            profile.get("memory_limit"),
+            cfg.SANDBOX_MEMORY_LIMIT,
+        )
         pids_limit = max(
             int(cfg_json.get("pids_limit") or cfg.SANDBOX_PIDS_LIMIT),
             int(profile.get("pids_limit") or 0),
@@ -1283,6 +1451,7 @@ class WorkspaceServiceManager:
             cache_mount, _ = self._ensure_workspace_runtime_cache(
                 user_id, workspace_id, row.runtime, profile
             )
+            active_restart_cmd = _prefer_warm_npm_install(row.command, safe_dir, row.subdir)
             attempts = MAX_PORT_BIND_RETRIES if (row.allow_loopback_preview and row.container_port) else 1
             for attempt in range(attempts):
                 container_name = f"ascen-svc-{row.id[:12]}-{uuid.uuid4().hex[:6]}"
@@ -1308,7 +1477,7 @@ class WorkspaceServiceManager:
                     subdir=row.subdir,
                     image=row.image,
                     profile=profile,
-                    command=row.command,
+                    command=active_restart_cmd,
                     allow_inter_service_network=bool(row.allow_inter_service_network),
                     allow_outbound_network=bool(row.allow_outbound_network),
                     allow_loopback_preview=bool(row.allow_loopback_preview),
@@ -1319,13 +1488,20 @@ class WorkspaceServiceManager:
                     memory_limit=memory_limit,
                     pids_limit=pids_limit,
                     tmpfs_size=tmpfs_size,
-                    extra_env=filter_safe_env((row.config_json or {}).get("extra_env")),
+                    extra_env=_build_sibling_preview_env(
+                        db,
+                        workspace_id=workspace_id,
+                        current_service_id=row.id,
+                        current_service_name=row.service_name,
+                        current_runtime=row.runtime,
+                        base_env=filter_safe_env((row.config_json or {}).get("extra_env")),
+                    ),
                     cache_mount=cache_mount,
                     owner_db=owner_db,
                 )
                 try:
                     async with get_docker_semaphore():
-                        proc = await asyncio.create_subprocess_exec(
+                        proc = await create_subprocess_compat(
                             *args,
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
@@ -1333,12 +1509,16 @@ class WorkspaceServiceManager:
                         )
                         _, stderr_b = await run_process_bounded(proc, timeout_seconds=25)
                     if proc.returncode == 0:
-                        ready, health_st, err_code, err_msg = await self._wait_for_service_readiness(
+                        ready, health_st, err_code, err_msg, captured_logs = await self._wait_for_service_readiness_with_logs(
                             container_name=container_name,
                             host_port=host_port,
                             timeout_seconds=_readiness_timeout_for_command(row.command),
                         )
                         if not ready:
+                            if captured_logs:
+                                cfg_meta = dict(row.config_json or {})
+                                cfg_meta["last_logs"] = captured_logs[-6000:]
+                                row.config_json = cfg_meta
                             last_err = f"[{err_code or 'startup_failed'}] {err_msg or 'Service failed readiness check.'}"[:500]
                             await self.runner._force_remove_container(container_name)
                             break
@@ -1379,6 +1559,10 @@ class WorkspaceServiceManager:
     async def restart_service(self, db: Session, *, user_id: str, workspace_id: str, service_id: str) -> dict[str, Any]:
         row = self._get_owned(db, user_id=user_id, workspace_id=workspace_id, service_id=service_id)
         if not row.container_name:
+            if row.approved_at:
+                return await self._recreate_approved_service(
+                    db, row=row, user_id=user_id, workspace_id=workspace_id
+                )
             raise ValidationError("Service has never been started; request approval to start it first.")
         docker_bin = resolve_docker_binary()
         if not docker_bin:
@@ -1393,7 +1577,7 @@ class WorkspaceServiceManager:
         needs_recreate = False
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "restart", "-t", "5", row.container_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
@@ -1452,7 +1636,7 @@ class WorkspaceServiceManager:
             return {"id": row.id, "status": "sandbox_unavailable", "logs": redact_secrets(saved_logs)}
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "logs", "--tail", str(max(10, min(int(tail), 500))), row.container_name,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -1503,7 +1687,7 @@ class WorkspaceServiceManager:
         while True:
             async with get_docker_semaphore():
                 try:
-                    proc = await asyncio.create_subprocess_exec(
+                    proc = await create_subprocess_compat(
                         docker_bin, "inspect", "--format",
                         "{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}",
                         container_name,
@@ -1546,7 +1730,8 @@ class WorkspaceServiceManager:
                 if host_port is None:
                     return True, "healthy", None, None, ""
                 if await asyncio.to_thread(_check_tcp_port, "127.0.0.1", host_port):
-                    if await _check_http_ready("127.0.0.1", host_port):
+                    remaining = max(1.0, deadline - asyncio.get_event_loop().time())
+                    if await _check_http_ready("127.0.0.1", host_port, timeout=min(15.0, remaining)):
                         return True, "healthy", None, None, ""
 
             if asyncio.get_event_loop().time() >= deadline:
@@ -1562,7 +1747,7 @@ class WorkspaceServiceManager:
     async def _fetch_container_logs_tail(self, docker_bin: str, container_name: str) -> str:
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "logs", "--tail", "150", container_name,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -1582,7 +1767,7 @@ class WorkspaceServiceManager:
             return {"id": row.id, "status": "sandbox_unavailable", "health_status": "unknown"}
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "inspect", "--format", "{{.State.Status}}", row.container_name,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -1693,7 +1878,7 @@ class WorkspaceServiceManager:
                 reconciled += 1
                 continue
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "inspect", "--format", "{{.State.Status}}", row.container_name,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,

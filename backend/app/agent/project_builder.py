@@ -172,6 +172,13 @@ _MODULE_STOPWORDS: set[str] = {
     "cors", "validation", "error", "handling", "routing", "router", "navigation",
     "layout", "dashboard", "responsive", "design", "ui", "ux", "styling", "css",
     "tailwind", "react", "vite", "spring", "boot", "java", "gradle", "maven",
+    "next", "nextjs", "nuxt", "nuxtjs", "svelte", "sveltekit", "astro", "remix",
+    "angular", "vue", "vuejs", "gatsby", "nestjs", "laravel", "rails", "golang",
+    "rust", "webpack", "esbuild", "babel", "eslint", "prettier", "prisma",
+    "drizzle", "zod", "lucide", "framer", "motion", "memory", "localstorage",
+    "sessionstorage", "client", "server", "interactive", "consistent", "props",
+    "prop", "state", "states", "inline", "redirect", "redirects", "matching",
+    "match", "zero", "every", "keep", "across",
     "postgresql", "postgres", "mysql", "mongodb", "sqlite", "redis", "fastapi",
     "django", "flask", "express", "node", "python", "typescript", "javascript",
     "complete", "full", "stack", "clean", "modular", "folder", "structure", "code",
@@ -204,6 +211,16 @@ _MODULE_STOPWORDS: set[str] = {
     "tracking", "history", "calculation", "summary", "overview", "analytics",
     "statistics", "statistic", "stats", "list", "lists", "detail", "details",
     "info", "information", "manager", "panel", "section", "screen", "tool",
+    "submit", "status", "button", "buttons", "dropdown", "checkbox", "toggle",
+    "placeholder", "tooltip", "spinner", "loading", "chip", "chips", "badge",
+    "confirm", "forgot", "remember", "welcome",
+    "aesthetic", "aesthetics", "typography", "font", "fonts", "typeface",
+    "micro", "interaction", "interactions", "microinteraction", "microinteractions",
+    "tabbed", "interface", "interfaces", "action", "actions", "palette",
+    "gradient", "gradients", "spacing", "hierarchy", "visual", "visuals",
+    "polish", "polished", "animation", "animations", "transition", "transitions",
+    "hover", "appearance", "glassmorphism", "neumorphism", "accessibility", "a11y",
+    "indicator", "indicators", "switcher", "shortcut", "shortcuts",
 }
 
 _CROSS_CUTTING_CAPABILITY_RE = re.compile(
@@ -216,8 +233,25 @@ _CROSS_CUTTING_CAPABILITY_RE = re.compile(
     r"error\s+handling|exception\s+handling|logging\s+and\s+monitoring|"
     r"dark\s+mode|light\s+mode|theme\s+toggle|responsive\s+(?:ui|design|layout)|"
     r"secure\s+(?:headers?|cookies?|storage|coding|endpoints?)|"
-    r"api\s+(?:documentation|docs|versioning)|unit\s+test(?:ing|s)?|integration\s+test(?:ing|s)?"
+    r"api\s+(?:documentation|docs|versioning)|unit\s+test(?:ing|s)?|integration\s+test(?:ing|s)?|"
+    r"micro[\s-]?interactions?|tabbed\s+interface|color\s+palette|visual\s+hierarchy|"
+    r"empty\s+states?|command\s+palette|hover\s+(?:effects?|states?|actions?|transitions?)|"
+    r"width\s+transitions?"
     r")\b",
+    re.IGNORECASE,
+)
+
+_NON_MODULE_SECTION_RE = re.compile(
+    r"^\s*(?:#{1,4}\s*)?(?:"
+    r"design\s+(?:system|guidelines?|tokens?|language|specs?|requirements?|style)|"
+    r"visual\s+(?:design|style|hierarchy|guidelines?)|"
+    r"ui\s*/\s*ux(?:\s+(?:guidelines?|requirements?|design|polish))?|"
+    r"styling(?:\s+requirements?)?|typography|aesthetics?|color\s+palette|"
+    r"polish(?:\s+requirements?)?|quality\s+requirements?|"
+    r"non[\s-]?functional\s+requirements?|technical\s+requirements?|"
+    r"accessibility(?:\s+requirements?)?|constraints?|guidelines?|rules?|"
+    r"tech(?:nology)?\s+stack|animations?\s*(?:&|and)\s*motion"
+    r")\s*:?\s*$",
     re.IGNORECASE,
 )
 
@@ -239,7 +273,28 @@ _FRONTEND_ONLY_MODULE_TOKENS: frozenset[str] = frozenset({
     "toast", "snackbar", "loader", "spinner", "skeleton", "theme", "darkmode",
     "lightmode", "accordion", "dropdown", "banner", "hero", "progressbar",
     "widget", "animation", "calculator", "chart", "graph", "datepicker",
+    "button", "submit", "checkbox", "toggle", "tab", "tabs", "card", "badge",
+    "avatar", "icon", "dialog", "popover", "drawer", "input", "textarea",
+    "select", "switch",
+    # gluestack-ui / React Bits starter primitive names
+    "formcont", "formcontrol", "formcontrollabel", "formcontrollabeltext",
+    "formcontrolerror", "formcontrolerrortext", "formcontrolhelper",
+    "formcontrolhelpertext", "vstack", "hstack", "badgetext", "alerttext",
+    "buttontext", "inputfield", "progressfilledtrack", "spotlightcard",
+    "blurtext", "animatedtext", "statcard",
 })
+
+_UI_PRIMITIVE_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"(?:submit|login|register|signup|primary|secondary|reset|cancel|toggle|show/hide)\s+buttons?|"
+    r"(?:email|password|confirm\s+password|full\s+name|name|username|search)\s+(?:input|field)s?|"
+    r"(?:remember\s+me|terms|agree)\s+checkbox(?:es)?|"
+    r"(?:forgot\s+password|reset\s+password)\s+links?|"
+    r"toggle\s*/?\s*tabs?|tab\s+switcher|"
+    r"tech(?:nology)?\s+stack"
+    r")\b",
+    re.IGNORECASE,
+)
 
 # Leading adjectives/qualifiers that describe *how* a module behaves rather than the domain entity.
 # When a module phrase has a non-modifier word (e.g. "multiple-choice exams"), skip these so the
@@ -507,11 +562,12 @@ def _extract_auth_capabilities(norm_text: str, has_backend: bool) -> list[str]:
     caps: list[str] = []
 
     no_register = bool(re.search(
-        r"\b(?:without|no|exclude|excluding|skip|omit)\s+(?:user\s+|patient\s+)?(?:registrations?|register(?:ing)?|sign[\s-]?ups?)\b|\blogin[\s-]+only\b",
+        r"\b(?:without|no|exclude|excluding|skip|omit)\s+(?:(?:user|patient|backend|external|remote|custom|or|and|any|built-in)\s+){0,4}(?:registrations?|register(?:ing)?|sign[\s-]?ups?)\b|\blogin[\s-]+only\b",
         low,
     ))
     no_login = bool(re.search(
-        r"\b(?:without|no|exclude|excluding|skip|omit)\s+(?:user\s+|patient\s+)?(?:login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?)\b",
+        r"\b(?:without|no|exclude|excluding|skip|omit)\s+(?:(?:user|patient|backend|external|remote|custom|or|and|any|built-in)\s+){0,4}(?:login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?)\b"
+        r"|\b(?:login|auth(?:entication)?)\s+(?:is\s+)?not\s+(?:required|needed)\b",
         low,
     ))
 
@@ -654,6 +710,88 @@ def _extract_database_requirements(norm_text: str, stack: dict[str, Any]) -> lis
     return out
 
 
+def _extract_inline_feature_clause(text: str, start: int, max_len: int = 320) -> str:
+    """Reads an inline feature clause starting at ``start`` without stopping on punctuation inside ``(...)``."""
+    depth = 0
+    end = min(len(text), start + max_len)
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == "\n":
+            break
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and ch in ".;:":
+            break
+        i += 1
+    return text[start:i]
+
+
+def _split_top_level_clause_with_seps(clause: str) -> list[tuple[str, str]]:
+    """Splits a clause on commas and standalone ``and`` outside parentheses, recording each delimiter.
+
+    Returns ``(preceding_separator, segment)`` pairs where ``preceding_separator`` is
+    ``""`` for the first segment, ``","`` for comma-separated items, or ``"and"`` for
+    bare conjunctions (no preceding comma).
+    """
+    parts: list[tuple[str, str]] = []
+    buf: list[str] = []
+    prev_sep = ""
+    depth = 0
+    n = len(clause)
+    i = 0
+    while i < n:
+        ch = clause[i]
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")" and depth > 0:
+            depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0:
+            if ch == ",":
+                parts.append((prev_sep, "".join(buf)))
+                buf = []
+                prev_sep = ","
+                i += 1
+                continue
+            m_and = re.match(r"\band\b", clause[i:], re.IGNORECASE)
+            if m_and and (i == 0 or not clause[i - 1].isalnum()):
+                seg = "".join(buf)
+                parts.append((prev_sep, seg))
+                buf = []
+                # Preserve "," if this was an Oxford-comma ", and"
+                prev_sep = "," if prev_sep == "," and not seg.strip() else "and"
+                i += m_and.end()
+                continue
+        buf.append(ch)
+        i += 1
+    if buf or prev_sep:
+        parts.append((prev_sep, "".join(buf)))
+    return parts
+
+
+def _split_top_level_clause(clause: str) -> list[str]:
+    """Splits a clause on commas and standalone ``and`` only outside parentheses."""
+    return [seg for _, seg in _split_top_level_clause_with_seps(clause)]
+
+
+_EXPLICIT_MODULE_SIGNAL_RE = re.compile(
+    r"\b(?:management|system|module|crud|records?|billing|dashboard|auth(?:entication)?|login|registration|register)\b",
+    re.IGNORECASE,
+)
+_PREPOSITIONAL_CLAUSE_RE = re.compile(
+    r"\b(?:for|with|using|featuring|when|that|which|where|into|across)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_list_modules_with_crud(goal: str) -> tuple[list[ModuleRequirement], dict[str, list[str]]]:
     """Extracts explicit domain modules from bullets, numbered lists, and Include/Implement clauses."""
     text = (goal or "").strip()
@@ -662,27 +800,62 @@ def _extract_list_modules_with_crud(goal: str) -> tuple[list[ModuleRequirement],
 
     raw_candidates: list[str] = []
 
-    # 1. Bullet / dash list items (e.g. "- Patient Management", "- Medical Records.")
-    for m in re.finditer(r"(?m)^\s*[-*•]\s*([A-Za-z][A-Za-z0-9 &/()-]{1,80}?)(?=\s*(?:[.;:]|\r?\n|$))", text):
-        raw_candidates.append(m.group(1).strip())
-
-    # 2. Numbered list items (e.g. "1. Admin dashboard with statistics.", "2. Patient management with complete CRUD.")
-    for m in re.finditer(r"(?m)^\s*\d+[.)]\s*([A-Za-z][A-Za-z0-9 &/()-]{1,80}?)(?=\s*(?:[.;:]|\r?\n|$))", text):
-        item = m.group(1).strip()
-        if re.match(r"^(?:use|create|configure|implement|add|replace|connect|maintain|remove|ensure|do\s+not|first|after)\b", item, re.IGNORECASE):
+    # 1 & 2. Line-aware scan of bullet/dash and numbered list items so non-module
+    # sections (e.g. "Design System:", "Polish Requirements:", "Styling:") do not
+    # leak design attributes ("Aesthetic", "Typography", "Micro-interactions") as modules.
+    in_non_module_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        raw_candidates.append(item)
+        # Numbered list items (e.g. "1. Admin dashboard with statistics.", "2. Projects Explorer")
+        m_num = re.match(r"^\d+[.)]\s*([A-Za-z][A-Za-z0-9 &/()-]{1,80}?)(?=\s*(?:[.;:]|$))", line)
+        if m_num:
+            item = m_num.group(1).strip()
+            in_non_module_section = bool(_NON_MODULE_SECTION_RE.match(item))
+            if in_non_module_section:
+                continue
+            if re.match(r"^(?:use|create|configure|implement|add|replace|connect|maintain|remove|ensure|do\s+not|first|after)\b", item, re.IGNORECASE):
+                continue
+            raw_candidates.append(item)
+            continue
+        # Bullet / dash list items (e.g. "- Patient Management", "- Medical Records.")
+        m_bul = re.match(r"^[-*•]\s*([A-Za-z][A-Za-z0-9 &/()-]{1,80}?)(?=\s*(?:[.;:]|$))", line)
+        if m_bul:
+            if not in_non_module_section:
+                raw_candidates.append(m_bul.group(1).strip())
+            continue
+        # Check section headings (markdown heading or short line ending with ":")
+        if line.startswith("#") or (len(line) <= 64 and line.endswith(":")):
+            in_non_module_section = bool(_NON_MODULE_SECTION_RE.match(line))
 
     # 3. Inline "Include ..." / "Implement ..." / "Modules: ..." feature lists
+    # Keep parenthesized field lists attached (e.g. "CRUD for tasks (title, description, status: todo/done)")
+    # so field names are never mis-parsed as standalone domain modules, and ignore bare trailing
+    # conjunction nouns attached to a prepositional modifier (e.g. "modal for quick navigation and actions").
     for m in re.finditer(
-        r"\b(?:include|including|implement(?:\s+all\s+requested\s+modules)?|modules?\s*:)[ \t]+([^\n.;:]{4,240})",
+        r"\b(?:include|including|implement(?:\s+all\s+requested\s+modules)?|modules?\s*:)[ \t]+",
         text,
         re.IGNORECASE,
     ):
-        clause = m.group(1)
-        for part in re.split(r",|\band\b", clause):
+        clause = _extract_inline_feature_clause(text, m.end())
+        if len(clause.strip()) < 4:
+            continue
+        prev_no_paren = ""
+        for idx, (sep, part) in enumerate(_split_top_level_clause_with_seps(clause)):
             cleaned = part.strip(" .:-;")
-            if 2 <= len(cleaned) <= 40:
+            no_paren_cur = re.sub(r"\([^)]*\)", " ", cleaned).strip()
+            if (
+                idx > 0
+                and sep == "and"
+                and _PREPOSITIONAL_CLAUSE_RE.search(prev_no_paren)
+                and not _EXPLICIT_MODULE_SIGNAL_RE.search(no_paren_cur)
+                and not cleaned.endswith(")")
+            ):
+                prev_no_paren = f"{prev_no_paren} and {no_paren_cur}"
+                continue
+            prev_no_paren = no_paren_cur
+            if 2 <= len(cleaned) <= 120:
                 raw_candidates.append(cleaned)
 
     modules: list[ModuleRequirement] = []
@@ -718,13 +891,19 @@ def _extract_list_modules_with_crud(goal: str) -> tuple[list[ModuleRequirement],
         # Skip cross-cutting security/technical capabilities (e.g. "password hashing",
         # "input validation", "rate limiting") — they are tracked via auth_capabilities /
         # backend_requirements / ui_requirements, NOT as separate full-stack domain modules.
-        if _CROSS_CUTTING_CAPABILITY_RE.search(no_paren):
+        if _CROSS_CUTTING_CAPABILITY_RE.search(no_paren) or _UI_PRIMITIVE_PHRASE_RE.search(no_paren):
             continue
 
         stripped = re.sub(
             r"\s+\b(?:with|including|featuring|using|to\s+(?:only\s+)?|allowing|supporting|where)\b.*$",
             "",
             no_paren,
+            flags=re.IGNORECASE,
+        ).strip(" .;:-")
+        stripped = re.sub(
+            r"^(?:full\s+|complete\s+)?crud\s+(?:for|of|on)\s+",
+            "",
+            stripped,
             flags=re.IGNORECASE,
         ).strip(" .;:-")
         if len(stripped.split()) > 4:
@@ -2077,6 +2256,23 @@ def _summarize_existing_interfaces(
                 fn_items = []
                 var_items: list[str] = []
                 model_fields: list[str] = []
+                def _fmt_py_sig(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool = False) -> str:
+                    arg_parts: list[str] = []
+                    pos_args = list(fn_node.args.args)
+                    if is_method and pos_args and pos_args[0].arg in ("self", "cls"):
+                        pos_args = pos_args[1:]
+                    for a in pos_args[:8]:
+                        if a.annotation is not None:
+                            try:
+                                arg_parts.append(f"{a.arg}: {ast.unparse(a.annotation)}")
+                            except Exception:
+                                arg_parts.append(a.arg)
+                        else:
+                            arg_parts.append(a.arg)
+                    for a in fn_node.args.kwonlyargs[:4]:
+                        arg_parts.append(a.arg)
+                    return f"{fn_node.name}({', '.join(arg_parts)})"
+
                 for node in tree.body:
                     if isinstance(node, ast.Assign):
                         for tgt in node.targets:
@@ -2086,7 +2282,11 @@ def _summarize_existing_interfaces(
                         if not node.target.id.startswith("__"):
                             var_items.append(node.target.id)
                     elif isinstance(node, ast.ClassDef):
-                        ms = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                        ms = [
+                            _fmt_py_sig(n, is_method=True)
+                            for n in node.body
+                            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("__")
+                        ]
                         ann_fields = []
                         for n in node.body:
                             if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
@@ -2097,9 +2297,9 @@ def _summarize_existing_interfaces(
                                 ann_fields.append(f"{n.target.id}: {ftype}")
                         if ann_fields:
                             model_fields.append(f"{node.name}{{{', '.join(ann_fields[:12])}}}")
-                        cls_items.append(f"{node.name}({', '.join(ms[:8])})" if ms else node.name)
+                        cls_items.append(f"{node.name}[{'; '.join(ms[:10])}]" if ms else node.name)
                     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        fn_items.append(node.name)
+                        fn_items.append(_fmt_py_sig(node, is_method=False))
                         # Extract FastAPI / Flask route decorators with request/response types
                         for dec in node.decorator_list:
                             if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr.lower() in ("get", "post", "put", "delete", "patch"):
@@ -2468,7 +2668,8 @@ def build_batch_prompt(
         py_entry_rule = (
             "- For FastAPI/Python apps under `backend/`, import internal modules relative to `backend/` "
             "(use `from app.*` — NEVER `from backend.app.*`) because uvicorn runs with working directory `backend/`.\n"
-            "- Match EVERY imported symbol to the exact names in the interface summary above (e.g., do not import `engine`, `settings`, or `DomainService` if the file defines `get_engine()`, `get_settings()`, or module functions).\n"
+            "- Match EVERY imported symbol and keyword argument to the exact names/signatures in the interface summary above (e.g., do not import `engine`, `settings`, or `DomainService` if the file defines `get_engine()`, `get_settings()`, or module functions; do not pass `bookmark=` when the parameter is `data=`).\n"
+            "- In `CORSMiddleware`, set `allow_origin_regex=r\"^https?://(localhost|127\\.0\\.0\\.1)(:\\d+)?$\"` alongside `allow_origins` so dynamic local preview ports work without CORS errors.\n"
             if str(stack.get("backend") or "").lower() == "fastapi"
             else ""
         )
@@ -3587,6 +3788,12 @@ def validate_blueprint_for_stack(
                 if pg == "register":
                     # Check both path and purpose metadata so combined Login/Register pages satisfy honestly
                     ok = any(k in meta for meta in fe_meta_low for k in syns)
+                elif pg == "home":
+                    # Accept Next.js App Router root page (src/app/page.tsx) as home page
+                    ok = any(k in p for p in fe_low for k in syns) or any(
+                        bool(re.search(r"(?:^|/)(?:src/)?app/page\.(?:tsx|jsx|ts|js)$", p))
+                        for p in fe_low
+                    )
                 else:
                     ok = any(k in p for p in fe_low for k in syns)
                 if not ok:
@@ -3923,7 +4130,7 @@ def validate_functional_requirements(
             len(match_toks) == 1 and match_toks[0] in _FRONTEND_ONLY_MODULE_TOKENS
         )
         req_ops = list(mod.crud_operations or eff_reqs.crud_operations.get(tok) or [])
-        if not req_ops:
+        if not req_ops or tok in _FRONTEND_ONLY_MODULE_TOKENS:
             continue
         req_label = f"{mod.label} ({', '.join(req_ops)})"
 
@@ -4519,9 +4726,15 @@ def build_blueprint_correction_prompt(
         ])
     missing_modules = list((validation or {}).get("missing_modules") or [])
     if missing_modules:
+        if stack.get("has_backend") and stack.get("has_frontend"):
+            mod_scope = "full backend + frontend files"
+        elif stack.get("has_frontend"):
+            mod_scope = "frontend files"
+        else:
+            mod_scope = "backend files"
         lines.extend([
             "",
-            "Missing requested modules (add full backend + frontend files for EACH):",
+            f"Missing requested modules (add {mod_scope} for EACH):",
             *(f"- {m}" for m in missing_modules),
         ])
     missing_pages = list((validation or {}).get("missing_pages") or [])
@@ -5050,7 +5263,12 @@ def _build_blueprint_example_for_stack(
             "api_endpoints": [],
             "contracts": [],
         }
-        note = "MANDATORY: Next.js App Router project. Do NOT generate src/main.jsx, src/App.jsx, or Python/FastAPI files.\n\n"
+        note = (
+            "MANDATORY: Next.js App Router project. Do NOT generate src/main.jsx, src/App.jsx, or Python/FastAPI files.\n"
+            "- Add `'use client';` as line 1 of every component or page using React hooks (`useState`, `useEffect`, `useRef`, `useRouter`, etc.) or inline event handlers (`onClick`, `onChange`, `onSubmit`).\n"
+            "- Keep component prop names and required/optional props strictly identical between each component definition and every JSX call site.\n"
+            "- If any page calls `fetch('/api/...')`, you MUST generate the matching Next.js App Router route handler (`src/app/api/.../route.ts`) in the same project, OR implement the state/auth flow purely with `localStorage`.\n\n"
+        )
         return example_bp, note
 
     if fe == "vue" and not stack.get("has_backend"):
@@ -5566,51 +5784,16 @@ def get_stack_rules(
                 f"- Include entity, DTOs, repository, service, REST controller for every requested module, CorsConfig (allowing `http://localhost:5173`), "
                 f"GlobalExceptionHandler (`@RestControllerAdvice`), HealthController (`GET /api/health`), `application.properties`, {manifest_rule}, and a controller test (`backend/src/test/java/com/app/controller/ApiControllerTest.java`).\n"
             )
-        if backend == "fastapi":
-            db_pkgs = [] if db_info["db_key"] == "mongodb" else ["sqlalchemy"]
-            py_drv = ", ".join(f"`{d}`" for d in [*db_pkgs, *db_info["python_drivers"]])
-            auth_rule = (
-                "- Authentication requested: include `passlib[bcrypt]`, `python-jose[cryptography]`, `backend/app/services/auth_service.py`, and `backend/app/routers/auth.py`.\n"
-                if want_auth
-                else "- Do NOT include `passlib` or `python-jose` unless authentication was requested.\n"
+        if backend in ("fastapi", "express", "django", "flask"):
+            from app.agent.backend_design_system import build_backend_architecture_rules
+
+            rules = build_backend_architecture_rules(
+                backend,
+                db_info=db_info,
+                want_auth=want_auth,
             )
-            return base + (
-                f"- Use Python FastAPI + Pydantic + Uvicorn + {py_drv} + Pytest + httpx.\n"
-                f"- {db_info['env_rule']}\n"
-                f"{auth_rule}"
-                "- If using pydantic `EmailStr`, ALWAYS include `email-validator` (or `pydantic[email]`) in `backend/requirements.txt`.\n"
-                "- If using FastAPI `OAuth2PasswordRequestForm`, `Form(...)`, `File(...)`, or `UploadFile`, ALWAYS include `python-multipart` in `backend/requirements.txt`.\n"
-                "- Import all internal backend modules relative to `backend/` (e.g., `from app.database import ...`, `from app.routers import ...`) — NEVER use `from backend.app...`, because uvicorn runs with working directory `backend/`.\n"
-                "- Include `backend/requirements.txt`, `backend/.env.example`, modular `app/` package "
-                "(config, database, models, schemas, services/routes, `routers/health.py`, `main.py` with CORS for `http://localhost:5173`), and `backend/tests/test_api.py`.\n"
-            )
-        if backend == "express":
-            drv_str = (
-                ", ".join(f"`{d}`" for d in db_info["node_drivers"])
-                if db_info["node_drivers"]
-                else "configured database driver"
-            )
-            auth_rule = (
-                "- Authentication requested: include `bcryptjs`, `jsonwebtoken`, and `backend/src/middleware/auth.js`.\n"
-                if want_auth
-                else "- Do NOT include `bcryptjs` or `jsonwebtoken` unless authentication was requested.\n"
-            )
-            return base + (
-                f"- Use Node.js + Express with `backend/package.json`, `cors`, `dotenv`, {drv_str}, validation, routes (`routes/health.js` + domain routes), "
-                "controllers, models, `middleware/errorHandler.js`, `backend/.env.example`, and `backend/tests/api.test.js`.\n"
-                f"- {db_info['env_rule']}\n"
-                f"{auth_rule}"
-            )
-        if backend == "django":
-            return base + (
-                "- Use Python Django + Django REST Framework + `django-cors-headers` with `manage.py`, settings, "
-                "models, serializers, views/viewsets, urls, and tests.\n"
-            )
-        if backend == "flask":
-            return base + (
-                "- Use Python Flask + `flask-cors` + SQLAlchemy with app factory, Blueprints, models, services, "
-                "`run.py`, and pytest tests.\n"
-            )
+            if rules:
+                return base + rules
         if backend == "go-http":
             return base + (
                 "- Use idiomatic Go with `go.mod`, structured `internal/` packages, CORS middleware, error handling, "
@@ -5750,13 +5933,27 @@ def validate_frontend_runtime_and_styling(
             for fp in src:
                 affected_files.add(fp)
 
-    # 1. React Router validation (no nested / duplicate routers, valid route config)
-    router_re = re.compile(r"<\s*(BrowserRouter|HashRouter|MemoryRouter)\b")
+    # 1. React Router validation (no nested / duplicate routers including aliased imports, valid route config)
+    rrd_import_re = re.compile(
+        r"""import\s*\{([^}]+)\}\s*from\s*['"]react-router-dom['"]""",
+        re.MULTILINE,
+    )
     router_provider_re = re.compile(r"<\s*RouterProvider\b")
     router_files: list[str] = []
     same_file_nested: list[str] = []
     for p, c in sorted(js_files.items()):
-        hits = router_re.findall(c) + router_provider_re.findall(c)
+        local_router_names = {"BrowserRouter", "HashRouter", "MemoryRouter"}
+        for m_imp in rrd_import_re.finditer(c):
+            for raw_item in m_imp.group(1).split(","):
+                m_alias = re.match(
+                    r"^\s*(?:BrowserRouter|HashRouter|MemoryRouter)\s+as\s+([A-Za-z_$][\w$]*)\s*$",
+                    raw_item,
+                )
+                if m_alias:
+                    local_router_names.add(m_alias.group(1))
+        name_alt = "|".join(re.escape(n) for n in sorted(local_router_names))
+        file_router_re = re.compile(rf"<\s*({name_alt})\b")
+        hits = file_router_re.findall(c) + router_provider_re.findall(c)
         if hits:
             router_files.append(p)
             if len(hits) > 1:
@@ -5970,6 +6167,99 @@ def validate_frontend_runtime_and_styling(
                 "PASS",
                 "All referenced JSX components are imported or declared.",
             )
+
+    # 2b. Next.js App Router 'use client' & local API route checks
+    from app.sandbox.universal_verifier import (
+        _NEXT_CLIENT_HOOK_RE,
+        _NEXT_INLINE_HANDLER_RE,
+        _NEXT_SERVER_ONLY_EXPORT_RE,
+        _NEXT_USE_CLIENT_DIRECTIVE_RE,
+        is_nextjs_app_router_project,
+    )
+
+    if is_nextjs_app_router_project(norm_files):
+        missing_uc_files: list[str] = []
+        missing_uc_notes: list[str] = []
+        for p, c in sorted(js_files.items()):
+            np = p.replace("\\", "/").lstrip("./").lower()
+            if Path(np).suffix not in (".tsx", ".jsx"):
+                continue
+            if "/api/" in f"/{np}" or re.search(r"(?:^|/)(?:src/)?app/layout\.(?:tsx|jsx)$", np):
+                continue
+            if not re.search(r"(?:^|/)(?:src/)?(?:app|components)/", np):
+                continue
+            if _NEXT_USE_CLIENT_DIRECTIVE_RE.match(c or ""):
+                continue
+            uses_client_api = bool(
+                _NEXT_CLIENT_HOOK_RE.search(c or "") or _NEXT_INLINE_HANDLER_RE.search(c or "")
+            )
+            if not uses_client_api:
+                continue
+            missing_uc_files.append(p)
+            if _NEXT_SERVER_ONLY_EXPORT_RE.search(c or ""):
+                missing_uc_notes.append(f"{p} (mixes server-only export with client hooks/handlers)")
+            else:
+                missing_uc_notes.append(p)
+        if missing_uc_files:
+            _add(
+                "nextjs_use_client",
+                "runtime",
+                missing_uc_files,
+                "FAIL",
+                f"Next.js App Router component(s) use client hooks or inline event handlers without 'use client': {', '.join(missing_uc_notes[:5])}.",
+            )
+        else:
+            _add(
+                "nextjs_use_client",
+                "runtime",
+                sorted(js_files.keys())[:3],
+                "PASS",
+                "All interactive Next.js App Router components declare 'use client'.",
+            )
+
+        # In frontend-only Next.js projects, verify fetch('/api/...') targets have route handlers
+        has_separate_backend = any(
+            p.startswith("backend/") or Path(p).suffix.lower() in (".py", ".java", ".go", ".rs", ".rb", ".php", ".cs")
+            for p in norm_files
+        )
+        if not has_separate_backend:
+            route_patterns: list[re.Pattern[str]] = []
+            for p in norm_files:
+                np = p.replace("\\", "/").lstrip("./")
+                m_rt = re.search(r"(?:^|/)(?:src/)?app/(api/.+)/route\.(?:ts|tsx|js|jsx|mjs)$", np, re.IGNORECASE)
+                if not m_rt:
+                    continue
+                segs = [re.escape(s) if not (s.startswith("[") and s.endswith("]")) else r"[^/]+" for s in m_rt.group(1).split("/")]
+                route_patterns.append(re.compile(r"^/" + "/".join(segs) + r"/?$", re.IGNORECASE))
+
+            missing_api_calls: dict[str, list[str]] = {}
+            for p, c in sorted(js_files.items()):
+                for m_fetch in re.finditer(r"""\bfetch\s*\(\s*[`'"](/api/[^`'"?#]+)[`'"]""", c or ""):
+                    ep = m_fetch.group(1).rstrip("/") or "/api"
+                    ep_norm = re.sub(r"\$\{[^}]+\}", "param", ep)
+                    if not any(rp.match(ep_norm) for rp in route_patterns):
+                        missing_api_calls.setdefault(ep, []).append(p)
+            if missing_api_calls:
+                missing_summary = "; ".join(
+                    f"{ep} (called in {', '.join(sorted(set(srcs))[:2])})"
+                    for ep, srcs in sorted(missing_api_calls.items())[:5]
+                )
+                affected_api_files = sorted({fp for srcs in missing_api_calls.values() for fp in srcs})
+                _add(
+                    "nextjs_api_routes_exist",
+                    "api_contract",
+                    affected_api_files,
+                    "FAIL",
+                    f"Frontend calls Next.js API route(s) that do not exist: {missing_summary}. Implement matching src/app/api/.../route.ts handlers or use localStorage.",
+                )
+            elif any(re.search(r"""\bfetch\s*\(\s*[`'"]/api/""", c or "") for c in js_files.values()):
+                _add(
+                    "nextjs_api_routes_exist",
+                    "api_contract",
+                    sorted(js_files.keys())[:3],
+                    "PASS",
+                    "All Next.js /api/* fetch targets have matching App Router route handlers.",
+                )
 
     # 3. Authentication UI validation (fake tokens, login API, logout clears state, protected routes)
     fake_tok_files = sorted(p for p, c in js_files.items() if _FAKE_TOKEN_RE.search(c))
@@ -7015,9 +7305,30 @@ def check_frontend_backend_contract(files: dict[str, str], stack: dict[str, Any]
                         _add_fe_method(p, mm.group(1), norm_p)
                 else:
                     _add_fe_method(p, "GET", norm_p)
+        # Direct fetch/axios calls with `${API_BASE}/api/...` (with or without base_url or query string)
+        for rel, opts in re.findall(
+            r"""\bfetch\(\s*`\$\{[A-Za-z0-9_]*API[A-Za-z0-9_]*\}(/api(?:/[a-zA-Z0-9_/\-${}]*)?)(?:\?[^`]*)?`(?:\s*,\s*\{([^}]{0,240})\})?\s*\)""",
+            content,
+        ):
+            norm_p = _norm_route(rel)
+            fe_calls.add(norm_p)
+            if opts:
+                mm = re.search(r"""\bmethod\s*:\s*["']([A-Za-z]+)["']""", opts)
+                if mm:
+                    _add_fe_method(p, mm.group(1), norm_p)
+            else:
+                _add_fe_method(p, "GET", norm_p)
+        for verb, rel in re.findall(
+            r"""\b(?:api|client|axios|http)\.(get|post|put|delete|patch)\(\s*`\$\{[A-Za-z0-9_]*API[A-Za-z0-9_]*\}(/api(?:/[a-zA-Z0-9_/\-${}]*)?)(?:\?[^`]*)?`""",
+            content,
+            re.I,
+        ):
+            norm_p = _norm_route(rel)
+            fe_calls.add(norm_p)
+            _add_fe_method(p, verb, norm_p)
         # Direct absolute /api/... calls via axios/http client or fetch
         for verb, abs_p in re.findall(
-            r"""\b(?:api|client|axios|http)\.(get|post|put|delete|patch)\(\s*[`"'](/api(?:/[a-zA-Z0-9_/\-${}]+)?)[`"']""",
+            r"""\b(?:api|client|axios|http)\.(get|post|put|delete|patch)\(\s*[`"'](/api(?:/[a-zA-Z0-9_/\-${}]+)?)(?:\?[^`"']*)?[`"']""",
             content,
             re.I,
         ):
@@ -7025,7 +7336,7 @@ def check_frontend_backend_contract(files: dict[str, str], stack: dict[str, Any]
             fe_calls.add(norm_p)
             _add_fe_method(p, verb, norm_p)
         for abs_p, opts in re.findall(
-            r"""\bfetch\(\s*[`"'](/api/[a-zA-Z0-9_/\-${}]+)[`"'](?:\s*,\s*\{([^}]{0,240})\})?\s*\)""",
+            r"""\bfetch\(\s*[`"'](/api/[a-zA-Z0-9_/\-${}]+)(?:\?[^`"']*)?[`"'](?:\s*,\s*\{([^}]{0,240})\})?\s*\)""",
             content,
         ):
             norm_p = _norm_route(abs_p)

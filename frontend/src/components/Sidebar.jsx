@@ -7,7 +7,6 @@ import {
   ListChecks,
   LogOut,
   MessageSquare,
-  Plug,
   Settings,
   Sparkles,
   X,
@@ -22,7 +21,6 @@ const NAV_ITEMS = [
   { id: 'docs-data', label: 'Docs & Data', icon: FileSpreadsheet },
   { id: 'tasks', label: 'Task Manager', icon: ListChecks },
   { id: 'api-keys', label: 'API Keys', icon: KeyRound },
-  { id: 'mcp-servers', label: 'MCP Servers', icon: Plug },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

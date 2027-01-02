@@ -1,12 +1,16 @@
 import ast
 import asyncio
+import difflib
+import importlib
 import json
+import pkgutil
 import re
 import shlex
 import sys
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 from app.sandbox.docker_runner import DockerSandboxRunner, ExecutionResult, SandboxConfig, docker_runner
@@ -248,10 +252,27 @@ def _append_requirement_line(content: str, package_spec: str) -> str:
     return f"{package_spec}{eol}"
 
 
+def _pin_bcrypt_for_passlib(req_content: str) -> tuple[str, bool]:
+    """Pins bcrypt==4.0.1 when passlib is declared without a compatible bcrypt<4.1 pin."""
+    if not req_content or not re.search(r"^\s*passlib(?:\[[^\]]*\])?(?:[=<>!~].*)?$", req_content, re.MULTILINE | re.IGNORECASE):
+        return req_content, False
+    bcrypt_line_re = re.compile(r"^(\s*)bcrypt(\s*(?:[=<>!~][^\s#]*)?)(.*)$", re.MULTILINE | re.IGNORECASE)
+    m = bcrypt_line_re.search(req_content)
+    if m:
+        spec = (m.group(2) or "").strip()
+        # Already pinned to a passlib-compatible 3.x / 4.0.x version
+        if re.match(r"^==\s*(?:3\.|4\.0\.)", spec) or re.match(r"^<\s*4\.1\b", spec):
+            return req_content, False
+        # Leave explicit comments untouched, replace incompatible or unpinned spec
+        replacement = f"{m.group(1)}bcrypt==4.0.1{m.group(3)}"
+        return req_content[:m.start()] + replacement + req_content[m.end():], True
+    return _append_requirement_line(req_content, "bcrypt==4.0.1"), True
+
+
 def ensure_python_declared_extras(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
     """Deterministically ensure required optional Python extras (e.g. email-validator for EmailStr,
-    python-multipart for FastAPI OAuth2PasswordRequestForm/Form/File/UploadFile)
-    are declared in the matching requirements.txt file.
+    python-multipart for FastAPI OAuth2PasswordRequestForm/Form/File/UploadFile) and compatible
+    bcrypt pinning for passlib are declared in the matching requirements.txt file.
 
     Returns (updated_files, added_notes) without mutating the input dict.
     """
@@ -300,6 +321,11 @@ def ensure_python_declared_extras(files: dict[str, str]) -> tuple[dict[str, str]
             declared.add("python-multipart")
             added.append(f"{req_path}:python-multipart")
 
+        pinned_req, did_pin = _pin_bcrypt_for_passlib(updated[req_path] or "")
+        if did_pin:
+            updated[req_path] = pinned_req
+            added.append(f"{req_path}:bcrypt==4.0.1")
+
     return updated, added
 
 
@@ -340,11 +366,39 @@ _RRD_IMPORT_RE = re.compile(
 )
 
 
-def _strip_browser_router_import(src: str) -> str:
-    """Remove plain `BrowserRouter` from a `react-router-dom` named import statement."""
+_ROUTER_PROVIDER_NAMES = ("BrowserRouter", "HashRouter", "MemoryRouter")
+
+
+def _extract_router_local_names(src: str) -> set[str]:
+    """Return local JSX tag names imported for BrowserRouter/HashRouter/MemoryRouter (including aliases like `BrowserRouter as Router`)."""
+    names: set[str] = set()
+    for match in _RRD_IMPORT_RE.finditer(src or ""):
+        for raw in match.group(2).split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            m_alias = re.match(r"^(BrowserRouter|HashRouter|MemoryRouter)\s+as\s+([A-Za-z_$][\w$]*)$", item)
+            if m_alias:
+                names.add(m_alias.group(2))
+            elif item in _ROUTER_PROVIDER_NAMES:
+                names.add(item)
+    return names
+
+
+def _strip_browser_router_import(src: str, router_names: set[str] | None = None) -> str:
+    """Remove `BrowserRouter`/`HashRouter`/`MemoryRouter` (plain or aliased) from `react-router-dom` named imports."""
+    target_names = set(router_names or ()) | {"BrowserRouter"}
+
     def _repl(match: re.Match[str]) -> str:
         raw_items = [part.strip() for part in match.group(2).split(",") if part.strip()]
-        kept = [item for item in raw_items if item != "BrowserRouter"]
+        kept = []
+        for item in raw_items:
+            m_alias = re.match(r"^(BrowserRouter|HashRouter|MemoryRouter)\s+as\s+([A-Za-z_$][\w$]*)$", item)
+            if m_alias and m_alias.group(2) in target_names:
+                continue
+            if item in target_names:
+                continue
+            kept.append(item)
         if len(kept) == len(raw_items):
             return match.group(0)
         if not kept:
@@ -355,8 +409,9 @@ def _strip_browser_router_import(src: str) -> str:
 
 
 def ensure_single_react_router(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    """Deterministically unwrap duplicate `<BrowserRouter>` inside `App.*` when the
-    sibling `main.*` entry file already mounts `<BrowserRouter>`.
+    """Deterministically unwrap duplicate `<BrowserRouter>` (including aliased imports such as
+    `import { BrowserRouter as Router } from 'react-router-dom'` -> `<Router>`) inside `App.*`
+    when the sibling `main.*` entry file already mounts a router provider.
 
     Returns (updated_files, changed_paths) without mutating the input dict.
     """
@@ -382,19 +437,32 @@ def ensure_single_react_router(files: dict[str, str]) -> tuple[dict[str, str], l
             continue
         main_src = updated[main_path] or ""
         app_src = updated[app_path] or ""
-        if not re.search(r"<\s*BrowserRouter\b", main_src):
+        main_routers = _extract_router_local_names(main_src) | {"BrowserRouter"}
+        main_has_router = any(
+            re.search(rf"<\s*{re.escape(name)}\b", main_src) for name in main_routers
+        )
+        if not main_has_router:
             continue
         if "createBrowserRouter" in app_src or "RouterProvider" in app_src:
             continue
-        open_tags = re.findall(r"<\s*BrowserRouter\s*>", app_src)
-        all_open_tags = re.findall(r"<\s*BrowserRouter\b", app_src)
-        close_tags = re.findall(r"</\s*BrowserRouter\s*>", app_src)
-        if len(open_tags) != 1 or len(all_open_tags) != 1 or len(close_tags) != 1:
+
+        app_routers = _extract_router_local_names(app_src)
+        # Only match tags explicitly imported from react-router-dom (or literal BrowserRouter)
+        candidate_tags = sorted(app_routers | {"BrowserRouter"})
+        matched_tag = None
+        for tag in candidate_tags:
+            open_tags = re.findall(rf"<\s*{re.escape(tag)}\s*>", app_src)
+            all_open_tags = re.findall(rf"<\s*{re.escape(tag)}\b", app_src)
+            close_tags = re.findall(rf"</\s*{re.escape(tag)}\s*>", app_src)
+            if len(open_tags) == 1 and len(all_open_tags) == 1 and len(close_tags) == 1:
+                matched_tag = tag
+                break
+        if not matched_tag:
             continue
 
-        new_app = re.sub(r"<\s*BrowserRouter\s*>", "<>", app_src, count=1)
-        new_app = re.sub(r"</\s*BrowserRouter\s*>", "</>", new_app, count=1)
-        new_app = _strip_browser_router_import(new_app)
+        new_app = re.sub(rf"<\s*{re.escape(matched_tag)}\s*>", "<>", app_src, count=1)
+        new_app = re.sub(rf"</\s*{re.escape(matched_tag)}\s*>", "</>", new_app, count=1)
+        new_app = _strip_browser_router_import(new_app, {matched_tag})
         if new_app != app_src:
             updated[app_path] = new_app
             changed.append(app_path)
@@ -434,6 +502,72 @@ def ensure_preview_router_basename(files: dict[str, str]) -> tuple[dict[str, str
         if count > 0 and new_src != src:
             updated[path] = new_src
             changed.append(path)
+    return updated, changed
+
+
+_NEXT_USE_CLIENT_DIRECTIVE_RE = re.compile(
+    r"""^\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*\n\s*)*['"]use client['"]\s*;?"""
+)
+_NEXT_CLIENT_HOOK_RE = re.compile(
+    r"\b(?:useState|useEffect|useReducer|useRef|useContext|useCallback|useMemo|useLayoutEffect|useRouter|usePathname|useSearchParams|useParams)\s*\("
+)
+_NEXT_INLINE_HANDLER_RE = re.compile(
+    r"\bon(?:Click|Change|Submit|KeyDown|KeyUp|KeyPress|Blur|Focus|Input|MouseEnter|MouseLeave|DoubleClick|TouchStart|TouchEnd)\s*=\s*\{\s*(?:\(|function\b|async\b)"
+)
+_NEXT_SERVER_ONLY_EXPORT_RE = re.compile(
+    r"\bexport\s+(?:const\s+metadata\b|async\s+function\s+generateMetadata\b|function\s+generateMetadata\b|default\s+async\s+function\b)"
+)
+
+
+def is_nextjs_app_router_project(files: dict[str, str]) -> bool:
+    """Returns True when files represent a Next.js App Router workspace."""
+    norm_paths = [str(p).replace("\\", "/").lstrip("./").lower() for p in (files or {})]
+    for np in norm_paths:
+        if re.search(r"(?:^|/)(?:src/)?app/layout\.(?:tsx|jsx|ts|js)$", np):
+            return True
+    has_app_dir = any(re.search(r"(?:^|/)(?:src/)?app/page\.(?:tsx|jsx|ts|js)$", np) for np in norm_paths)
+    if not has_app_dir:
+        return False
+    for p, content in (files or {}).items():
+        if Path(p).name.lower() == "package.json":
+            try:
+                pkg = json.loads(content or "{}")
+                deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+                if any(str(k).lower() == "next" for k in deps):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def ensure_nextjs_use_client(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Prepends 'use client'; to Next.js App Router components using client hooks or inline handlers.
+
+    Skips layout files, API routes, files already marked 'use client', and files with
+    server-only exports (metadata / generateMetadata / default async function) so those
+    are surfaced to repair rather than silently broken.
+    """
+    if not is_nextjs_app_router_project(files):
+        return files, []
+    updated = dict(files)
+    changed: list[str] = []
+    for path, content in list(updated.items()):
+        np = str(path).replace("\\", "/").lstrip("./").lower()
+        if Path(np).suffix not in (".tsx", ".jsx"):
+            continue
+        if "/api/" in f"/{np}" or re.search(r"(?:^|/)(?:src/)?app/layout\.(?:tsx|jsx)$", np):
+            continue
+        if not re.search(r"(?:^|/)(?:src/)?(?:app|components)/", np):
+            continue
+        src = content or ""
+        if _NEXT_USE_CLIENT_DIRECTIVE_RE.match(src):
+            continue
+        if _NEXT_SERVER_ONLY_EXPORT_RE.search(src):
+            continue
+        if not (_NEXT_CLIENT_HOOK_RE.search(src) or _NEXT_INLINE_HANDLER_RE.search(src)):
+            continue
+        updated[path] = f"'use client';\n\n{src}"
+        changed.append(path)
     return updated, changed
 
 
@@ -2374,11 +2508,201 @@ def _find_python_undefined_names(files: dict[str, str]) -> list[str]:
         _collect_bindings(tree.body, mod_scope)
         _check_stmt_list(tree.body, [mod_scope], in_class=False)
 
+        # Detect module-level definition-order NameErrors (e.g. FastAPI route default
+        # `Depends(get_current_user)` evaluated before `def get_current_user` below).
+        defined_so_far: set[str] = set(_PYTHON_BUILTIN_NAMES)
+
+        def _check_order_expr(expr: Optional[ast.AST]) -> None:
+            if expr is None:
+                return
+            if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
+                if expr.id in mod_scope and expr.id not in defined_so_far:
+                    key = (p, f"order:{expr.id}")
+                    if key not in seen:
+                        seen.add(key)
+                        issues.append(
+                            f"{p}:{getattr(expr, 'lineno', 1)}: '{expr.id}' used before definition at module level "
+                            f"(move `def {expr.id}` / its import above this line)"
+                        )
+                return
+            if isinstance(expr, ast.Lambda):
+                for d in expr.args.defaults:
+                    _check_order_expr(d)
+                for d in expr.args.kw_defaults:
+                    _check_order_expr(d)
+                return
+            for child in ast.iter_child_nodes(expr):
+                _check_order_expr(child)
+
+        for top_stmt in tree.body:
+            if isinstance(top_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in top_stmt.decorator_list:
+                    _check_order_expr(dec)
+                for d in top_stmt.args.defaults:
+                    _check_order_expr(d)
+                for d in top_stmt.args.kw_defaults:
+                    _check_order_expr(d)
+            elif isinstance(top_stmt, ast.ClassDef):
+                for dec in top_stmt.decorator_list:
+                    _check_order_expr(dec)
+                for base in top_stmt.bases:
+                    _check_order_expr(base)
+                for kw in top_stmt.keywords:
+                    _check_order_expr(kw.value)
+            _collect_bindings([top_stmt], defined_so_far)
+
     return issues
 
 
+_PYDANTIC_SHADOWED_FIELDS: frozenset[str] = frozenset({
+    "schema_json", "schema", "parse_obj", "parse_raw", "parse_file", "from_orm", "construct",
+})
+
+
+def _find_python_framework_compat_issues(files: dict[str, str]) -> list[str]:
+    """Detects recurring Python/FastAPI/Pydantic/passlib compatibility bugs before container run."""
+    issues: list[str] = []
+    req_paths = [p for p in sorted(files) if Path(p).name.lower() == "requirements.txt"]
+    uses_pydantic_v2 = any(
+        Path(p).name.lower() == "requirements.txt"
+        and re.search(r"^\s*pydantic(?:\[[^\]]*\])?(?:\s*==\s*2\.|\s*>=\s*2\b)", files.get(p) or "", re.MULTILINE | re.IGNORECASE)
+        for p in req_paths
+    )
+    for req_path in req_paths:
+        req_text = files.get(req_path) or ""
+        if re.search(r"^\s*passlib(?:\[[^\]]*\])?(?:[=<>!~].*)?$", req_text, re.MULTILINE | re.IGNORECASE):
+            m_bc = re.search(r"^\s*bcrypt\s*([=<>!~][^\s#]*)?", req_text, re.MULTILINE | re.IGNORECASE)
+            spec = (m_bc.group(1) or "").strip() if m_bc else ""
+            if not (re.match(r"^==\s*(?:3\.|4\.0\.)", spec) or re.match(r"^<\s*4\.1\b", spec)):
+                issues.append(
+                    f"{req_path}: passlib with unpinned/incompatible bcrypt (pin 'bcrypt==4.0.1' or switch to direct bcrypt)"
+                )
+
+    for p in sorted(files):
+        if not p.endswith(".py"):
+            continue
+        low_p = p.lower().replace("\\", "/")
+        fn = Path(low_p).name
+        if "/tests/" in f"/{low_p}" or fn.startswith("test_") or fn.endswith("_test.py"):
+            continue
+        src = files.get(p) or ""
+        try:
+            tree = ast.parse(src, filename=p)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                is_pydantic = any(
+                    (isinstance(b, ast.Name) and b.id == "BaseModel")
+                    or (isinstance(b, ast.Attribute) and b.attr == "BaseModel")
+                    for b in node.bases
+                )
+                if not is_pydantic:
+                    continue
+                for stmt in node.body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        if stmt.target.id in _PYDANTIC_SHADOWED_FIELDS:
+                            issues.append(
+                                f"{p}:{stmt.lineno}: Pydantic field '{stmt.target.id}' on {node.name} shadows BaseModel attribute"
+                            )
+                    if uses_pydantic_v2 and isinstance(stmt, ast.ClassDef) and stmt.name == "Config":
+                        for c_stmt in stmt.body:
+                            if isinstance(c_stmt, ast.Assign) and any(
+                                isinstance(t, ast.Name) and t.id == "orm_mode" for t in c_stmt.targets
+                            ):
+                                issues.append(
+                                    f"{p}:{c_stmt.lineno}: '{node.name}.Config.orm_mode' is Pydantic v1; use `model_config = ConfigDict(from_attributes=True)`"
+                                )
+            elif uses_pydantic_v2 and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "from_orm":
+                    issues.append(
+                        f"{p}:{node.lineno}: `.from_orm()` is Pydantic v1; use `.model_validate()`"
+                    )
+    return issues
+
+
+_VALIDATED_PY_FRAMEWORK_MODULES = frozenset({
+    "fastapi",
+    "fastapi.middleware.cors",
+    "fastapi.responses",
+    "fastapi.security",
+    "fastapi.encoders",
+    "starlette.middleware.cors",
+    "starlette.responses",
+    "starlette.status",
+    "sqlalchemy",
+    "sqlalchemy.orm",
+    "pydantic",
+    "pydantic_settings",
+})
+_FASTAPI_FALLBACK_EXPORTS = frozenset({
+    "APIRouter", "BackgroundTasks", "Body", "Cookie", "Depends", "FastAPI",
+    "File", "Form", "HTTPException", "Header", "Path", "Query", "Request",
+    "Response", "Security", "UploadFile", "WebSocket", "WebSocketDisconnect",
+    "WebSocketException", "status",
+})
+
+
+@lru_cache(maxsize=32)
+def _get_framework_module_exports(module_name: str) -> tuple[Optional[frozenset[str]], bool]:
+    """Returns (export_names, has_dynamic_getattr) for known backend framework modules."""
+    try:
+        mod = importlib.import_module(module_name)
+    except Exception:
+        if module_name == "fastapi":
+            return _FASTAPI_FALLBACK_EXPORTS, False
+        return None, True
+    syms = {s for s in dir(mod) if not s.startswith("_")}
+    if hasattr(mod, "__path__"):
+        try:
+            syms |= {info.name for info in pkgutil.iter_modules(mod.__path__)}
+        except Exception:
+            pass
+    return frozenset(syms), bool(hasattr(mod, "__getattr__"))
+
+
+def _suggest_symbol(name: str, exports: frozenset[str]) -> Optional[str]:
+    low_map = {s.lower(): s for s in exports}
+    if name.lower() in low_map:
+        return low_map[name.lower()]
+    matches = difflib.get_close_matches(name.lower(), list(low_map.keys()), n=1, cutoff=0.72)
+    return low_map[matches[0]] if matches else None
+
+
+def _check_call_kwargs(
+    call_node: ast.Call,
+    args_spec: ast.arguments,
+    *,
+    drop_first_param: bool,
+    source_path: str,
+    call_label: str,
+    target_mod: str,
+) -> list[str]:
+    """Checks keyword arguments passed in call_node against target function/method signature."""
+    if not call_node.keywords:
+        return []
+    # Skip if target accepts **kwargs or caller unpacks **mapping
+    if args_spec.kwarg is not None:
+        return []
+    if any(kw.arg is None for kw in call_node.keywords):
+        return []
+    pos_args = list(args_spec.args)
+    if drop_first_param and pos_args:
+        pos_args = pos_args[1:]
+    allowed_order = [a.arg for a in pos_args] + [a.arg for a in args_spec.kwonlyargs]
+    allowed_set = set(allowed_order)
+    errs: list[str] = []
+    for kw in call_node.keywords:
+        if kw.arg and kw.arg not in allowed_set:
+            expected = ", ".join(allowed_order) if allowed_order else "none"
+            errs.append(
+                f"{source_path}: {call_label}({kw.arg}=...) does not match parameter(s) ({expected}) in {target_mod}"
+            )
+    return errs
+
+
 def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
-    """AST-based check for missing functions/methods called on imported local Python modules or classes."""
+    """AST-based check for missing functions/methods, framework import typos, and kwarg mismatches."""
     py_norm: dict[str, str] = {}
     for p, c in files.items():
         if p.endswith(".py"):
@@ -2417,6 +2741,7 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
     trees: dict[str, ast.Module] = {}
     mod_exports: dict[str, set[str]] = {}
     mod_dynamic: dict[str, bool] = {}
+    mod_func_sigs: dict[str, dict[str, ast.arguments]] = {}
     mod_classes: dict[str, dict[str, dict[str, Any]]] = {}
 
     for p, src in py_norm.items():
@@ -2427,21 +2752,42 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
         trees[p] = tree
         exports: set[str] = set()
         has_dynamic = False
+        func_sigs: dict[str, ast.arguments] = {}
         classes: dict[str, dict[str, Any]] = {}
+
+        def _decorator_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+            names: set[str] = set()
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Name):
+                    names.add(dec.id)
+                elif isinstance(dec, ast.Attribute):
+                    names.add(dec.attr)
+            return names
+
         def _collect_exports(stmts: list[ast.stmt]) -> None:
             nonlocal has_dynamic
             for node in stmts:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     exports.add(node.name)
+                    if node.name in func_sigs:
+                        func_sigs.pop(node.name, None)  # overloaded/redefined; avoid false positive
+                    else:
+                        func_sigs[node.name] = node.args
                     if node.name in ("__getattr__", "__getattribute__"):
                         has_dynamic = True
                 elif isinstance(node, ast.ClassDef):
                     exports.add(node.name)
                     methods: set[str] = set()
+                    method_sigs: dict[str, tuple[ast.arguments, set[str]]] = {}
                     cls_dynamic = False
                     for item in node.body:
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             methods.add(item.name)
+                            decs = _decorator_names(item)
+                            if item.name in method_sigs:
+                                method_sigs.pop(item.name, None)
+                            else:
+                                method_sigs[item.name] = (item.args, decs)
                             if item.name in ("__getattr__", "__getattribute__"):
                                 cls_dynamic = True
                         elif isinstance(item, ast.Assign):
@@ -2458,6 +2804,7 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                             cls_dynamic = True
                     classes[node.name] = {
                         "methods": methods,
+                        "method_sigs": method_sigs,
                         "bases": bases,
                         "dynamic": cls_dynamic,
                     }
@@ -2494,6 +2841,7 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
         _collect_exports(tree.body)
         mod_exports[p] = exports
         mod_dynamic[p] = has_dynamic
+        mod_func_sigs[p] = func_sigs
         mod_classes[p] = classes
 
     def _resolve_class_methods(mod_path: str, cls_name: str, _visited: Optional[set[tuple[str, str]]] = None) -> tuple[set[str], bool]:
@@ -2520,6 +2868,11 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                 return all_methods, True
         return all_methods, False
 
+    def _add_issue(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            issues.append(msg)
+
     issues: list[str] = []
     seen: set[str] = set()
 
@@ -2529,6 +2882,7 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
             continue
         mod_aliases: dict[str, str] = {}
         cls_aliases: dict[str, tuple[str, str]] = {}
+        func_aliases: dict[str, tuple[str, str]] = {}
 
         try_import_nodes: set[ast.AST] = set()
         for node in ast.walk(tree):
@@ -2554,6 +2908,30 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                     rel_mod = node.module.replace(".", "/") if node.module else ""
                     resolved_mod = _resolve_mod_file(rel_mod) if rel_mod else None
                 in_try = node in try_import_nodes
+                if (
+                    not resolved_mod
+                    and not (node.level or 0)
+                    and not in_try
+                    and node.module in _VALIDATED_PY_FRAMEWORK_MODULES
+                ):
+                    fw_exports, fw_has_getattr = _get_framework_module_exports(node.module)
+                    if fw_exports is not None:
+                        fw_mod = None
+                        if fw_has_getattr:
+                            try:
+                                fw_mod = importlib.import_module(node.module)
+                            except Exception:
+                                fw_mod = None
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            if alias.name in fw_exports:
+                                continue
+                            if fw_has_getattr and fw_mod is not None and hasattr(fw_mod, alias.name):
+                                continue
+                            suggestion = _suggest_symbol(alias.name, fw_exports)
+                            hint = f" (did you mean '{suggestion}'?)" if suggestion else ""
+                            _add_issue(f"{p}: cannot import '{alias.name}' from '{node.module}'{hint}")
                 for alias in node.names:
                     if alias.name == "*":
                         continue
@@ -2561,6 +2939,8 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                     if resolved_mod:
                         if alias.name in mod_classes.get(resolved_mod, {}):
                             cls_aliases[local] = (resolved_mod, alias.name)
+                        elif alias.name in mod_func_sigs.get(resolved_mod, {}):
+                            func_aliases[local] = (resolved_mod, alias.name)
                         else:
                             sub_mod = _resolve_mod_file(f"{rel_mod}/{alias.name}") if rel_mod else None
                             if sub_mod:
@@ -2572,10 +2952,7 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                                 and alias.name not in mod_exports[resolved_mod]
                             ):
                                 mod_label = f"{'.' * (node.level or 0)}{node.module or ''}"
-                                msg = f"{p}: cannot import '{alias.name}' from '{mod_label}' ({resolved_mod})"
-                                if msg not in seen:
-                                    seen.add(msg)
-                                    issues.append(msg)
+                                _add_issue(f"{p}: cannot import '{alias.name}' from '{mod_label}' ({resolved_mod})")
                     elif rel_mod:
                         sub_mod = _resolve_mod_file(f"{rel_mod}/{alias.name}")
                         if sub_mod:
@@ -2604,7 +2981,25 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                     var_to_cls.setdefault(node.arg, cls_aliases[cname])
 
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname in func_aliases:
+                    tmod, orig_fn = func_aliases[fname]
+                    sig = mod_func_sigs.get(tmod, {}).get(orig_fn)
+                    if sig is not None:
+                        for msg in _check_call_kwargs(
+                            node,
+                            sig,
+                            drop_first_param=False,
+                            source_path=p,
+                            call_label=fname,
+                            target_mod=tmod,
+                        ):
+                            _add_issue(msg)
+                continue
+            if not isinstance(node.func, ast.Attribute):
                 continue
             attr = node.func.attr
             if attr.startswith("_"):
@@ -2617,20 +3012,55 @@ def _find_python_cross_file_mismatches(files: dict[str, str]) -> list[str]:
                 if mod_dynamic.get(tmod) or tmod not in mod_exports:
                     continue
                 if attr not in mod_exports[tmod]:
-                    msg = f"{p}: {target_name}.{attr}() does not exist in {tmod}"
-                    if msg not in seen:
-                        seen.add(msg)
-                        issues.append(msg)
+                    _add_issue(f"{p}: {target_name}.{attr}() does not exist in {tmod}")
+                elif attr in mod_func_sigs.get(tmod, {}):
+                    for msg in _check_call_kwargs(
+                        node,
+                        mod_func_sigs[tmod][attr],
+                        drop_first_param=False,
+                        source_path=p,
+                        call_label=f"{target_name}.{attr}",
+                        target_mod=tmod,
+                    ):
+                        _add_issue(msg)
+            elif target_name in cls_aliases:
+                tmod, tcls = cls_aliases[target_name]
+                methods, is_dyn = _resolve_class_methods(tmod, tcls)
+                if not is_dyn and methods and attr not in methods:
+                    _add_issue(f"{p}: {tcls}.{attr}() does not exist in {tmod}")
+                    continue
+                sig_entry = mod_classes.get(tmod, {}).get(tcls, {}).get("method_sigs", {}).get(attr)
+                if sig_entry is not None:
+                    args_spec, decs = sig_entry
+                    drop_first = "staticmethod" not in decs
+                    for msg in _check_call_kwargs(
+                        node,
+                        args_spec,
+                        drop_first_param=drop_first,
+                        source_path=p,
+                        call_label=f"{tcls}.{attr}",
+                        target_mod=tmod,
+                    ):
+                        _add_issue(msg)
             elif target_name in var_to_cls:
                 tmod, tcls = var_to_cls[target_name]
                 methods, is_dyn = _resolve_class_methods(tmod, tcls)
-                if is_dyn or not methods:
+                if not is_dyn and methods and attr not in methods:
+                    _add_issue(f"{p}: {tcls}.{attr}() does not exist in {tmod}")
                     continue
-                if attr not in methods:
-                    msg = f"{p}: {tcls}.{attr}() does not exist in {tmod}"
-                    if msg not in seen:
-                        seen.add(msg)
-                        issues.append(msg)
+                sig_entry = mod_classes.get(tmod, {}).get(tcls, {}).get("method_sigs", {}).get(attr)
+                if sig_entry is not None:
+                    args_spec, decs = sig_entry
+                    drop_first = "staticmethod" not in decs
+                    for msg in _check_call_kwargs(
+                        node,
+                        args_spec,
+                        drop_first_param=drop_first,
+                        source_path=p,
+                        call_label=f"{tcls}.{attr}",
+                        target_mod=tmod,
+                    ):
+                        _add_issue(msg)
     return issues
 
 
@@ -4944,14 +5374,14 @@ class MultiServiceVerificationOrchestrator:
         self.runner = runner or docker_runner
 
     async def _create_internal_network(self, network_name: str, run_id: str) -> bool:
-        from app.sandbox.docker_runner import get_docker_semaphore, minimal_docker_env, resolve_docker_binary, run_process_bounded
+        from app.sandbox.docker_runner import create_subprocess_compat, get_docker_semaphore, minimal_docker_env, resolve_docker_binary, run_process_bounded
 
         docker_bin = resolve_docker_binary()
         if not docker_bin:
             return False
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "network", "create", "--driver", "bridge", "--internal",
                     "--label", "ascen.managed=true",
                     "--label", "ascen.purpose=verification",
@@ -4967,14 +5397,14 @@ class MultiServiceVerificationOrchestrator:
                 return False
 
     async def _remove_internal_network(self, network_name: str) -> bool:
-        from app.sandbox.docker_runner import get_docker_semaphore, minimal_docker_env, resolve_docker_binary, run_process_bounded
+        from app.sandbox.docker_runner import create_subprocess_compat, get_docker_semaphore, minimal_docker_env, resolve_docker_binary, run_process_bounded
 
         docker_bin = resolve_docker_binary()
         if not docker_bin or not network_name:
             return False
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "network", "rm", network_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -4997,7 +5427,7 @@ class MultiServiceVerificationOrchestrator:
     ) -> dict[str, Any]:
         """Starts hardened non-root Redis over internal network, runs RESP probe, and cleans up."""
         import time
-        from app.sandbox.docker_runner import get_docker_semaphore, minimal_docker_env, redact_secrets, resolve_docker_binary, run_process_bounded
+        from app.sandbox.docker_runner import create_subprocess_compat, get_docker_semaphore, minimal_docker_env, redact_secrets, resolve_docker_binary, run_process_bounded
 
         t0 = time.monotonic()
         docker_bin = resolve_docker_binary()
@@ -5021,7 +5451,7 @@ class MultiServiceVerificationOrchestrator:
                 network_alias=service_alias,
             )
             async with get_docker_semaphore():
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     *start_args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -5083,7 +5513,7 @@ class MultiServiceVerificationOrchestrator:
             if started:
                 try:
                     async with get_docker_semaphore():
-                        rm_p = await asyncio.create_subprocess_exec(
+                        rm_p = await create_subprocess_compat(
                             docker_bin, "rm", "-f", container_name,
                             stdout=asyncio.subprocess.DEVNULL,
                             stderr=asyncio.subprocess.DEVNULL,
@@ -5648,6 +6078,16 @@ class PythonAdapter(BaseVerificationAdapter):
             "required": require_py_manifest,
             "detail": "Dependency manifest declared" if has_deps else "Missing requirements.txt or pyproject.toml",
         })
+        py_compat_issues = _find_python_framework_compat_issues(files)
+        if py_compat_issues:
+            checks.append({
+                "adapter": self.name,
+                "name": "python_framework_compatibility",
+                "status": STATUS_FAILED,
+                "passed": False,
+                "required": False,
+                "detail": f"Python/FastAPI compatibility issue(s): {'; '.join(py_compat_issues[:8])}",
+            })
         if "fastapi" in profile.backend_frameworks:
             has_fa_app = any(re.search(r"\bFastAPI\s*\(", c or "") for c in py_files.values())
             checks.append({
@@ -5787,6 +6227,16 @@ class PythonAdapter(BaseVerificationAdapter):
                         else f"Detected database stack ({', '.join(profile.databases)}) without explicit connection configuration"
                     ),
                 })
+        py_compat_issues = _find_python_framework_compat_issues(files)
+        if py_compat_issues:
+            checks.append({
+                "adapter": self.name,
+                "name": "python_framework_compatibility",
+                "status": STATUS_FAILED,
+                "passed": False,
+                "required": False,
+                "detail": f"Python/FastAPI compatibility issue(s): {'; '.join(py_compat_issues[:8])}",
+            })
         if "fastapi" in profile.backend_frameworks:
             has_pydantic = any(re.search(r"\bBaseModel\b", c or "") for c in py_files.values())
             has_err = any(re.search(r"\b(?:HTTPException|exception_handler)\b", c or "") for c in py_files.values())
@@ -5994,12 +6444,18 @@ class JavaScriptNodeAdapter(BaseVerificationAdapter):
     def static_checks(self, files: dict[str, str], profile: ProjectProfile) -> list[dict[str, Any]]:
         checks: list[dict[str, Any]] = []
         file_set = set(files.keys())
+        _INVALID_NPM_DEPS = frozenset({"metadata", "viewport", "searchparams", "next-metadata"})
         for pkg_p in self._pkg_paths(files):
             try:
                 pkg = json.loads(files[pkg_p])
                 deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
-                ok = len(deps) > 0
-                detail = f"Valid JSON ({len(deps)} dependencies)" if ok else "No dependencies declared"
+                bad_deps = sorted(k for k in deps if k.lower() in _INVALID_NPM_DEPS)
+                if bad_deps:
+                    ok = False
+                    detail = f"Invalid/hallucinated npm package(s) in {pkg_p}: {', '.join(bad_deps)} (remove from dependencies)"
+                else:
+                    ok = len(deps) > 0
+                    detail = f"Valid JSON ({len(deps)} dependencies)" if ok else "No dependencies declared"
             except json.JSONDecodeError as exc:
                 ok = False
                 detail = f"Invalid JSON: {exc.msg}"
@@ -7999,6 +8455,19 @@ class UniversalVerificationEngine:
             has_node_modules = any(
                 p.startswith("node_modules/") or "/node_modules/" in p for p in files
             )
+            if not has_node_modules and workspace_dir is not None:
+                try:
+                    ws_p = Path(workspace_dir)
+                    if (ws_p / "node_modules").is_dir():
+                        has_node_modules = True
+                    elif ws_p.is_dir():
+                        has_node_modules = any(
+                            (child / "node_modules").is_dir()
+                            for child in ws_p.iterdir()
+                            if child.is_dir() and child.name not in ("node_modules", ".git", ".next")
+                        )
+                except OSError:
+                    pass
             runnable_bld_stages: list[SandboxStage] = []
             skipped_bld_stages: list[SandboxStage] = []
             for st in bld_stages:

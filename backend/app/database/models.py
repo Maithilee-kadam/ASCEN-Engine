@@ -573,35 +573,3 @@ class ChatCodeExecution(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-
-class McpServer(Base):
-    """User-owned external MCP (Model Context Protocol) server configuration."""
-
-    __tablename__ = "mcp_servers"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
-    )
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
-    slug: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    transport: Mapped[str] = mapped_column(String(16), nullable=False, default="http")  # http | stdio
-    url: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    command: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    args_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
-    cwd: Mapped[str | None] = mapped_column(String(400), nullable=True)
-    encrypted_headers: Mapped[str | None] = mapped_column(Text, nullable=True)
-    encrypted_env: Mapped[str | None] = mapped_column(Text, nullable=True)
-    has_auth: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    auth_mask: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    tools_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
-    last_status: Mapped[str] = mapped_column(
-        String(24), default="pending", nullable=False
-    )  # pending | connected | error | disabled
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
-    )

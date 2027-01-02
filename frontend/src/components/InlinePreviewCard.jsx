@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, FileText, Loader2, Play, RotateCw, Square, Wrench } from 'lucide-react';
+import { ExternalLink, FileText, Loader2, Play, RotateCw, Square } from 'lucide-react';
 import { api } from '../services/api';
 
 /**
@@ -12,12 +12,12 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
   const [state, setState] = useState(preview);
   const [busy, setBusy] = useState(null);
   const [actionError, setActionError] = useState('');
-  const [repairNote, setRepairNote] = useState('');
   const [showLogs, setShowLogs] = useState(false);
   const [logsText, setLogsText] = useState('');
   const [logsLoading, setLogsLoading] = useState(false);
 
   const isRunning = state?.status === 'running';
+  const isStarting = state?.status === 'starting';
   const isFailed = state?.status === 'failed';
   const isStopped = state?.status === 'stopped' || state?.status === 'cancelled';
   const isAwaitingApproval = state?.status === 'awaiting_approval' && Boolean(state?.command_hash);
@@ -77,6 +77,10 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
           typeof match.allow_loopback_preview === 'boolean'
             ? match.allow_loopback_preview
             : prev.allow_loopback_preview,
+        extra_env:
+          match.extra_env && Object.keys(match.extra_env).length > 0
+            ? match.extra_env
+            : prev.extra_env,
       }));
 
       // If service is running, verify preview health so Open Preview URL appears immediately
@@ -153,12 +157,36 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
         await fetchLogs(state.service_id);
         return;
       }
-      const verified = await api.verifyWorkspacePreview(workspaceId, state.service_id);
-      setState((prev) => ({ ...prev, ...verified }));
+      // Reflect running state immediately so slow health verification never looks stuck on awaiting_approval
+      setState((prev) => ({
+        ...prev,
+        status: 'running',
+        health_status: started.health_status || 'starting',
+        container_port: started.container_port || prev.container_port,
+        host_port: started.host_port || prev.host_port,
+        error_message: 'Container started — verifying preview health…',
+      }));
+      try {
+        const verified = await api.verifyWorkspacePreview(workspaceId, state.service_id);
+        setState((prev) => ({ ...prev, ...verified }));
+      } catch (verifyErr) {
+        setState((prev) => ({
+          ...prev,
+          health_status: 'unhealthy',
+          verified: false,
+          preview_url: null,
+          error_message: verifyErr?.message || 'Service is running, but preview health verification failed.',
+        }));
+      }
     } catch (err) {
-      setActionError(err?.message || 'Could not start service.');
+      const msg = err?.message || 'Could not start service.';
+      setActionError(
+        /expired/i.test(msg)
+          ? 'Approval expired (5 min limit) — click Retry to request a fresh approval.'
+          : msg
+      );
       const synced = await syncLiveStatus(state.service_id);
-      if (synced && (synced.status === 'failed' || synced.status === 'stopped')) {
+      if (synced && synced.status === 'failed') {
         setShowLogs(true);
         await fetchLogs(state.service_id);
       }
@@ -289,38 +317,6 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
     }
   };
 
-  const handleAutoRepair = async () => {
-    if (!workspaceId || !state.service_id || busy) return;
-    setBusy('repair');
-    setActionError('');
-    setRepairNote('Diagnosing logs & applying targeted AI patch…');
-    try {
-      const res = await api.autoRepairWorkspaceService(workspaceId, state.service_id, 2, true);
-      const files = Array.isArray(res?.applied_files) ? res.applied_files : [];
-      if (res?.healed) {
-        setRepairNote(
-          files.length
-            ? `Auto-repaired (${files.join(', ')}) and restarted cleanly.`
-            : 'Service passed health & smoke check.'
-        );
-        const verified = await api.verifyWorkspacePreview(workspaceId, state.service_id);
-        setState((prev) => ({ ...prev, ...verified, error_message: null }));
-      } else {
-        setRepairNote('');
-        setActionError(res?.remaining_error || 'Auto-repair could not fully heal the service.');
-        await syncLiveStatus(state.service_id);
-        setShowLogs(true);
-        await fetchLogs(state.service_id);
-      }
-    } catch (err) {
-      setRepairNote('');
-      setActionError(err?.message || 'Auto-repair failed.');
-      await syncLiveStatus(state.service_id);
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const handleToggleLogs = async () => {
     const next = !showLogs;
     setShowLogs(next);
@@ -379,12 +375,11 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
           </div>
         ) : (
           <div className={`text-[10px] break-words ${isFailed ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500 dark:text-slate-400'}`}>
-            {state.error_message || 'Preview unavailable until service is running and passes health verification.'}
+            {state.error_message ||
+              (isStarting
+                ? 'Starting isolated Docker container…'
+                : 'Preview unavailable until service is running and passes health verification.')}
           </div>
-        )}
-
-        {repairNote && (
-          <div className="text-[10px] text-emerald-700 dark:text-emerald-400 break-words">{repairNote}</div>
         )}
 
         {actionError && (
@@ -420,18 +415,6 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
               Retry
             </button>
           )}
-          {!isAwaitingApproval && (
-            <button
-              type="button"
-              disabled={Boolean(busy)}
-              onClick={handleAutoRepair}
-              title="Inspect logs/blank screen, apply a minimal AI patch, and restart"
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[10px] font-semibold text-white disabled:opacity-40"
-            >
-              {busy === 'repair' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wrench className="h-3 w-3" />}
-              Auto-Repair
-            </button>
-          )}
           <button
             type="button"
             disabled={!isRunning || Boolean(busy)}
@@ -443,14 +426,14 @@ export default function InlinePreviewCard({ workspaceId, preview }) {
           </button>
           <button
             type="button"
-            disabled={isAwaitingApproval || Boolean(busy)}
+            disabled={isAwaitingApproval || isStarting || Boolean(busy)}
             onClick={handleRestart}
             className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-700 dark:text-slate-200 hover:bg-violet-50 hover:text-violet-700 dark:hover:bg-violet-950/40 dark:hover:text-violet-300 disabled:opacity-40"
           >
             {busy === 'restart' ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
             Restart
           </button>
-          {!isAwaitingApproval && (
+          {!isAwaitingApproval && !isStarting && (
             <button
               type="button"
               disabled={logsLoading}

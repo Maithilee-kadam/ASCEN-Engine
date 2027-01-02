@@ -261,11 +261,6 @@ export function createWorkspaceApi({ request, buildFileUrl }) {
       request(`/workspaces/${id}/services/${serviceId}/health`),
     smokeCheckWorkspaceService: (id, serviceId) =>
       request(`/workspaces/${id}/services/${serviceId}/smoke-check`, { method: 'POST' }),
-    autoRepairWorkspaceService: (id, serviceId, maxAttempts = 2, runSmokeCheck = true) =>
-      request(
-        `/workspaces/${id}/services/${serviceId}/auto-repair?max_attempts=${encodeURIComponent(maxAttempts)}&run_smoke_check=${encodeURIComponent(runSmokeCheck)}`,
-        { method: 'POST' }
-      ),
     listWorkspacePreviews: (id) => request(`/workspaces/${id}/previews`),
     verifyWorkspacePreview: (id, serviceId) =>
       request(`/workspaces/${id}/previews/${serviceId}/verify`, { method: 'POST' }),

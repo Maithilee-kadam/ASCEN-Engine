@@ -56,7 +56,6 @@ EXPECTED_WORKSPACE_PATHS_AND_METHODS = {
     "/api/v1/workspaces/{workspace_id}/services/{service_id}/logs": {"GET"},
     "/api/v1/workspaces/{workspace_id}/services/{service_id}/health": {"GET"},
     "/api/v1/workspaces/{workspace_id}/services/{service_id}/smoke-check": {"POST"},
-    "/api/v1/workspaces/{workspace_id}/services/{service_id}/auto-repair": {"POST"},
     "/api/v1/workspaces/{workspace_id}/previews": {"GET"},
     "/api/v1/workspaces/{workspace_id}/previews/{service_id}/verify": {"POST"},
     "/api/v1/workspaces/{workspace_id}/previews/{service_id}/session": {"POST"},

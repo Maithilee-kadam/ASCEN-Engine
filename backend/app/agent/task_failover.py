@@ -175,8 +175,7 @@ _SMALL_CONFIG_EXTENSIONS = (
 )
 _BATCH_PLACEHOLDER_RE = re.compile(
     r"(?:"
-    r"\b(?:TODO|FIXME|XXX)\b"
-    r"|\bYOUR_CODE_HERE\b"
+    r"\bYOUR_CODE_HERE\b"
     r"|\bimplement\s+(?:me|here|this|later)\b"
     r"|\bnot\s+implemented\s+yet\b"
     r"|\braise\s+NotImplementedError\b"
@@ -188,6 +187,59 @@ _BATCH_PLACEHOLDER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_COMMENT_PLACEHOLDER_UPPER_RE = re.compile(r"\b(?:FIXME|XXX)\b|\bTODO\b(?!\s*(?:[,/|]\s*(?:IN[_-]?PROGRESS|DOING|DONE|OPEN|CLOSED)\b|=\s*['\"]))")
+_COMMENT_PLACEHOLDER_LOWER_RE = re.compile(
+    r"^\s*(?:todo|fixme|xxx)\s*(?::|\(|-\s|\b(?:implement|add|fix|build|replace|handle|remove|finish|update|fill|complete|write|create|wire|hook|check|later|me|this|here)\b)",
+    re.IGNORECASE,
+)
+_HASH_COMMENT_EXTS = (".py", ".sh", ".bash", ".zsh", ".rb", ".pl", ".r")
+_HTML_COMMENT_EXTS = (".html", ".htm", ".xml", ".svg", ".vue", ".svelte", ".jsx", ".tsx")
+_SLASH_COMMENT_EXTS = (
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".java", ".go", ".rs", ".php", ".cs", ".css", ".scss", ".less",
+    ".c", ".cpp", ".cc", ".h", ".hpp", ".kt", ".swift", ".dart",
+)
+_BLOCK_COMMENT_EXTS = _SLASH_COMMENT_EXTS + (".vue", ".svelte")
+
+
+def _iter_source_comments(content: str, norm_path: str):
+    """Yields comment text segments for the given file type (excluding code/strings)."""
+    txt = content or ""
+    if norm_path.endswith(_HASH_COMMENT_EXTS):
+        for m in re.finditer(r"(?m)#([^\n]*)", txt):
+            yield m.group(1)
+    if norm_path.endswith(".sql"):
+        for m in re.finditer(r"(?m)--([^\n]*)", txt):
+            yield m.group(1)
+    if norm_path.endswith(_SLASH_COMMENT_EXTS) and not norm_path.endswith((".css", ".scss")):
+        for m in re.finditer(r"(?m)(?<!:)//([^\n]*)", txt):
+            yield m.group(1)
+    if norm_path.endswith(_BLOCK_COMMENT_EXTS):
+        for m in re.finditer(r"/\*([\s\S]*?)\*/", txt):
+            yield m.group(1)
+    if norm_path.endswith(_HTML_COMMENT_EXTS):
+        for m in re.finditer(r"<!--([\s\S]*?)-->", txt):
+            yield m.group(1)
+
+
+def _find_placeholder_marker(content: str, norm_path: str) -> Optional[str]:
+    """Returns matched placeholder text if content contains a real placeholder/stub marker.
+
+    Matches TODO/FIXME/XXX only inside comments (not string literals, enums, identifiers, or CSS vars)
+    so domain values like ``status = "todo"``, ``TaskStatus.TODO``, or ``# todo, in_progress, done``
+    do not trigger false rejections.
+    """
+    ph = _BATCH_PLACEHOLDER_RE.search(content or "")
+    if ph:
+        return ph.group(0).strip()[:40]
+    for comment in _iter_source_comments(content or "", norm_path):
+        mu = _COMMENT_PLACEHOLDER_UPPER_RE.search(comment)
+        if mu:
+            return mu.group(0).strip()[:40]
+        ml = _COMMENT_PLACEHOLDER_LOWER_RE.search(comment)
+        if ml:
+            return ml.group(0).strip()[:40]
+    return None
 _MARKUP_STYLE_SQL_EXTENSIONS = (".html", ".css", ".scss", ".sql")
 _MARKUP_JSX_EXTENSIONS = (".jsx", ".tsx", ".html", ".htm", ".vue", ".svelte")
 _ESCAPED_JSX_ATTR_RE = re.compile(r'(?:^|[\s<])[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*\\"')
@@ -225,9 +277,9 @@ def _check_single_generated_file_quality(path: str, content: str) -> Optional[st
     is_test_file = "/tests/" in f"/{norm}" or norm.rsplit("/", 1)[-1].startswith("test_")
 
     if is_source and not is_test_file:
-        ph = _BATCH_PLACEHOLDER_RE.search(content)
+        ph = _find_placeholder_marker(content, norm)
         if ph:
-            return f"placeholder_or_stub ({ph.group(0).strip()[:40]})"
+            return f"placeholder_or_stub ({ph})"
         code_only = _strip_comments_for_stub_check(content, norm)
         if not code_only or code_only in ("pass", "...", "{}", "return null;", "return;", "null"):
             return "stub_only_file"
@@ -246,9 +298,9 @@ def _check_single_generated_file_quality(path: str, content: str) -> Optional[st
         if norm.endswith(_MARKUP_JSX_EXTENSIONS) and _ESCAPED_JSX_ATTR_RE.search(content):
             return "escaped_jsx_attr_quotes"
     elif is_source and is_test_file:
-        ph = _BATCH_PLACEHOLDER_RE.search(content)
+        ph = _find_placeholder_marker(content, norm)
         if ph:
-            return f"placeholder_or_stub ({ph.group(0).strip()[:40]})"
+            return f"placeholder_or_stub ({ph})"
         code_only = _strip_comments_for_stub_check(content, norm)
         if not code_only or code_only in ("pass", "..."):
             return "stub_only_file"
@@ -260,9 +312,9 @@ def _check_single_generated_file_quality(path: str, content: str) -> Optional[st
     elif is_config_or_doc and not norm.endswith((".md", ".markdown", ".txt")):
         # Config files may legitimately be short; check placeholder markers on markup/style/SQL files.
         if norm.endswith(_MARKUP_STYLE_SQL_EXTENSIONS):
-            ph = _BATCH_PLACEHOLDER_RE.search(content)
+            ph = _find_placeholder_marker(content, norm)
             if ph:
-                return f"placeholder_or_stub ({ph.group(0).strip()[:40]})"
+                return f"placeholder_or_stub ({ph})"
         if norm.endswith(_MARKUP_JSX_EXTENSIONS) and _ESCAPED_JSX_ATTR_RE.search(content):
             return "escaped_jsx_attr_quotes"
         if norm.endswith(".json"):
@@ -811,7 +863,7 @@ _DEGRADATION_CATEGORIES = frozenset(
 )
 _DEGRADATION_THRESHOLD = 2
 _DEGRADATION_WINDOW_SECONDS = 300.0
-_DEGRADATION_COOLDOWN_SECONDS = 180.0
+_DEGRADATION_COOLDOWN_SECONDS = 60.0
 _DEGRADATION_MAX_ENTRIES = 200
 _DEGRADATION_MAX_EVENTS_PER_KEY = 10
 

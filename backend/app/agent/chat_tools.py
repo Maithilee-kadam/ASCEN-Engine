@@ -327,7 +327,6 @@ class ChatToolContext:
     workspace: Optional[CodeWorkspace] = None
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     clarification: Optional[dict[str, Any]] = None
-    mcp_bindings: dict[str, tuple[Any, str]] = field(default_factory=dict)
 
 
 class ChatToolExecutor:
@@ -635,18 +634,6 @@ class ChatToolExecutor:
                     return {"ok": False, "error": f"Workspace tool '{name}' is not allowed in read-only chat mode."}
                 return await ws_exec.execute(mapped, args)
 
-            if name in self.ctx.mcp_bindings:
-                from app.services.mcp_client import mcp_client_service
-
-                srv, orig_tool_name = self.ctx.mcp_bindings[name]
-                return await mcp_client_service.call_tool(
-                    self.db,
-                    user_id=self.ctx.user_id,
-                    server=srv,
-                    original_tool_name=orig_tool_name,
-                    arguments=args,
-                )
-
             return {"ok": False, "error": f"Unknown tool: {name}"}
 
         except AscenException as exc:
@@ -686,8 +673,4 @@ def compact_chat_tool_summary(name: str, args: dict[str, Any], result: dict[str,
         return f"Searched workspace '{str(args.get('query', ''))[:40]}' ({result.get('count', 0)} match(es))"
     if name == "ws_find_symbols":
         return f"Searched symbols '{str(args.get('query', ''))[:40]}' ({result.get('count', 0)} match(es))"
-    if name.startswith("mcp__"):
-        parts = name.split("__", 2)
-        label = f"{parts[1]}:{parts[2]}" if len(parts) == 3 else name
-        return f"Called MCP tool {label}"
     return f"Executed {name}"

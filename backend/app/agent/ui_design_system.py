@@ -306,7 +306,9 @@ textarea:focus {
 @keyframes gsSpin { to { transform: rotate(360deg); } }
 """
 
-GLUESTACK_COMPONENTS_JSX = """// Web-compatible gluestack-ui primitives following https://gluestack.io/ui/docs/components/all-components
+GLUESTACK_COMPONENTS_JSX = """'use client';
+
+// Web-compatible gluestack-ui primitives following https://gluestack.io/ui/docs/components/all-components
 // Zero React Native dependencies — works cleanly in React + Vite + Next.js web builds.
 import React from 'react';
 
@@ -579,7 +581,9 @@ body {
 }
 """
 
-SPOTLIGHT_CARD_JSX = """import React, { useRef } from 'react';
+SPOTLIGHT_CARD_JSX = """'use client';
+
+import React, { useRef } from 'react';
 
 export default function SpotlightCard({ children, className = '', style = {} }) {
   const cardRef = useRef(null);
@@ -972,6 +976,14 @@ def inject_ui_starter_files(
         if use_tw:
             base_css = "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n\n" + base_css
         out[css_key] = base_css
+
+    # 5. Ensure all injected interactive components carry 'use client'; in Next.js App Router projects.
+    try:
+        from app.sandbox.universal_verifier import ensure_nextjs_use_client
+
+        out, _ = ensure_nextjs_use_client(out)
+    except Exception:
+        pass
 
     return out
 

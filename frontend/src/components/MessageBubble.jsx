@@ -500,130 +500,16 @@ function ProjectBundleCard({ art, onOpenWorkspace }) {
       setIsOpeningWorkspace(false);
     }
   };
-  const checks = art.verification?.checks || [];
-  const stages = art.verification?.stages || null;
-  const overallStatus = art.verification?.overall_status || null;
-  const strictStatus = art.verification_status || art.verification?.verification_status || null;
-  const blockers = Array.isArray(art.verification?.completion_blockers)
-    ? art.verification.completion_blockers
-    : [];
-  const isNeedsReview =
-    art.status === 'needs_review' ||
-    strictStatus === 'NEEDS_REVIEW' ||
-    overallStatus === 'FAILED' ||
-    blockers.length > 0;
-  const isUnverified =
-    art.status === 'completed_unverified' ||
-    strictStatus === 'UNCOMPILED' ||
-    strictStatus === 'PARTIALLY_VERIFIED' ||
-    overallStatus === 'PARTIALLY VERIFIED';
-  const badgeStatusText =
-    overallStatus === 'FAILED' || strictStatus === 'FAILED'
-      ? 'FAILED'
-      : isNeedsReview && (strictStatus === 'UNCOMPILED' || strictStatus === 'PARTIALLY_VERIFIED')
-      ? `NEEDS REVIEW · ${strictStatus}`
-      : isNeedsReview && overallStatus === 'PARTIALLY VERIFIED'
-      ? 'NEEDS REVIEW · PARTIALLY VERIFIED'
-      : isNeedsReview
-      ? 'NEEDS REVIEW'
-      : strictStatus === 'UNCOMPILED'
-      ? 'UNCOMPILED · STATIC ONLY'
-      : strictStatus === 'PARTIALLY_VERIFIED'
-      ? 'PARTIALLY VERIFIED'
-      : overallStatus || (isUnverified ? 'UNVERIFIED' : '');
-  const profile = art.verification?.profile || null;
-  const notExecReasons = art.verification?.not_executed_reasons || [];
-  const lc = art.verification?.lifecycle || null;
-  const execLogs = art.verification?.execution_logs || [];
-  const hasReportFile =
-    Array.isArray(art.files) &&
-    art.files.some((fp) => String(fp).toLowerCase().endsWith('verification_report.md'));
-  const stateBadge = (val) => {
-    if (val === true || val === 'passed' || val === 'PASSED') {
-      return 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border-emerald-200/70 dark:border-emerald-800/60';
-    }
-    if (val === false || val === 'failed' || val === 'FAILED') {
-      return 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 border-rose-200/70 dark:border-rose-800/60';
-    }
-    if (val === 'NOT APPLICABLE') {
-      return 'bg-slate-50 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border-slate-200/70 dark:border-slate-700';
-    }
-    return 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300 border-amber-200/70 dark:border-amber-800/60';
-  };
-  const stateLabel = (val) => {
-    if (val === 'PASSED' || val === 'FAILED' || val === 'NOT EXECUTED' || val === 'NOT APPLICABLE') {
-      return val;
-    }
-    if (val === true || val === 'passed') return 'PASSED';
-    if (val === false || val === 'failed') return 'FAILED';
-    if (val === 'skipped_no_sandbox') return 'NOT EXECUTED';
-    if (val === 'skipped_no_tests') return 'NOT APPLICABLE';
-    return 'NOT EXECUTED';
-  };
-  const stageEntries = stages
-    ? [
-        ['Generated', stages.generated],
-        ['Static', stages.static],
-        ['Dependencies', stages.dependencies],
-        ['Build', stages.build],
-        ['Tests', stages.tests],
-        ['Runtime', stages.runtime],
-      ]
-    : lc
-    ? [
-        ['Generated', lc.generated],
-        ['Static', lc.static_verified],
-        ['Build', lc.built],
-        ['Tests', lc.tested],
-        ['Runtime', lc.running],
-      ]
-    : [];
-  const badgeTone =
-    overallStatus === 'FULLY VERIFIED' && !isNeedsReview
-      ? 'PASSED'
-      : overallStatus === 'FAILED'
-      ? 'FAILED'
-      : 'NOT EXECUTED';
   return (
     <div
       data-testid="project-bundle-card"
-      className={`rounded-2xl border p-4 space-y-3 max-w-xl ${
-        overallStatus === 'FAILED' || strictStatus === 'FAILED'
-          ? 'border-rose-200 dark:border-rose-800/60 bg-rose-50/40 dark:bg-slate-900'
-          : isNeedsReview || isUnverified
-          ? 'border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-slate-900'
-          : 'border-blue-200 dark:border-violet-800/50 bg-sky-50/40 dark:bg-slate-900'
-      }`}
+      className="rounded-2xl border border-blue-200 dark:border-violet-800/50 bg-sky-50/40 dark:bg-slate-900 p-4 space-y-3 max-w-xl"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <FileArchive className="h-5 w-5 shrink-0 text-violet-600 dark:text-violet-400" />
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-              {zipFilename}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              {art.file_count ? <span>{art.file_count} files</span> : null}
-              {art.size_bytes ? <span>· {Math.round(art.size_bytes / 1024)} KB</span> : null}
-              {badgeStatusText && (
-                <span
-                  data-testid="project-verification-badge"
-                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${stateBadge(badgeTone)}`}
-                >
-                  {badgeStatusText}
-                </span>
-              )}
-              {hasReportFile && (
-                <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                  · includes VERIFICATION_REPORT.md
-                </span>
-              )}
-            </div>
-            {profile?.languages?.length > 0 && (
-              <div className="mt-0.5 text-[10px] text-slate-400">
-                {profile.architecture} · {profile.languages.join(', ')}
-              </div>
-            )}
+          <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+            {zipFilename}
           </div>
         </div>
         {(canOpenInWorkspace || href) && (
@@ -664,73 +550,6 @@ function ProjectBundleCard({ art, onOpenWorkspace }) {
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>{workspaceError}</span>
         </div>
-      )}
-      {blockers.length > 0 && (
-        <div
-          data-testid="project-completion-blockers"
-          className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 space-y-1"
-        >
-          <div className="font-semibold">Verification issues requiring review:</div>
-          <ul className="list-disc pl-4 space-y-0.5">
-            {blockers.slice(0, 6).map((b, bi) => (
-              <li key={bi}>{b}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {stageEntries.length > 0 && (
-        <div className="flex flex-wrap gap-1.5 text-[10px] font-medium">
-          {stageEntries.map(([label, val]) => (
-            <span
-              key={label}
-              className={`rounded-lg border px-2 py-0.5 ${stateBadge(val)}`}
-            >
-              {label}: {stateLabel(val)}
-            </span>
-          ))}
-        </div>
-      )}
-      {checks.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {checks.map((c) => (
-            <span
-              key={c.name}
-              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                c.passed
-                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                  : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-              }`}
-            >
-              {c.passed ? '✓' : '⚠'} {c.name.replace(/_/g, ' ')}
-            </span>
-          ))}
-        </div>
-      )}
-      {(notExecReasons.length > 0 || execLogs.some((l) => l.error_message || l.stderr)) && (
-        <details
-          open={isNeedsReview || overallStatus === 'FAILED'}
-          className="text-xs text-slate-600 dark:text-slate-300"
-        >
-          <summary className="cursor-pointer font-medium text-amber-700 dark:text-amber-300">
-            Verification details & reasons
-          </summary>
-          <div className="mt-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1.5 text-[11px]">
-            {notExecReasons.map((r, ri) => (
-              <div key={`ne-${ri}`} className="text-amber-700 dark:text-amber-300">
-                • {r}
-              </div>
-            ))}
-            {execLogs.map((l, li) => (
-              <div key={li} className="space-y-0.5">
-                <div className="font-semibold capitalize text-slate-700 dark:text-slate-200">
-                  {l.stage}: {l.status?.replace(/_/g, ' ')}
-                </div>
-                {l.error_message && <div className="text-slate-500">{l.error_message}</div>}
-                {l.stderr && <pre className="overflow-x-auto text-[10px] text-rose-600 dark:text-rose-400">{l.stderr}</pre>}
-              </div>
-            ))}
-          </div>
-        </details>
       )}
       {art.files?.length > 0 && (
         <details className="text-xs text-slate-600 dark:text-slate-300">
@@ -1193,20 +1012,23 @@ export default function MessageBubble({
     const preservedArtifacts = artifacts.filter(
       (art) => art?.type === 'project_bundle' || art?.type === 'generated_file' || art?.type === 'file'
     );
+    const hasProjectBundle = preservedArtifacts.some((art) => art?.type === 'project_bundle');
     return (
       <div className="flex justify-start">
         <div className="max-w-[90%] sm:max-w-[80%] space-y-2.5">
-          <div className="flex items-start gap-3 rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
-            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-            <div>
-              <div className="font-medium mb-0.5">
-                {message.status === 'cancelled' ? 'Task stopped' : 'Unable to complete request'}
+          {!(message.status === 'failed' && hasProjectBundle) && (
+            <div className="flex items-start gap-3 rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div>
+                <div className="font-medium mb-0.5">
+                  {message.status === 'cancelled' ? 'Task stopped' : 'Unable to complete request'}
+                </div>
+                <p className="text-xs leading-relaxed opacity-90">
+                  {message.error_message || 'Please try again in a moment.'}
+                </p>
               </div>
-              <p className="text-xs leading-relaxed opacity-90">
-                {message.error_message || 'Please try again in a moment.'}
-              </p>
             </div>
-          </div>
+          )}
           {preservedArtifacts.map((art, idx) =>
             art.type === 'generated_file' ? (
               <GeneratedFileCard

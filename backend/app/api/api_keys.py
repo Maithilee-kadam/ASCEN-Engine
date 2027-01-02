@@ -657,15 +657,8 @@ async def create_api_key(
                 "Existing Gemini configuration was preserved."
             )
 
-    if payload.is_active:
-        deact_q = db.query(ProviderApiKey).filter(
-            ProviderApiKey.provider == target_provider_slug,
-            ProviderApiKey.is_active.is_(True),
-        )
-        if current_user.role != "admin":
-            deact_q = deact_q.filter(ProviderApiKey.created_by_user_id == current_user.id)
-        deact_q.update({"is_active": False})
-
+    # Multi-key pooling: keep existing active keys for the same provider enabled so
+    # OmniRouter can automatically rotate/fail over between them on rate limits or quotas.
     if not target_provider_slug or target_provider_slug == "custom":
         raise ValidationError("Please provide a valid provider name instead of 'custom'.")
 
@@ -730,15 +723,7 @@ def update_api_key(
         else:
             row.capabilities = []
     if payload.is_active is not None:
-        if payload.is_active:
-            other_q = db.query(ProviderApiKey).filter(
-                ProviderApiKey.provider == row.provider,
-                ProviderApiKey.id != row.id,
-                ProviderApiKey.is_active.is_(True),
-            )
-            if current_user.role != "admin":
-                other_q = other_q.filter(ProviderApiKey.created_by_user_id == current_user.id)
-            other_q.update({"is_active": False})
+        # Multi-key pooling: toggling one key does not deactivate sibling keys for the same provider.
         row.is_active = payload.is_active
 
     db.commit()

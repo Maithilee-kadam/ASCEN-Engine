@@ -32,10 +32,14 @@ from app.router.token_budget import (
     token_budget_service,
 )
 from app.security.api_keys import (
+    clear_dynamic_key_cooldowns,
     get_effective_key_source,
     is_capability_allowed_for_provider,
     is_provider_enabled,
+    list_active_dynamic_key_ids,
+    mark_dynamic_key_cooldown,
     mark_dynamic_key_used,
+    use_api_key_id,
     use_api_key_user,
 )
 
@@ -80,6 +84,26 @@ def get_active_cooldown(provider: str, model_id: str) -> Optional[tuple[float, s
 
 def clear_cooldowns() -> None:
     _PROVIDER_COOLDOWNS.clear()
+    clear_dynamic_key_cooldowns()
+
+
+def _is_key_rotatable_error(exc: Exception) -> bool:
+    if isinstance(exc, ProviderRateLimitError):
+        return True
+    code = str(getattr(exc, "error_code", "") or "").lower()
+    return code in ("auth_error", "invalid_api_key", "unauthorized", "quota_exhausted", "rate_limit", "forbidden")
+
+
+def _key_candidates_for_provider(provider: str, user_id: Optional[str], capability: Optional[str] = None) -> list[Optional[str]]:
+    active_ids = list_active_dynamic_key_ids(provider, user_id=user_id, capability=capability)
+    if active_ids:
+        return list(active_ids)
+    # If all dynamic keys for this provider are currently cooled down, fall back to none so
+    # callers using env/keyless providers still work and callers with only cooled dynamic keys
+    # naturally fail over to the next provider/model.
+    if list_active_dynamic_key_ids(provider, user_id=user_id, capability=capability, include_cooled=True):
+        return []
+    return [None]
 
 
 @dataclass
@@ -313,32 +337,102 @@ class OmniRouter:
                         )
                     continue
                 was_fallback = idx > 0
+                key_candidates = _key_candidates_for_provider(cfg.provider, user_id, capability)
+                if not key_candidates:
+                    logger.info(
+                        f"OmniRouter skipped {cfg.provider}/{cfg.model_id}: all active API keys on cooldown."
+                    )
+                    continue
 
-                for retry in range(per_model_retries):
-                    attempt_num += 1
-                    if on_attempt:
-                        await on_attempt(
-                            RouteAttemptEvent(
-                                provider=cfg.provider,
-                                model_id=cfg.model_id,
-                                attempt=attempt_num,
-                                status="trying",
-                                detail=f"Routing attempt {attempt_num} ({'backup' if was_fallback else 'primary'})",
+                for k_idx, active_key_id in enumerate(key_candidates):
+                    key_is_fallback = was_fallback or k_idx > 0
+                    has_more_keys = k_idx + 1 < len(key_candidates)
+                    for retry in range(per_model_retries):
+                        attempt_num += 1
+                        if on_attempt:
+                            await on_attempt(
+                                RouteAttemptEvent(
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    attempt=attempt_num,
+                                    status="trying",
+                                    detail=f"Routing attempt {attempt_num} ({'backup' if key_is_fallback else 'primary'})",
+                                )
                             )
-                        )
-                    try:
-                        with use_api_key_user(user_id):
-                            response = await provider.generate_chat(
-                                messages=messages,
-                                model_id=cfg.model_id,
-                                timeout_seconds=cfg.timeout_seconds,
-                                temperature=temperature,
-                                max_tokens=effective_max_tokens,
+                        try:
+                            with use_api_key_user(user_id), use_api_key_id(active_key_id):
+                                response = await provider.generate_chat(
+                                    messages=messages,
+                                    model_id=cfg.model_id,
+                                    timeout_seconds=cfg.timeout_seconds,
+                                    temperature=temperature,
+                                    max_tokens=effective_max_tokens,
+                                )
+                            mark_dynamic_key_used(db, cfg.provider, user_id=user_id, key_id=active_key_id)
+                            self.budget.reconcile_and_release(
+                                reservation,
+                                lambda: self.tracker.record(
+                                    db,
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    capability=capability,
+                                    tier=cfg.tier,
+                                    user_id=user_id,
+                                    conversation_id=conversation_id,
+                                    task_id=task_id,
+                                    tokens_in=response.tokens_in,
+                                    tokens_out=response.tokens_out,
+                                    tokens_thinking=response.tokens_thinking,
+                                    tokens_cached=response.tokens_cached,
+                                    latency_ms=response.latency_ms,
+                                    success=True,
+                                    was_fallback=key_is_fallback,
+                                ),
                             )
-                        mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
-                        self.budget.reconcile_and_release(
-                            reservation,
-                            lambda: self.tracker.record(
+                            if on_attempt:
+                                await on_attempt(
+                                    RouteAttemptEvent(
+                                        provider=cfg.provider,
+                                        model_id=cfg.model_id,
+                                        attempt=attempt_num,
+                                        status="success",
+                                        detail="Response received",
+                                        latency_ms=response.latency_ms,
+                                    )
+                                )
+                            return response
+                        except BudgetExceededError:
+                            raise
+                        except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                            last_error = exc
+                            if active_key_id and _is_key_rotatable_error(exc):
+                                ttl = (
+                                    (exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0))
+                                    if isinstance(exc, ProviderRateLimitError)
+                                    else 300.0
+                                )
+                                mark_dynamic_key_cooldown(
+                                    active_key_id,
+                                    ttl,
+                                    reason="daily_quota" if getattr(exc, "is_daily_quota", False) else exc.error_code,
+                                )
+                            if isinstance(exc, ProviderRateLimitError) and not (active_key_id and has_more_keys):
+                                mark_cooldown(
+                                    cfg.provider,
+                                    cfg.model_id,
+                                    exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                                    is_daily_quota=exc.is_daily_quota,
+                                    scope_provider=exc.scope_provider,
+                                )
+                            elif exc.error_code in ("unsupported_model", "model_not_found"):
+                                mark_cooldown(
+                                    cfg.provider,
+                                    cfg.model_id,
+                                    3600.0,
+                                    is_daily_quota=False,
+                                    scope_provider=False,
+                                )
+                            self.tracker.record(
                                 db,
                                 provider=cfg.provider,
                                 model_id=cfg.model_id,
@@ -347,93 +441,47 @@ class OmniRouter:
                                 user_id=user_id,
                                 conversation_id=conversation_id,
                                 task_id=task_id,
-                                tokens_in=response.tokens_in,
-                                tokens_out=response.tokens_out,
-                                tokens_thinking=response.tokens_thinking,
-                                tokens_cached=response.tokens_cached,
-                                latency_ms=response.latency_ms,
-                                success=True,
-                                was_fallback=was_fallback,
-                            ),
-                        )
-                        if on_attempt:
-                            await on_attempt(
-                                RouteAttemptEvent(
-                                    provider=cfg.provider,
-                                    model_id=cfg.model_id,
-                                    attempt=attempt_num,
-                                    status="success",
-                                    detail="Response received",
-                                    latency_ms=response.latency_ms,
+                                tokens_in=0,
+                                tokens_out=0,
+                                tokens_thinking=0,
+                                tokens_cached=0,
+                                success=False,
+                                error_code=exc.error_code,
+                                was_fallback=key_is_fallback,
+                            )
+                            logger.warning(
+                                f"OmniRouter failover trigger [{cfg.provider}/{cfg.model_id}] "
+                                f"attempt={attempt_num}: {exc.internal_detail}"
+                            )
+                            if on_attempt:
+                                await on_attempt(
+                                    RouteAttemptEvent(
+                                        provider=cfg.provider,
+                                        model_id=cfg.model_id,
+                                        attempt=attempt_num,
+                                        status="failed",
+                                        detail=f"Attempt failed ({exc.error_code}); checking backup",
+                                    )
                                 )
+                            if active_key_id and has_more_keys and _is_key_rotatable_error(exc):
+                                break
+                            # Fail over immediately when another eligible backup candidate exists
+                            # (never stall 90s retrying the same slow/timed-out model before trying backup).
+                            # Only retry the same model once on transient timeout when it is the last candidate.
+                            has_backup_remaining = has_more_keys or any(
+                                get_active_cooldown(nxt.provider, nxt.model_id) is None
+                                for nxt in eligible[idx + 1 :]
                             )
-                        return response
-                    except BudgetExceededError:
-                        raise
-                    except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
-                        last_error = exc
-                        if isinstance(exc, ProviderRateLimitError):
-                            mark_cooldown(
-                                cfg.provider,
-                                cfg.model_id,
-                                exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
-                                is_daily_quota=exc.is_daily_quota,
-                                scope_provider=exc.scope_provider,
-                            )
-                        elif exc.error_code in ("unsupported_model", "model_not_found"):
-                            mark_cooldown(
-                                cfg.provider,
-                                cfg.model_id,
-                                3600.0,
-                                is_daily_quota=False,
-                                scope_provider=False,
-                            )
-                        self.tracker.record(
-                            db,
-                            provider=cfg.provider,
-                            model_id=cfg.model_id,
-                            capability=capability,
-                            tier=cfg.tier,
-                            user_id=user_id,
-                            conversation_id=conversation_id,
-                            task_id=task_id,
-                            tokens_in=0,
-                            tokens_out=0,
-                            tokens_thinking=0,
-                            tokens_cached=0,
-                            success=False,
-                            error_code=exc.error_code,
-                            was_fallback=was_fallback,
-                        )
-                        logger.warning(
-                            f"OmniRouter failover trigger [{cfg.provider}/{cfg.model_id}] "
-                            f"attempt={attempt_num}: {exc.internal_detail}"
-                        )
-                        if on_attempt:
-                            await on_attempt(
-                                RouteAttemptEvent(
-                                    provider=cfg.provider,
-                                    model_id=cfg.model_id,
-                                    attempt=attempt_num,
-                                    status="failed",
-                                    detail=f"Attempt failed ({exc.error_code}); checking backup",
-                                )
-                            )
-                        # Fail over immediately when another eligible backup candidate exists
-                        # (never stall 90s retrying the same slow/timed-out model before trying backup).
-                        # Only retry the same model once on transient timeout when it is the last candidate.
-                        has_backup_remaining = any(
-                            get_active_cooldown(nxt.provider, nxt.model_id) is None
-                            for nxt in eligible[idx + 1 :]
-                        )
-                        if (
-                            not isinstance(exc, ProviderTimeoutError)
-                            or not exc.retryable
-                            or has_backup_remaining
-                        ):
-                            break
-                        if retry + 1 < per_model_retries:
-                            await asyncio.sleep(0.15 * (retry + 1))
+                            if (
+                                not isinstance(exc, ProviderTimeoutError)
+                                or not exc.retryable
+                                or has_backup_remaining
+                            ):
+                                break
+                            if retry + 1 < per_model_retries:
+                                await asyncio.sleep(0.15 * (retry + 1))
+                    if not (active_key_id and has_more_keys and _is_key_rotatable_error(last_error)):
+                        break
 
             raise AllProvidersFailedError(
                 internal_detail=f"All {max_attempts} candidates failed for {capability}. Last: {last_error}"
@@ -497,96 +545,115 @@ class OmniRouter:
                 if provider is None or get_active_cooldown(cfg.provider, cfg.model_id) is not None:
                     continue
                 was_fallback = idx > 0
-                emitted_any = False
-                final_response: Optional[ProviderChatResponse] = None
-                try:
-                    with use_api_key_user(user_id):
-                        async for evt in provider.stream_chat(
-                            messages=messages,
-                            model_id=cfg.model_id,
-                            timeout_seconds=cfg.timeout_seconds,
-                            temperature=temperature,
-                            max_tokens=effective_max_tokens,
-                        ):
-                            etype = evt.get("type")
-                            if etype == "chunk" and evt.get("text"):
-                                emitted_any = True
-                                yield {"type": "chunk", "text": str(evt["text"])}
-                            elif etype == "done" and evt.get("response") is not None:
-                                final_response = evt["response"]
-                    if final_response is not None:
-                        mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
-                        self.budget.reconcile_and_release(
-                            reservation,
-                            lambda: self.tracker.record(
-                                db,
-                                provider=cfg.provider,
-                                model_id=cfg.model_id,
-                                capability=capability,
-                                tier=cfg.tier,
-                                user_id=user_id,
-                                conversation_id=conversation_id,
-                                task_id=task_id,
-                                tokens_in=final_response.tokens_in,
-                                tokens_out=final_response.tokens_out,
-                                tokens_thinking=final_response.tokens_thinking,
-                                tokens_cached=final_response.tokens_cached,
-                                latency_ms=final_response.latency_ms,
-                                success=True,
-                                was_fallback=was_fallback,
-                            ),
-                        )
-                        yield {"type": "done", "response": final_response}
-                        return
-                except BudgetExceededError:
-                    raise
-                except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
-                    last_error = exc
-                    if isinstance(exc, ProviderRateLimitError):
-                        mark_cooldown(
-                            cfg.provider,
-                            cfg.model_id,
-                            exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
-                            is_daily_quota=exc.is_daily_quota,
-                            scope_provider=exc.scope_provider,
-                        )
-                    elif exc.error_code in ("unsupported_model", "model_not_found"):
-                        mark_cooldown(
-                            cfg.provider,
-                            cfg.model_id,
-                            3600.0,
-                            is_daily_quota=False,
-                            scope_provider=False,
-                        )
-                    self.tracker.record(
-                        db,
-                        provider=cfg.provider,
-                        model_id=cfg.model_id,
-                        capability=capability,
-                        tier=cfg.tier,
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                        task_id=task_id,
-                        tokens_in=0,
-                        tokens_out=0,
-                        tokens_thinking=0,
-                        tokens_cached=0,
-                        success=False,
-                        error_code=exc.error_code,
-                        was_fallback=was_fallback,
-                    )
-                    logger.warning(
-                        f"OmniRouter stream failover [{cfg.provider}/{cfg.model_id}] "
-                        f"emitted={emitted_any}: {exc.internal_detail}"
-                    )
-                    if emitted_any:
-                        yield {
-                            "type": "partial_error",
-                            "message": exc.message,
-                            "error_code": exc.error_code,
-                        }
-                        return
+                key_candidates = _key_candidates_for_provider(cfg.provider, user_id, capability)
+                if not key_candidates:
                     continue
+                for k_idx, active_key_id in enumerate(key_candidates):
+                    key_is_fallback = was_fallback or k_idx > 0
+                    has_more_keys = k_idx + 1 < len(key_candidates)
+                    emitted_any = False
+                    final_response: Optional[ProviderChatResponse] = None
+                    try:
+                        with use_api_key_user(user_id), use_api_key_id(active_key_id):
+                            async for evt in provider.stream_chat(
+                                messages=messages,
+                                model_id=cfg.model_id,
+                                timeout_seconds=cfg.timeout_seconds,
+                                temperature=temperature,
+                                max_tokens=effective_max_tokens,
+                            ):
+                                etype = evt.get("type")
+                                if etype == "chunk" and evt.get("text"):
+                                    emitted_any = True
+                                    yield {"type": "chunk", "text": str(evt["text"])}
+                                elif etype == "done" and evt.get("response") is not None:
+                                    final_response = evt["response"]
+                        if final_response is not None:
+                            mark_dynamic_key_used(db, cfg.provider, user_id=user_id, key_id=active_key_id)
+                            self.budget.reconcile_and_release(
+                                reservation,
+                                lambda: self.tracker.record(
+                                    db,
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    capability=capability,
+                                    tier=cfg.tier,
+                                    user_id=user_id,
+                                    conversation_id=conversation_id,
+                                    task_id=task_id,
+                                    tokens_in=final_response.tokens_in,
+                                    tokens_out=final_response.tokens_out,
+                                    tokens_thinking=final_response.tokens_thinking,
+                                    tokens_cached=final_response.tokens_cached,
+                                    latency_ms=final_response.latency_ms,
+                                    success=True,
+                                    was_fallback=key_is_fallback,
+                                ),
+                            )
+                            yield {"type": "done", "response": final_response}
+                            return
+                    except BudgetExceededError:
+                        raise
+                    except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                        last_error = exc
+                        if active_key_id and _is_key_rotatable_error(exc):
+                            ttl = (
+                                (exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0))
+                                if isinstance(exc, ProviderRateLimitError)
+                                else 300.0
+                            )
+                            mark_dynamic_key_cooldown(
+                                active_key_id,
+                                ttl,
+                                reason="daily_quota" if getattr(exc, "is_daily_quota", False) else exc.error_code,
+                            )
+                        if isinstance(exc, ProviderRateLimitError) and not (active_key_id and has_more_keys):
+                            mark_cooldown(
+                                cfg.provider,
+                                cfg.model_id,
+                                exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                                is_daily_quota=exc.is_daily_quota,
+                                scope_provider=exc.scope_provider,
+                            )
+                        elif exc.error_code in ("unsupported_model", "model_not_found"):
+                            mark_cooldown(
+                                cfg.provider,
+                                cfg.model_id,
+                                3600.0,
+                                is_daily_quota=False,
+                                scope_provider=False,
+                            )
+                        self.tracker.record(
+                            db,
+                            provider=cfg.provider,
+                            model_id=cfg.model_id,
+                            capability=capability,
+                            tier=cfg.tier,
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            task_id=task_id,
+                            tokens_in=0,
+                            tokens_out=0,
+                            tokens_thinking=0,
+                            tokens_cached=0,
+                            success=False,
+                            error_code=exc.error_code,
+                            was_fallback=key_is_fallback,
+                        )
+                        logger.warning(
+                            f"OmniRouter stream failover [{cfg.provider}/{cfg.model_id}] "
+                            f"emitted={emitted_any}: {exc.internal_detail}"
+                        )
+                        if emitted_any:
+                            yield {
+                                "type": "partial_error",
+                                "message": exc.message,
+                                "error_code": exc.error_code,
+                            }
+                            return
+                        if active_key_id and has_more_keys and _is_key_rotatable_error(exc):
+                            continue
+                        break
 
             raise AllProvidersFailedError(
                 internal_detail=f"All streaming candidates failed for {capability}. Last: {last_error}"
@@ -679,31 +746,98 @@ class OmniRouter:
                 if provider is None or get_active_cooldown(cfg.provider, cfg.model_id) is not None:
                     continue
                 was_fallback = idx > 0
-                attempt_num += 1
-                if on_attempt:
-                    await on_attempt(
-                        RouteAttemptEvent(
-                            provider=cfg.provider,
-                            model_id=cfg.model_id,
-                            attempt=attempt_num,
-                            status="trying",
-                            detail=f"Tool routing attempt {attempt_num} ({'backup' if was_fallback else 'primary'})",
+                key_candidates = _key_candidates_for_provider(cfg.provider, user_id, capability)
+                if not key_candidates:
+                    continue
+                for k_idx, active_key_id in enumerate(key_candidates):
+                    key_is_fallback = was_fallback or k_idx > 0
+                    has_more_keys = k_idx + 1 < len(key_candidates)
+                    attempt_num += 1
+                    if on_attempt:
+                        await on_attempt(
+                            RouteAttemptEvent(
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                attempt=attempt_num,
+                                status="trying",
+                                detail=f"Tool routing attempt {attempt_num} ({'backup' if key_is_fallback else 'primary'})",
+                            )
                         )
-                    )
-                try:
-                    with use_api_key_user(user_id):
-                        response = await provider.generate_with_tools(
-                            messages=messages,
-                            tools=tools,
-                            model_id=cfg.model_id,
-                            timeout_seconds=cfg.timeout_seconds,
-                            temperature=temperature,
-                            max_tokens=effective_max_tokens,
+                    try:
+                        with use_api_key_user(user_id), use_api_key_id(active_key_id):
+                            response = await provider.generate_with_tools(
+                                messages=messages,
+                                tools=tools,
+                                model_id=cfg.model_id,
+                                timeout_seconds=cfg.timeout_seconds,
+                                temperature=temperature,
+                                max_tokens=effective_max_tokens,
+                            )
+                        mark_dynamic_key_used(db, cfg.provider, user_id=user_id, key_id=active_key_id)
+                        self.budget.reconcile_and_release(
+                            reservation,
+                            lambda: self.tracker.record(
+                                db,
+                                provider=cfg.provider,
+                                model_id=cfg.model_id,
+                                capability=capability,
+                                tier=cfg.tier,
+                                user_id=user_id,
+                                conversation_id=conversation_id,
+                                task_id=task_id,
+                                tokens_in=response.tokens_in,
+                                tokens_out=response.tokens_out,
+                                tokens_thinking=response.tokens_thinking,
+                                tokens_cached=response.tokens_cached,
+                                latency_ms=response.latency_ms,
+                                success=True,
+                                was_fallback=key_is_fallback,
+                            ),
                         )
-                    mark_dynamic_key_used(db, cfg.provider, user_id=user_id)
-                    self.budget.reconcile_and_release(
-                        reservation,
-                        lambda: self.tracker.record(
+                        if on_attempt:
+                            await on_attempt(
+                                RouteAttemptEvent(
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    attempt=attempt_num,
+                                    status="success",
+                                    detail="Tool response received",
+                                    latency_ms=response.latency_ms,
+                                )
+                            )
+                        return response
+                    except BudgetExceededError:
+                        raise
+                    except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
+                        last_error = exc
+                        if active_key_id and _is_key_rotatable_error(exc):
+                            ttl = (
+                                (exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0))
+                                if isinstance(exc, ProviderRateLimitError)
+                                else 300.0
+                            )
+                            mark_dynamic_key_cooldown(
+                                active_key_id,
+                                ttl,
+                                reason="daily_quota" if getattr(exc, "is_daily_quota", False) else exc.error_code,
+                            )
+                        if isinstance(exc, ProviderRateLimitError) and not (active_key_id and has_more_keys):
+                            mark_cooldown(
+                                cfg.provider,
+                                cfg.model_id,
+                                exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
+                                is_daily_quota=exc.is_daily_quota,
+                                scope_provider=exc.scope_provider,
+                            )
+                        elif exc.error_code in ("tools_not_supported", "unsupported_model", "model_not_found"):
+                            if exc.error_code == "tools_not_supported":
+                                saw_tools_unsupported = True
+                            else:
+                                saw_other_error = True
+                            mark_cooldown(cfg.provider, cfg.model_id, 3600.0, is_daily_quota=False, scope_provider=False)
+                        else:
+                            saw_other_error = True
+                        self.tracker.record(
                             db,
                             provider=cfg.provider,
                             model_id=cfg.model_id,
@@ -712,78 +846,31 @@ class OmniRouter:
                             user_id=user_id,
                             conversation_id=conversation_id,
                             task_id=task_id,
-                            tokens_in=response.tokens_in,
-                            tokens_out=response.tokens_out,
-                            tokens_thinking=response.tokens_thinking,
-                            tokens_cached=response.tokens_cached,
-                            latency_ms=response.latency_ms,
-                            success=True,
-                            was_fallback=was_fallback,
-                        ),
-                    )
-                    if on_attempt:
-                        await on_attempt(
-                            RouteAttemptEvent(
-                                provider=cfg.provider,
-                                model_id=cfg.model_id,
-                                attempt=attempt_num,
-                                status="success",
-                                detail="Tool response received",
-                                latency_ms=response.latency_ms,
+                            tokens_in=0,
+                            tokens_out=0,
+                            tokens_thinking=0,
+                            tokens_cached=0,
+                            success=False,
+                            error_code=exc.error_code,
+                            was_fallback=key_is_fallback,
+                        )
+                        logger.warning(
+                            f"OmniRouter tool failover trigger [{cfg.provider}/{cfg.model_id}] "
+                            f"attempt={attempt_num}: {exc.internal_detail}"
+                        )
+                        if on_attempt:
+                            await on_attempt(
+                                RouteAttemptEvent(
+                                    provider=cfg.provider,
+                                    model_id=cfg.model_id,
+                                    attempt=attempt_num,
+                                    status="failed",
+                                    detail=f"Attempt failed ({exc.error_code}); checking backup",
+                                )
                             )
-                        )
-                    return response
-                except BudgetExceededError:
-                    raise
-                except (ProviderTimeoutError, ProviderRateLimitError, ProviderError) as exc:
-                    last_error = exc
-                    if isinstance(exc, ProviderRateLimitError):
-                        mark_cooldown(
-                            cfg.provider,
-                            cfg.model_id,
-                            exc.reset_after_seconds or (3600.0 if exc.is_daily_quota else 60.0),
-                            is_daily_quota=exc.is_daily_quota,
-                            scope_provider=exc.scope_provider,
-                        )
-                    elif exc.error_code in ("tools_not_supported", "unsupported_model", "model_not_found"):
-                        if exc.error_code == "tools_not_supported":
-                            saw_tools_unsupported = True
-                        else:
-                            saw_other_error = True
-                        mark_cooldown(cfg.provider, cfg.model_id, 3600.0, is_daily_quota=False, scope_provider=False)
-                    else:
-                        saw_other_error = True
-                    self.tracker.record(
-                        db,
-                        provider=cfg.provider,
-                        model_id=cfg.model_id,
-                        capability=capability,
-                        tier=cfg.tier,
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                        task_id=task_id,
-                        tokens_in=0,
-                        tokens_out=0,
-                        tokens_thinking=0,
-                        tokens_cached=0,
-                        success=False,
-                        error_code=exc.error_code,
-                        was_fallback=was_fallback,
-                    )
-                    logger.warning(
-                        f"OmniRouter tool failover trigger [{cfg.provider}/{cfg.model_id}] "
-                        f"attempt={attempt_num}: {exc.internal_detail}"
-                    )
-                    if on_attempt:
-                        await on_attempt(
-                            RouteAttemptEvent(
-                                provider=cfg.provider,
-                                model_id=cfg.model_id,
-                                attempt=attempt_num,
-                                status="failed",
-                                detail=f"Attempt failed ({exc.error_code}); checking backup",
-                            )
-                        )
+                        if active_key_id and has_more_keys and _is_key_rotatable_error(exc):
+                            continue
+                        break
             if saw_tools_unsupported and not saw_other_error:
                 raise ProviderError(
                     message="No available model supports structured tool calling.",

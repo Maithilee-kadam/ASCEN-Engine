@@ -384,25 +384,3 @@ async def smoke_check_workspace_service(
             "root_text_len": 0,
         }
     return await smoke_check_live_url(f"http://127.0.0.1:{int(svc['host_port'])}/")
-
-
-@router.post("/{workspace_id}/services/{service_id}/auto-repair")
-async def auto_repair_workspace_service(
-    workspace_id: str,
-    service_id: str,
-    max_attempts: int = Query(default=2, ge=1, le=3),
-    run_smoke_check: bool = Query(default=True),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    from app.sandbox.container_self_healer import repair_and_restart_service
-
-    ws = workspace_service.get_user_workspace(db, current_user.id, workspace_id)
-    return await repair_and_restart_service(
-        db,
-        user_id=current_user.id,
-        workspace_id=ws.id,
-        service_id=service_id,
-        max_attempts=max_attempts,
-        run_smoke_check=run_smoke_check,
-    )

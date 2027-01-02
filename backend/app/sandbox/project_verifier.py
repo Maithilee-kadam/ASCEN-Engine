@@ -68,6 +68,25 @@ def classify_project_type(files: dict[str, str], goal: str = "") -> str:
     return "general"
 
 
+def _is_likely_validation_or_ui_literal(content: str, match: re.Match[str]) -> bool:
+    """Skips obvious UI validation/error strings such as `errors.password = 'Password is required.'`."""
+    line_start = content.rfind("\n", 0, match.start()) + 1
+    line_end = content.find("\n", match.end())
+    if line_end == -1:
+        line_end = len(content)
+    line = content[line_start:line_end].strip().lower()
+    if re.search(r"\b(?:errors?|err|msgs?|messages?|validation|placeholder|label|helper|hint|title|toast)\s*[\.\[]?\s*(?:password|api[_-]?key|secret|token)", line):
+        return True
+    q_idx = match.group(0).find('"')
+    sq_idx = match.group(0).find("'")
+    idxs = [i for i in (q_idx, sq_idx) if i >= 0]
+    if idxs:
+        val = match.group(0)[min(idxs) + 1 : -1].strip()
+        if " " in val and re.search(r"\b(?:is|are|must|should|cannot|required|invalid|please|enter|match|least|characters|valid|length|incorrect|wrong)\b", val.lower()):
+            return True
+    return False
+
+
 def run_static_security_scan(files: dict[str, str]) -> dict[str, Any]:
     """Performs non-executing static security checks across all generated project files."""
     findings: list[dict[str, str]] = []
@@ -77,7 +96,7 @@ def run_static_security_scan(files: dict[str, str]) -> dict[str, Any]:
             findings.append({"severity": "high", "file": rel_path, "issue": "Real .env file generated instead of .env.example."})
         if low.endswith((".md", ".example", ".txt")):
             continue
-        if _SECRET_ASSIGN_RE.search(content):
+        if any(not _is_likely_validation_or_ui_literal(content, m) for m in _SECRET_ASSIGN_RE.finditer(content)):
             findings.append({"severity": "high", "file": rel_path, "issue": "Possible hardcoded secret or credential literal detected."})
         if low.endswith(".py"):
             for label, pat in _UNSAFE_CODE_PATTERNS:

@@ -34,6 +34,7 @@ from typing import Any, Optional
 from app.sandbox.docker_runner import (
     DockerSandboxRunner,
     SandboxConfig,
+    create_subprocess_compat,
     get_docker_semaphore,
     minimal_docker_env,
     redact_secrets,
@@ -385,7 +386,7 @@ class EnvironmentCleanupHandle:
                 break
             try:
                 async with get_docker_semaphore():
-                    proc = await asyncio.create_subprocess_exec(
+                    proc = await create_subprocess_compat(
                         docker_bin, "rm", "-f", cref,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
@@ -400,7 +401,7 @@ class EnvironmentCleanupHandle:
         if self.network_name and docker_bin and _INTERNAL_NET_RE.fullmatch(self.network_name):
             try:
                 async with get_docker_semaphore():
-                    proc = await asyncio.create_subprocess_exec(
+                    proc = await create_subprocess_compat(
                         docker_bin, "network", "rm", self.network_name,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
@@ -464,7 +465,7 @@ class GeneratedEnvironmentOrchestrator:
             return False
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "network", "create", "--driver", "bridge", "--internal",
                     "--label", "ascen.managed=true",
                     "--label", "ascen.purpose=env_orchestration",
@@ -493,7 +494,7 @@ class GeneratedEnvironmentOrchestrator:
             return False, "Docker CLI unavailable.", None
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,

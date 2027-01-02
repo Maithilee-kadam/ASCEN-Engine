@@ -537,3 +537,122 @@ def test_student_enrollment_matches_enrollment_files_and_ignores_planned_metadat
     }
     val = validate_blueprint_for_stack(bp, stack, goal=goal, requirements=reqs)
     assert val["valid"] is True, val["issues"]
+
+
+def test_inline_parenthesized_field_list_not_parsed_as_crud_modules():
+    goal = (
+        "Build a simple full-stack Task Manager app using React + Vite frontend, "
+        "FastAPI backend, and SQLite database. Include CRUD for tasks "
+        "(title, description, status: todo/in_progress/done, due date) with filter by status. "
+        "Include a /api/health endpoint and a clean responsive dashboard UI."
+    )
+    reqs = extract_structured_requirements(goal)
+    tokens = set(reqs.module_tokens())
+    assert "task" in tokens, f"Expected 'task' module in {tokens}"
+    assert "dashboard" in tokens, f"Expected 'dashboard' module in {tokens}"
+    assert "description" not in tokens, f"Field 'description' leaked into modules: {tokens}"
+    assert "status" not in tokens, f"Field 'status' leaked into modules: {tokens}"
+    assert "title" not in tokens, f"Field 'title' leaked into modules: {tokens}"
+    assert reqs.crud_operations.get("task") == ["create", "read", "update", "delete"]
+
+    # Parenthesized CRUD specifiers on real modules must still be preserved
+    goal_paren_crud = "Build a Clinic app. Include Patients (create, read, update, delete) and Billing (read-only)."
+    reqs_paren = extract_structured_requirements(goal_paren_crud)
+    assert reqs_paren.crud_operations.get("patient") == ["create", "read", "update", "delete"]
+    assert reqs_paren.crud_operations.get("billing") == ["read"]
+
+
+def test_design_and_polish_bullets_not_parsed_as_frontend_modules():
+    """Design system, UI pattern, and polish requirement bullets must not leak as required modules."""
+    from app.agent.project_builder import build_blueprint_correction_prompt
+
+    goal = """Build a modern SaaS Workspace React + Vite app (No Backend, No Database).
+
+Design System:
+- Aesthetic: Clean dark/light glassmorphism workspace with subtle gradients and crisp borders
+- Typography: Inter for body text and JetBrains Mono for metrics
+- Micro-interactions: Smooth hover lifts, active tab indicators, and staggered card reveals
+
+1. Overview Dashboard
+- KPI summary cards with trends
+- Recent activity timeline
+
+2. Projects Explorer
+- Grid / List view toggle
+- Rich project cards with thumbnails, tags, avatar stacks, completion bars, and hover quick-actions
+
+3. Settings
+- Tabbed interface: Profile, Appearance, Notifications, Billing
+- Save confirmation toast notifications
+
+Polish Requirements:
+- Include a Cmd/Ctrl+K Command Palette modal for quick navigation and actions
+- Include a collapsible sidebar with smooth width transition and tooltips when collapsed
+- Include polished empty states when search/filters return no results
+"""
+    stack = detect_project_stack(goal)
+    assert stack["has_frontend"] is True
+    assert stack["has_backend"] is False
+
+    reqs = extract_structured_requirements(goal, stack)
+    tokens = set(reqs.module_tokens())
+    labels = {m.label for m in reqs.modules}
+
+    # Bogus design/UI/polish items must NOT appear
+    for bogus in ("aesthetic", "typography", "micro", "interaction", "tabbed", "interface", "action", "shortcut"):
+        assert bogus not in tokens, f"Bogus token '{bogus}' leaked into modules: {labels}"
+
+    # Real domain/page sections MUST still be preserved
+    assert "dashboard" in tokens, f"Expected 'dashboard' in {tokens}"
+    assert "project" in tokens, f"Expected 'project' (Projects Explorer) in {tokens}"
+    assert "setting" in tokens, f"Expected 'setting' (Settings) in {tokens}"
+
+    # Even without Projects Explorer, correction prompt for frontend-only app asks for frontend files only
+    bp_missing_projects = {
+        "required_files": [
+            {"path": "package.json", "layer": "frontend_core"},
+            {"path": "index.html", "layer": "frontend_core"},
+            {"path": "vite.config.js", "layer": "frontend_core"},
+            {"path": "src/main.jsx", "layer": "frontend_core"},
+            {"path": "src/App.jsx", "layer": "frontend_ui"},
+            {"path": "src/pages/Dashboard.jsx", "layer": "frontend_ui"},
+            {"path": "src/pages/Settings.jsx", "layer": "frontend_ui"},
+            {"path": "README.md", "layer": "docs"},
+        ],
+        "entry_points": {"frontend": "src/main.jsx"},
+    }
+    val = validate_blueprint_for_stack(bp_missing_projects, stack, goal=goal, requirements=reqs)
+    assert val["valid"] is False
+    assert val["missing_modules"] == ["Projects Explorer"], val["issues"]
+    corr_prompt = build_blueprint_correction_prompt(goal, stack, bp_missing_projects, val, requirements=reqs)
+    assert "add frontend files for EACH" in corr_prompt
+    assert "backend + frontend" not in corr_prompt
+
+    # Adding ProjectsExplorer.jsx passes validation cleanly
+    bp_complete = {
+        **bp_missing_projects,
+        "required_files": list(bp_missing_projects["required_files"]) + [
+            {"path": "src/pages/ProjectsExplorer.jsx", "layer": "frontend_ui"},
+        ],
+    }
+    val_ok = validate_blueprint_for_stack(bp_complete, stack, goal=goal, requirements=reqs)
+    assert val_ok["valid"] is True, val_ok["issues"]
+
+
+def test_tabbed_interface_and_design_phrases_outside_design_heading():
+    """Design/UI descriptors are filtered even when not under a Design System heading."""
+    goal = (
+        "Build a React + Vite portfolio app (No Backend).\n"
+        "- Aesthetic: Minimalist dark UI\n"
+        "- Typography: Geist Sans\n"
+        "- Micro-interactions: Subtle hover effects\n"
+        "- Tabbed interface: Overview, Projects\n"
+        "- Projects page with filterable cards\n"
+        "- Settings page with preferences\n"
+    )
+    reqs = extract_structured_requirements(goal)
+    tokens = set(reqs.module_tokens())
+    for bogus in ("aesthetic", "typography", "micro", "interaction", "tabbed", "interface", "action"):
+        assert bogus not in tokens, f"Bogus token '{bogus}' leaked into {tokens}"
+    assert {"project", "setting"}.issubset(tokens), tokens
+

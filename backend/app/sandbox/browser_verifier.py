@@ -32,6 +32,7 @@ from typing import Any, Optional
 
 from app.sandbox.docker_runner import (
     DockerSandboxRunner,
+    create_subprocess_compat,
     get_docker_semaphore,
     minimal_docker_env,
     redact_secrets,
@@ -448,7 +449,7 @@ class BrowserE2EVerifier:
             return False
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "network", "create", "--driver", "bridge", "--internal",
                     "--label", "ascen.managed=true",
                     "--label", "ascen.purpose=browser_e2e",
@@ -469,7 +470,7 @@ class BrowserE2EVerifier:
             return False
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "network", "rm", network_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -490,7 +491,7 @@ class BrowserE2EVerifier:
         docker_bin = resolve_docker_binary() or "docker"
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -500,7 +501,7 @@ class BrowserE2EVerifier:
                 return proc.returncode, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace"), False
             except asyncio.TimeoutError:
                 try:
-                    rm_proc = await asyncio.create_subprocess_exec(
+                    rm_proc = await create_subprocess_compat(
                         docker_bin, "rm", "-f", container_name,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,

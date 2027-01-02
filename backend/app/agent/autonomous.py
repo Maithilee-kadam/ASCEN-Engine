@@ -159,7 +159,7 @@ def _compute_step_token_budget(step_key: str, capability: str) -> int:
     if step_key in ("build_backend", "build_frontend", "build_project"):
         return 8000
     if step_key == "plan_project":
-        return 4500
+        return 8192
     if step_key == "build_docs":
         return 3000
     return 5000 if capability == "code" else 1800
@@ -774,6 +774,17 @@ def _collect_repair_context_files(
         for m in _REPAIR_PATH_RE.findall(str(fd.get("message") or "")):
             _add_primary(m)
 
+    # 3b. Paths extracted from compiler/build/test execution_logs (stderr + stdout)
+    for log_entry in report.get("execution_logs") or []:
+        if log_entry.get("status") not in ("failed", "timeout", "error"):
+            continue
+        blob = "\n".join(
+            str(log_entry.get(k) or "")
+            for k in ("stderr", "stdout", "error_message")
+        )
+        for m in _REPAIR_PATH_RE.findall(blob):
+            _add_primary(m)
+
     # 4. API contract affected files (double-prefix, field mismatch, response handling)
     api_contract = report.get("api_contract") or {}
     for p in api_contract.get("affected_files") or []:
@@ -948,13 +959,26 @@ def _build_targeted_repair_prompt(
             )
         parts.append("\nStructured Stage 4.4 Root-Cause Diagnoses (fix root causes first):\n" + "\n".join(s4_lines))
 
-    exec_errs = [
-        f"- [{l.get('stage')}] {l.get('stderr') or l.get('error_message')}"
-        for l in (report.get("execution_logs") or [])
-        if l.get("status") in ("failed", "timeout", "error")
-    ]
+    exec_errs: list[str] = []
+    for l in (report.get("execution_logs") or []):
+        if l.get("status") not in ("failed", "timeout", "error"):
+            continue
+        stage_lbl = l.get("stage") or "exec"
+        label = f" ({l.get('label')})" if l.get("label") else ""
+        chunks = []
+        stderr_txt = str(l.get("stderr") or "").strip()
+        stdout_txt = str(l.get("stdout") or "").strip()
+        err_msg_txt = str(l.get("error_message") or "").strip()
+        if stderr_txt:
+            chunks.append(f"stderr:\n{stderr_txt[-1200:]}")
+        if stdout_txt and stdout_txt != stderr_txt:
+            chunks.append(f"stdout:\n{stdout_txt[-1200:]}")
+        if not chunks and err_msg_txt:
+            chunks.append(err_msg_txt[-800:])
+        if chunks:
+            exec_errs.append(f"- [{stage_lbl}{label}] " + "\n  ".join(chunks))
     if exec_errs:
-        parts.append("\nExecution errors:\n" + "\n".join(exec_errs[:6]))
+        parts.append("\nExecution errors (fix exact compiler/test/runtime errors below):\n" + "\n".join(exec_errs[:6]))
 
     # Include actual source code of broken files and their imported local dependencies
     ctx_files = _collect_repair_context_files(
@@ -982,12 +1006,18 @@ def _build_targeted_repair_prompt(
                         named_ex.append(tok)
             named_uniq = list(dict.fromkeys(named_ex))[:20]
             def_m = re.search(r"^\s*export\s+default\s+(?:function|class)?\s*([A-Za-z_][A-Za-z0-9_]*)?", code, re.MULTILINE)
-            if named_uniq or def_m:
+            prop_sigs: list[str] = []
+            for pm in re.finditer(r"(?:export\s+)?interface\s+([A-Z]\w*Props)\s*\{([^}]{0,300})\}", code):
+                flat_fields = re.sub(r"\s+", " ", pm.group(2)).strip()
+                prop_sigs.append(f"{pm.group(1)}{{{flat_fields[:180]}}}")
+            if named_uniq or def_m or prop_sigs:
                 segs = []
                 if def_m:
                     segs.append(f"default={def_m.group(1) or 'default'}")
                 if named_uniq:
                     segs.append(f"named=[{', '.join(named_uniq)}]")
+                if prop_sigs:
+                    segs.append(f"props=[{'; '.join(prop_sigs[:3])}]")
                 export_contract_lines.append(f"- `{path}`: {'; '.join(segs)}")
         if export_contract_lines:
             parts.append(
@@ -1162,6 +1192,44 @@ def _apply_requirement_coverage_check(
 
     passed = bool(req_val.get("valid", True))
     issues = list(req_val.get("issues") or [])
+    # Layer 1: When a real build (tsc/next build/vite build/maven/etc.) PASSED,
+    # treat heuristic frontend.crud.* regex mismatches as advisory warnings rather
+    # than blocking failures so compiler/test reality wins over regex heuristics.
+    build_passed = (report.get("stages") or {}).get("build") == "PASSED"
+    func_results = list((req_val.get("functional_validation") or {}).get("results") or [])
+    failed_func = [r for r in func_results if r.get("status") == "FAIL"]
+    only_heuristic_fe_crud = (
+        not passed
+        and build_passed
+        and not (req_val.get("missing_modules") or [])
+        and not (req_val.get("incomplete_slices") or [])
+        and not (req_val.get("orphan_models") or [])
+        and bool(failed_func)
+        and all(str(r.get("capability") or "").startswith("frontend.crud.") for r in failed_func)
+    )
+    if only_heuristic_fe_crud:
+        warnings = report.setdefault("integration_warnings", [])
+        for r in failed_func[:8]:
+            src_list = list(r.get("source_files") or [])
+            warnings.append({
+                "category": "advisory_crud_heuristic",
+                "file_path": src_list[0] if src_list else "",
+                "message": f"[advisory after build PASSED] {r.get('module')}:{r.get('capability')} — {r.get('reason')}",
+                "suggested_action": "Review manually if this module requires full frontend CRUD UI.",
+            })
+        report.setdefault("checks", []).append({
+            "adapter": "universal",
+            "name": "requested_modules_implemented",
+            "passed": True,
+            "status": "PASSED",
+            "required": False,
+            "detail": (
+                f"Real build PASSED; downgraded {len(failed_func)} heuristic frontend.crud.* "
+                f"finding(s) to advisory warnings."
+            ),
+        })
+        return report
+
     detail_msg = (
         f"All {len(req_modules)} requested module(s) verified across required layers"
         if passed
@@ -1344,7 +1412,7 @@ class AutonomousAgentEngine:
                     completed_subtasks=list(completed_keys),
                     remaining_work=remaining_keys,
                     staging=staging,
-                    max_tokens=2000,
+                    max_tokens=4096,
                     output_validator=(lambda txt: default_output_validator(txt, expect_files=False)),
                 )
                 llm_reqs = parse_requirements_output(req_resp.content)
@@ -2230,6 +2298,7 @@ class AutonomousAgentEngine:
         # Auto-inject official React Bits registry/components + gluestack-inspired CSS tokens
         from app.agent.ui_design_system import inject_ui_starter_files
         from app.sandbox.universal_verifier import (
+            ensure_nextjs_use_client,
             ensure_preview_router_basename,
             ensure_python_declared_extras,
             ensure_single_react_router,
@@ -2254,6 +2323,8 @@ class AutonomousAgentEngine:
         auto_fixed_paths.extend(router_fixed)
         merged_files, basename_fixed = ensure_preview_router_basename(merged_files)
         auto_fixed_paths.extend(basename_fixed)
+        merged_files, next_client_fixed = ensure_nextjs_use_client(merged_files)
+        auto_fixed_paths.extend(next_client_fixed)
         if auto_fixed_paths:
             staged_auto_fixes = {
                 p: merged_files[p]
@@ -2481,6 +2552,7 @@ class AutonomousAgentEngine:
                     merged_files, rep_vite_fixed = ensure_vite_proxy_env_target(merged_files)
                     merged_files, rep_router_fixed = ensure_single_react_router(merged_files)
                     merged_files, rep_basename_fixed = ensure_preview_router_basename(merged_files)
+                    merged_files, rep_next_client_fixed = ensure_nextjs_use_client(merged_files)
                     rep_auto_paths = list(
                         dict.fromkeys(
                             rep_ui_paths
@@ -2488,6 +2560,7 @@ class AutonomousAgentEngine:
                             + rep_vite_fixed
                             + rep_router_fixed
                             + rep_basename_fixed
+                            + rep_next_client_fixed
                         )
                     )
                     if rep_auto_paths:
@@ -3225,9 +3298,21 @@ class AutonomousAgentEngine:
             ctx_parts = [v for v in dep_context.values() if v]
             prompt_text = task_obj.description
             if ctx_parts:
+                ctx_joined = "\n\n".join(ctx_parts)
+                if step_key == "build_docs" and len(ctx_joined) > 2500:
+                    # Send compact file list / interface snippet instead of dumping full source files for README
+                    file_headers = [
+                        line.strip()
+                        for line in ctx_joined.splitlines()
+                        if line.strip().startswith("=== FILE:")
+                    ]
+                    if file_headers:
+                        ctx_joined = "Generated files:\n" + "\n".join(file_headers[:60])
+                    else:
+                        ctx_joined = ctx_joined[:2500] + "\n... [truncated for README]"
                 prompt_text = (
                     "[Context from previous verified steps]\n"
-                    + "\n\n".join(ctx_parts)
+                    + ctx_joined
                     + f"\n\n[Current step]\n{task_obj.description}"
                 )
             cap = task_obj.task_type if task_obj.task_type in ("chat", "reasoning", "code", "vision") else "chat"

@@ -135,6 +135,86 @@ async def _write_stdin_safely(
             pass
 
 
+def _map_std_stream(val: Any) -> Any:
+    if val == asyncio.subprocess.PIPE:
+        return subprocess.PIPE
+    if val == asyncio.subprocess.STDOUT:
+        return subprocess.STDOUT
+    if val == asyncio.subprocess.DEVNULL:
+        return subprocess.DEVNULL
+    return val
+
+
+class _SelectorFallbackProcess:
+    """Thread-backed subprocess wrapper for Windows SelectorEventLoop (uvicorn --reload)."""
+
+    def __init__(
+        self,
+        args: tuple[Any, ...],
+        *,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+        env: Optional[dict[str, str]] = None,
+    ) -> None:
+        self._popen = subprocess.Popen(
+            list(args),
+            stdin=_map_std_stream(stdin),
+            stdout=_map_std_stream(stdout),
+            stderr=_map_std_stream(stderr),
+            env=env,
+        )
+        # Keep streams None so run_process_bounded_ex uses communicate()
+        self.stdin = None
+        self.stdout = None
+        self.stderr = None
+        self.pid = self._popen.pid
+        self.returncode: Optional[int] = self._popen.returncode
+
+    async def communicate(self, input: Optional[bytes] = None) -> tuple[bytes, bytes]:
+        out_b, err_b = await asyncio.to_thread(self._popen.communicate, input)
+        self.returncode = self._popen.returncode
+        return out_b or b"", err_b or b""
+
+    async def wait(self) -> int:
+        rc = await asyncio.to_thread(self._popen.wait)
+        self.returncode = rc
+        return rc
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+
+async def create_subprocess_compat(
+    *args: Any,
+    stdin: Any = None,
+    stdout: Any = None,
+    stderr: Any = None,
+    env: Optional[dict[str, str]] = None,
+) -> Any:
+    """Runs asyncio.create_subprocess_exec, falling back to Popen+to_thread on SelectorEventLoop."""
+    try:
+        return await asyncio.create_subprocess_exec(
+            *args,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+        )
+    except NotImplementedError:
+        return await asyncio.to_thread(
+            _SelectorFallbackProcess,
+            args,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+        )
+
+
 async def run_process_bounded_ex(
     proc: asyncio.subprocess.Process,
     *,
@@ -451,7 +531,7 @@ class DockerSandboxRunner:
         docker_bin = resolve_docker_binary() or "docker"
         async with get_docker_semaphore():
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "pull", clean_img,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -633,7 +713,7 @@ class DockerSandboxRunner:
         try:
             # Launch with minimal Docker CLI env + bounded output capture + optional stdin piping
             stdin_bytes = config.stdin_data.encode("utf-8", errors="replace") if config.stdin_data is not None else None
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_subprocess_compat(
                 *args,
                 stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
@@ -738,7 +818,7 @@ class DockerSandboxRunner:
             return False
         for attempt in range(2):
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess_compat(
                     docker_bin, "rm", "-f", container_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,

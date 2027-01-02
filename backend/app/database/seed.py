@@ -204,6 +204,53 @@ def _ensure_chat_code_routes(db: Session) -> None:
             gem_prov.capabilities = caps
             changed = True
 
+    # Optimize chat & code priority order so fast, reliable models (2-3s avg, 93% success)
+    # run ahead of slow free-tier 550B fallback models (14-56s avg, ~48% failure rate).
+    _FAST_PRIORITY_OVERRIDES = {
+        ("chat", "gemini", "gemini-3.1-flash-lite"): 1,
+        ("chat", "gemini", "gemini-2.5-flash"): 2,
+        ("chat", "cohere", "command-a-03-2025"): 4,
+        ("chat", "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"): 5,
+        ("code", "gemini", "gemini-2.5-flash"): 1,
+        ("code", "gemini", "gemini-3.1-flash-lite"): 2,
+        ("code", "gemini", "gemini-3-flash-preview"): 3,
+        ("code", "openrouter", "openrouter/free"): 4,
+        ("code", "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"): 5,
+        ("code", "cohere", "command-a-03-2025"): 6,
+    }
+    for (cap, prov, mid), new_pri in _FAST_PRIORITY_OVERRIDES.items():
+        row = (
+            db.query(ModelConfiguration)
+            .filter(
+                ModelConfiguration.capability == cap,
+                ModelConfiguration.provider == prov,
+                ModelConfiguration.model_id == mid,
+            )
+            .first()
+        )
+        if row is not None and row.priority != new_pri:
+            row.priority = new_pri
+            changed = True
+
+    # Permanently disable known unsupported/exhausted OpenRouter free model so
+    # routing doesn't waste retries on repeated unsupported_model failures.
+    _DISABLED_BROKEN_MODELS = (
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+    )
+    for prov, mid in _DISABLED_BROKEN_MODELS:
+        broken_rows = (
+            db.query(ModelConfiguration)
+            .filter(
+                ModelConfiguration.provider == prov,
+                ModelConfiguration.model_id == mid,
+            )
+            .all()
+        )
+        for brow in broken_rows:
+            if brow.is_enabled:
+                brow.is_enabled = False
+                changed = True
+
     if changed:
         db.commit()
 

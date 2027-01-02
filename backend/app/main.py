@@ -16,7 +16,6 @@ from app.api import (
     documents as documents_api,
     files,
     health,
-    mcp as mcp_api,
     multimodal,
     settings as settings_api,
     tasks,
@@ -126,7 +125,6 @@ def create_app() -> FastAPI:
         if (
             path.startswith("/api/v1/auth")
             or path.startswith("/api/v1/api-keys")
-            or path.startswith("/api/v1/mcp")
         ):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
@@ -255,7 +253,6 @@ def create_app() -> FastAPI:
     app.include_router(multimodal.router, prefix=prefix)
     app.include_router(settings_api.router, prefix=prefix)
     app.include_router(api_keys.router, prefix=prefix)
-    app.include_router(mcp_api.router, prefix=prefix)
     app.include_router(agent_api.router, prefix=prefix)
     app.include_router(workspace.router, prefix=prefix)
 

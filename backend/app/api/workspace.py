@@ -257,10 +257,38 @@ async def _handle_run_project_chat_intent(
         preview_res = await preview_manager.discover_and_verify_previews(db, ws, user_id)
 
     preview_cards: list[dict] = [p.model_dump() for p in preview_res.previews]
-    existing_active = {
+    verified_keys = {
         (p.get("service_name"), p.get("app_root"))
         for p in preview_cards
-    } | {
+    }
+    for s in running_services:
+        s_key = (s["service_name"], s["subdir"])
+        if s.get("status") == "starting" and s_key not in verified_keys:
+            root_obj = next((r for r in bp.application_roots if r.path == s["subdir"]), None)
+            fw = root_obj.frameworks[0] if (root_obj and root_obj.frameworks) else None
+            preview_cards.append(PreviewInfo(
+                service_id=s["id"],
+                workspace_id=ws.id,
+                service_name=s["service_name"],
+                app_root=s["subdir"],
+                project_type=(root_obj.project_type if root_obj else "web"),
+                runtime=s["runtime"],
+                framework=fw,
+                status=s["status"],
+                health_status=s.get("health_status", "unknown"),
+                verified=False,
+                preview_url=None,
+                container_port=s.get("container_port"),
+                error_message="Starting isolated Docker container…",
+                command=s.get("command"),
+                command_hash=s.get("command_hash"),
+                allow_inter_service_network=bool(s.get("allow_inter_service_network")),
+                allow_outbound_network=bool(s.get("allow_outbound_network")),
+                allow_loopback_preview=bool(s.get("allow_loopback_preview")),
+                extra_env=s.get("extra_env") or {},
+            ).model_dump())
+            verified_keys.add(s_key)
+    existing_active = verified_keys | {
         (s["service_name"], s["subdir"])
         for s in running_services
         if s.get("status") in ("starting", "running")

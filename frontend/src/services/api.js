@@ -399,18 +399,6 @@ export const api = {
     request(`/api-keys/models/${id}`, { method: 'PATCH', body: payload }),
   deleteModel: (id) => request(`/api-keys/models/${id}`, { method: 'DELETE' }),
 
-  // External MCP (Model Context Protocol) Servers
-  listMcpServers: () => request('/mcp/servers'),
-  listMcpTools: () => request('/mcp/tools'),
-  createMcpServer: (payload) =>
-    request('/mcp/servers', { method: 'POST', body: payload }),
-  updateMcpServer: (id, payload) =>
-    request(`/mcp/servers/${id}`, { method: 'PATCH', body: payload }),
-  syncMcpServer: (id) =>
-    request(`/mcp/servers/${id}/sync`, { method: 'POST' }),
-  deleteMcpServer: (id) =>
-    request(`/mcp/servers/${id}`, { method: 'DELETE' }),
-
   // Autonomous Agent Goals
   listAgentTools: () => request('/agent/tools'),
   sandboxStatus: () => request('/agent/sandbox/status'),

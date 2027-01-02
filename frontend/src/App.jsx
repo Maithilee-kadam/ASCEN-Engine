@@ -10,7 +10,6 @@ import ChatPage from './pages/ChatPage';
 import DocumentsDataPage from './pages/DocumentsDataPage';
 import HomePage from './pages/HomePage';
 import ImageGenPage from './pages/ImageGenPage';
-import McpServersPage from './pages/McpServersPage';
 import SettingsPage from './pages/SettingsPage';
 import TaskManagerPage from './pages/TaskManagerPage';
 
@@ -177,7 +176,6 @@ function WorkspaceShell() {
               liveTaskEvent={liveTaskEvent}
             />
           )}
-          {activePage === 'mcp-servers' && <McpServersPage />}
           {activePage === 'settings' && <SettingsPage />}
         </main>
       </div>

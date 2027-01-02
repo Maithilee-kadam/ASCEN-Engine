@@ -57,10 +57,10 @@ class Settings(BaseSettings):
     GEMINI_CODING_MODEL: str = ""
 
     # Phase 3 Docker Sandbox Defaults
-    SANDBOX_DEFAULT_TIMEOUT_SECONDS: int = 90
+    SANDBOX_DEFAULT_TIMEOUT_SECONDS: int = 120
     SANDBOX_MAX_TIMEOUT_SECONDS: int = 180
-    SANDBOX_CPU_LIMIT: str = "1.0"
-    SANDBOX_MEMORY_LIMIT: str = "512m"
+    SANDBOX_CPU_LIMIT: str = "2.0"
+    SANDBOX_MEMORY_LIMIT: str = "1024m"
     SANDBOX_PIDS_LIMIT: int = 64
     SANDBOX_MAX_SERVICES_PER_WORKSPACE: int = 3
     SANDBOX_MAX_SERVICES_PER_USER: int = 6
@@ -76,19 +76,12 @@ class Settings(BaseSettings):
     MAX_VIDEO_FRAMES: int = 12
     MAX_VIDEO_DURATION_SECONDS: int = 600
 
-    # External MCP (Model Context Protocol) Integrations
-    MCP_ALLOW_STDIO: bool = False
-    MCP_ALLOW_LOCALHOST_HTTP: bool = True
-    MCP_REQUEST_TIMEOUT_SECONDS: float = 20.0
-    MCP_MAX_SERVERS_PER_USER: int = 12
-    MCP_MAX_TOOLS_PER_SERVER: int = 40
-
     # OpenRouter (free-tier open-weight models)
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
-    OPENROUTER_FREE_CHAT_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    OPENROUTER_FREE_CHAT_MODEL: str = "openrouter/free"
     OPENROUTER_FREE_REASONING_MODEL: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-    OPENROUTER_FREE_CODE_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    OPENROUTER_FREE_CODE_MODEL: str = "openrouter/free"
     OPENROUTER_FREE_VISION_MODEL: str = "nvidia/nemotron-3.5-super-vl:free"
     OPENROUTER_DAILY_FREE_LIMIT: int = 200
 

@@ -293,3 +293,102 @@ def test_python_undefined_names_catches_missing_session_import_without_false_pos
     fixed_checks = adapter.static_checks(fixed_files, profile)
     fixed_undef = next(c for c in fixed_checks if c["name"] == "python_undefined_names")
     assert fixed_undef["passed"] is True
+
+
+def test_python_cross_file_catches_framework_import_typos_and_kwarg_mismatches():
+    from app.sandbox.universal_verifier import _find_python_cross_file_mismatches
+
+    broken = {
+        "backend/app/routers/health.py": (
+            "from fastapi import AProuter\n"
+            "router = AProuter()\n"
+        ),
+        "backend/app/services/bookmark_service.py": (
+            "class BookmarkService:\n"
+            "    @staticmethod\n"
+            "    def create_bookmark(db, data):\n"
+            "        return data\n"
+            "    def get_one(self, db, item_id, **kwargs):\n"
+            "        return item_id\n"
+        ),
+        "backend/app/routers/bookmarks.py": (
+            "from fastapi import APIRouter\n"
+            "from app.services.bookmark_service import BookmarkService\n"
+            "router = APIRouter()\n"
+            "def add(db, payload):\n"
+            "    return BookmarkService.create_bookmark(db=db, bookmark=payload)\n"
+            "def fetch(db):\n"
+            "    svc = BookmarkService()\n"
+            "    return svc.get_one(db=db, item_id=1, extra=True)\n"
+        ),
+    }
+    issues = _find_python_cross_file_mismatches(broken)
+    assert any("AProuter" in i and "APIRouter" in i for i in issues), issues
+    assert any("bookmark=" in i and "db, data" in i for i in issues), issues
+    assert not any("get_one" in i for i in issues), issues
+
+    fixed = dict(broken)
+    fixed["backend/app/routers/health.py"] = (
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+    )
+    fixed["backend/app/routers/bookmarks.py"] = broken["backend/app/routers/bookmarks.py"].replace(
+        "bookmark=payload", "data=payload"
+    )
+    assert _find_python_cross_file_mismatches(fixed) == []
+
+
+def test_false_positive_verifier_checks_fixed():
+    from app.agent.project_builder import (
+        _extract_auth_capabilities,
+        check_frontend_backend_contract,
+        extract_requested_modules,
+    )
+    from app.sandbox.project_verifier import run_static_security_scan
+
+    # 1. Validation error strings must not trigger hardcoded-secret findings
+    assert run_static_security_scan({
+        "src/lib/validations.ts": (
+            "errors.password = 'Password is required.';\n"
+            "errors.password = 'Password must be at least 8 characters long.';\n"
+        )
+    })["passed"] is True
+    assert run_static_security_scan({
+        "src/config.ts": 'const api_key = "sk-live-9876543210abcdef";\n'
+    })["passed"] is False
+
+    # 2. Negated auth phrases ("No backend or external auth required.") must not require login/auth
+    assert _extract_auth_capabilities(
+        "Build a Pomodoro Timer app. No backend or external auth required.",
+        has_backend=False,
+    ) == []
+    assert "auth.login" in _extract_auth_capabilities(
+        "Build an app with user login and registration.",
+        has_backend=True,
+    )
+
+    # 3. UI words like submit/status must not become CRUD modules
+    mods = [m["token"] for m in extract_requested_modules("Page with Submit button and Status badge")]
+    assert "submit" not in mods and "status" not in mods
+
+    # 4. `${API_BASE}/api/...` fetch calls with query strings must be detected
+    res = check_frontend_backend_contract(
+        {
+            "backend/app/routers/bookmarks.py": (
+                "from fastapi import APIRouter\n"
+                "router = APIRouter(prefix='/api/bookmarks')\n"
+                "@router.get('/')\n"
+                "def list_all(): return []\n"
+                "@router.post('/')\n"
+                "def create(): return {}\n"
+            ),
+            "frontend/src/services/api.js": (
+                "const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';\n"
+                "export const getAll = () => fetch(`${API_BASE}/api/bookmarks?${p.toString()}`);\n"
+                "export const addOne = (d) => fetch(`${API_BASE}/api/bookmarks`, { method: 'POST', body: JSON.stringify(d) });\n"
+            ),
+        },
+        {"is_fullstack": True, "backend": "fastapi", "frontend": "react"},
+    )
+    assert res["passed"] is True
+    assert "/api/bookmarks" in res["matched"]

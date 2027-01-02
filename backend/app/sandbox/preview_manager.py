@@ -81,6 +81,103 @@ def _extract_fatal_frontend_log_error(logs_text: str) -> Optional[str]:
     return None
 
 
+def _check_frontend_static_blockers(
+    db: Session,
+    ws: CodeWorkspace,
+    subdir: str = ".",
+) -> Optional[str]:
+    """Runs fast pure-Python static checks on frontend files to catch blank-screen bugs
+    even when Vite serves from cache with clean container logs.
+
+    Deterministically auto-fixes nested ``<BrowserRouter>`` / aliased ``<Router>`` and
+    missing preview ``basename`` before checking, persisting fixes back to the workspace
+    so Vite HMR picks them up automatically.
+    """
+    from app.agent.project_builder import validate_frontend_runtime_and_styling
+    from app.sandbox.universal_verifier import (
+        _find_missing_js_default_exports,
+        _find_missing_js_named_exports,
+        ensure_preview_router_basename,
+        ensure_single_react_router,
+    )
+
+    try:
+        all_files = workspace_service.read_all_files(ws)
+    except Exception:
+        return None
+    if not all_files:
+        return None
+
+    clean_sub = (subdir or ".").replace("\\", "/").strip("/")
+    prefix = "" if clean_sub in ("", ".") else f"{clean_sub}/"
+    scoped = {
+        p: c for p, c in all_files.items()
+        if (not prefix or p.replace("\\", "/").startswith(prefix))
+        and "node_modules/" not in p.replace("\\", "/")
+    }
+    # If upload-zip stripped the single top-level subdir (e.g. files sit at src/ instead of frontend/src/), fall back to all files
+    if not scoped and prefix:
+        scoped = {
+            p: c for p, c in all_files.items()
+            if "node_modules/" not in p.replace("\\", "/")
+        }
+    js_count = sum(1 for p in scoped if p.lower().endswith((".js", ".jsx", ".ts", ".tsx")))
+    if js_count == 0:
+        return None
+
+    # Deterministic auto-fixes for the #1 recurring blank-screen bugs (nested router / missing basename)
+    fixed_files = dict(scoped)
+    auto_changed: list[str] = []
+    for fixer in (ensure_single_react_router, ensure_preview_router_basename):
+        try:
+            next_files, changed = fixer(fixed_files)
+            if changed:
+                fixed_files = next_files
+                auto_changed.extend(changed)
+        except Exception:
+            pass
+    for rel_path in dict.fromkeys(auto_changed):
+        try:
+            workspace_service.write_manual_file(
+                db,
+                ws,
+                rel_path=rel_path,
+                content=fixed_files[rel_path],
+                summary="Preview auto-fix (router nesting / basename)",
+            )
+        except Exception:
+            pass
+
+    blockers: list[str] = []
+    try:
+        bad_named = _find_missing_js_named_exports(fixed_files)
+        if bad_named:
+            blockers.append(f"Missing JS named export: {bad_named[0]}")
+    except Exception:
+        pass
+    try:
+        bad_default = _find_missing_js_default_exports(fixed_files)
+        if bad_default:
+            blockers.append(f"Missing JS default export: {bad_default[0]}")
+    except Exception:
+        pass
+    try:
+        fe_val = validate_frontend_runtime_and_styling(fixed_files)
+        for item in fe_val.get("results") or []:
+            if item.get("status") == "FAIL" and item.get("check") in (
+                "react_router_no_nesting",
+                "jsx_undefined_components",
+                "nextjs_use_client",
+            ):
+                blockers.append(str(item.get("reason") or item.get("check")))
+    except Exception:
+        pass
+
+    if not blockers:
+        return None
+    return redact_secrets("; ".join(blockers[:2]))[:280]
+
+
 def _rewrite_preview_payload(
     content: bytes,
     content_type: str,
@@ -618,13 +715,22 @@ class PreviewManager:
                     http_status = int(resp.status_code)
                     if http_status < 500:
                         if row.runtime in ("node", "javascript") or proj_type == "frontend":
-                            try:
-                                log_res = await service_manager.get_logs(
-                                    db, user_id=user_id, workspace_id=ws_id, service_id=svc_id, tail=80
-                                )
-                                fe_err = _extract_fatal_frontend_log_error(str((log_res or {}).get("logs") or ""))
-                            except Exception:
-                                fe_err = None
+                            fe_err: Optional[str] = None
+                            ws_row = (
+                                db.query(CodeWorkspace)
+                                .filter(CodeWorkspace.id == ws_id, CodeWorkspace.user_id == user_id)
+                                .first()
+                            )
+                            if ws_row is not None:
+                                fe_err = _check_frontend_static_blockers(db, ws_row, row.subdir or ".")
+                            if not fe_err:
+                                try:
+                                    log_res = await service_manager.get_logs(
+                                        db, user_id=user_id, workspace_id=ws_id, service_id=svc_id, tail=80
+                                    )
+                                    fe_err = _extract_fatal_frontend_log_error(str((log_res or {}).get("logs") or ""))
+                                except Exception:
+                                    fe_err = None
                             if fe_err:
                                 msg = f"Frontend build/module error: {fe_err}"
                                 row.health_status = "unhealthy"
